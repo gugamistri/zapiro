@@ -1,0 +1,150 @@
+# Zapiro
+
+**Connect your personal WhatsApp to AI assistants through the Model Context Protocol (MCP).**
+
+Zapiro turns your WhatsApp into an inbox that an AI assistant can list, read, and search. It can also reply, but only in chats where you explicitly allow sending. You control access chat by chat, and message content is kept only in an encrypted, temporary in-memory cache.
+
+Prefer not to run your own server? Use the hosted version at **[zapiro.app](https://zapiro.app)**.
+
+> **Note:** Zapiro connects to WhatsApp as a linked device through [WuzAPI](https://github.com/asternic/wuzapi), an unofficial API. WhatsApp may disconnect, restrict, or ban accounts that use unofficial clients. Zapiro is not affiliated with WhatsApp or Meta.
+
+## Features
+
+- **Per-chat permissions:** set each individual chat or group to Blocked, Read only, or Read and send. New chats are read-only; sending is always disabled until you enable it.
+- **Standard MCP authorization:** remote MCP over Streamable HTTP at `/mcp`, protected by OAuth 2.1 with PKCE (S256), Dynamic Client Registration, and discovery metadata.
+- **Short-lived message storage:** messages stay in Redis, in memory only, encrypted with AES-256-GCM, for 1, 6, or 24 hours.
+- **Web dashboard (in Portuguese):** sign in with Clerk, pair WhatsApp with a QR code or pairing code, manage permissions, revoke connected assistants, and delete your data. One WhatsApp number per email address.
+- **Optional audio transcription:** enable Deepgram or OpenAI if you want audio messages transcribed on demand. Disabled by default.
+
+## MCP tools
+
+| Tool | Description | Access |
+| --- | --- | --- |
+| `list_chats` | Lists the chats and groups available to the assistant. | Read |
+| `get_messages` | Reads recent messages from an allowed chat. | Read |
+| `search_messages` | Searches recent messages across allowed chats. | Read |
+| `sync_chat_history` | Requests earlier messages for a specific allowed chat from your phone and stores them temporarily in memory. | Read |
+| `send_message` | Sends a message or a reply to a chat where sending is enabled. | Send |
+
+No MCP tool can change permissions. Permissions can only be changed by the signed-in user in the dashboard.
+
+## Architecture
+
+```text
+AI assistant ── HTTPS /mcp (OAuth) ──┐
+Browser ─────── HTTPS dashboard ─────┴──> Zapiro app (Node.js / Express)
+                                            │
+                         internal Docker network
+                  ┌─────────────────────────┼──────────────────────┐
+                  ▼                         ▼                      ▼
+          PostgreSQL (app)            Redis (memory only)       WuzAPI ──> WhatsApp
+          accounts, permissions,      encrypted message cache      │
+          OAuth clients and tokens                                 ├──> PostgreSQL (WuzAPI)
+                                                                   └──> internal webhook to app
+```
+
+- **App:** serves the dashboard, the OAuth authorization server, and the MCP endpoint. Database migrations run automatically on startup.
+- **PostgreSQL (app):** stores accounts, chat permissions, protected WhatsApp identifiers, and OAuth data. It does not store message content.
+- **Redis:** stores encrypted messages with expiration. The included Compose configuration disables RDB snapshots and AOF persistence.
+- **WuzAPI:** maintains the linked WhatsApp session and delivers events to the app through the internal `/webhooks/wuzapi` endpoint. Its own PostgreSQL database persists the WhatsApp session.
+- **Clerk:** handles user sign-in for the dashboard and the OAuth consent flow.
+
+### Authorization
+
+MCP clients discover the authorization server through `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`, register themselves through Dynamic Client Registration (`/oauth/register`), and use the authorization code flow with PKCE S256. The user approves the connection in the browser and can revoke it at any time from the dashboard.
+
+Tokens use the `mcp` scope together with `whatsapp.read` and/or `whatsapp.send`. For backward compatibility, a token containing only `mcp` allows both reading and sending. In every case, the per-chat permissions set in the dashboard still apply.
+
+## Self-hosting quick start
+
+Requirements:
+
+- A server or computer with Docker and Docker Compose v2. Zapiro needs a persistent process because WuzAPI keeps a WebSocket connection to WhatsApp.
+- OpenSSL, to generate secrets.
+- A [Clerk](https://clerk.com) application for user sign-in.
+
+1. Clone the repository and create your environment file:
+
+   ```bash
+   git clone https://github.com/gugamistri/zapiro.git
+   cd zapiro
+   cp .env.example .env
+   chmod 600 .env
+   ```
+
+2. Generate secrets. Run each command separately so every value is unique:
+
+   ```bash
+   openssl rand -hex 32   # APP_DB_PASSWORD
+   openssl rand -hex 32   # WUZAPI_DB_PASSWORD
+   openssl rand -hex 32   # MESSAGE_ENCRYPTION_KEY
+   openssl rand -hex 32   # WUZAPI_ADMIN_TOKEN
+   openssl rand -hex 32   # WUZAPI_HMAC_KEY (recommended)
+   openssl rand -hex 16   # WUZAPI_GLOBAL_ENCRYPTION_KEY (must be exactly 32 characters)
+   ```
+
+3. Edit `.env` and fill in those secrets plus `CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY`. Set `CONTROLLER_NAME` and `PRIVACY_CONTACT_EMAIL` to the operator name and contact shown on your privacy and terms pages. Every variable is documented in [`.env.example`](.env.example). Docker Compose refuses to start if a required secret is missing.
+
+4. Start the stack:
+
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   ```
+
+5. Open `http://localhost:3000`, sign in, and pair your WhatsApp:
+   - **QR code:** choose to show the QR code and scan it from WhatsApp → Linked devices.
+   - **Pairing code:** enter your phone number with the country code, then enter the 8-character code in WhatsApp → Linked devices → Link with phone number.
+
+6. Choose which chats your assistant may access, then add `http://localhost:3000/mcp` (or `https://your-domain.example/mcp`) as a remote MCP server in your AI assistant and complete the OAuth flow. Cloud-hosted assistants need a publicly reachable HTTPS URL.
+
+Check service health with `curl http://localhost:3000/health` or `curl http://localhost:3000/health/ready`. Stop the stack with `docker compose down`; add `-v` only if you want to delete the persistent database volumes, including the WhatsApp session.
+
+### Deploying with HTTPS
+
+The Compose file publishes only the app, bound to `127.0.0.1:3000`. Put a reverse proxy in front of it, set `PUBLIC_BASE_URL=https://your-domain.example`, and allow that domain in Clerk.
+
+Example Caddy configuration:
+
+```caddyfile
+your-domain.example {
+    @internal path /webhooks /webhooks/*
+    respond @internal 404
+    reverse_proxy 127.0.0.1:3000
+}
+```
+
+WuzAPI continues to deliver webhooks over the internal Docker network. Read the [security checklist](SECURITY.md#self-hosting-security-checklist) before exposing your instance to the internet.
+
+## Local development
+
+Requirements: Node.js 22 or later, PostgreSQL, Redis (without persistence), and a WuzAPI instance.
+
+```bash
+npm ci
+cp .env.example .env
+# Fill in .env, adjust DATABASE_URL, and set WEBHOOK_PUBLIC_URL for a local run.
+set -a
+. ./.env
+set +a
+npm run dev
+```
+
+The application reads environment variables from the process; it does not load `.env` by itself outside Docker Compose.
+
+```bash
+npm run typecheck
+npm run lint
+npm test
+npm run build
+```
+
+The tests use in-memory PostgreSQL (PGlite), a fake WuzAPI server, and mocked Clerk sessions. They do not need real credentials.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the threat model, self-hosting checklist, and instructions for reporting vulnerabilities privately.
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Gustavo Mistrinelli.

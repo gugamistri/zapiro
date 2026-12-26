@@ -1,0 +1,101 @@
+import type { HistorySyncRequest, MediaDescriptor, WuzapiClient, WuzContact, WuzConversation, WuzGroup, WuzGroupInfo } from "../src/wuzapi.js";
+
+export class FakeWuzapi implements WuzapiClient {
+  users = new Map<string, { id: string; token: string }>();
+  loggedIn = false;
+  connected = false;
+  jid: string | null = null;
+  lastPairPhone: string | null = null;
+  sent: Array<{ phone: string; body: string }> = [];
+  downloads = 0;
+  lastAudio: Buffer | null = null;
+  loggedOut = false;
+  deleted: string[] = [];
+  conversationsList: WuzConversation[] = [];
+  groupsList: WuzGroup[] = [];
+  listGroupsCalls = 0;
+  contactsList: WuzContact[] = [];
+  listContactsCalls = 0;
+  lidByPhone = new Map<string, string>();
+  getLidCalls: string[] = [];
+  audioBytes = Buffer.from("fake-audio-bytes-UNIQUE");
+  healthCheckCalls = 0;
+  healthCheckError: unknown = null;
+
+  async healthCheck(): Promise<void> {
+    this.healthCheckCalls += 1;
+    if (this.healthCheckError) throw this.healthCheckError;
+  }
+  async createUser(input: { name: string; token: string }): Promise<{ id: string }> {
+    const id = String(this.users.size + 1);
+    this.users.set(input.token, { id, token: input.token });
+    return { id };
+  }
+  async deleteUserFull(id: string): Promise<void> {
+    this.deleted.push(id);
+  }
+  async setWebhook(): Promise<void> {}
+  historyDisabled: string[] = [];
+  async disableHistory(token: string): Promise<void> { this.historyDisabled.push(token); }
+  historySyncEnsured: string[] = [];
+  async ensureHistorySyncSubscription(token: string): Promise<boolean> { this.historySyncEnsured.push(token); return false; }
+  historyRequests: Array<{ token: string } & HistorySyncRequest> = [];
+  historyRequestError: unknown = null;
+  onHistoryRequest: ((input: HistorySyncRequest) => void | Promise<void>) | null = null;
+  async requestHistorySync(token: string, input: HistorySyncRequest): Promise<void> {
+    this.historyRequests.push({ token, ...input });
+    if (this.historyRequestError) throw this.historyRequestError;
+    if (this.onHistoryRequest) await this.onHistoryRequest(input);
+  }
+  async connect(): Promise<void> {
+    this.connected = true;
+  }
+  async disconnect(): Promise<void> {
+    this.connected = false;
+  }
+  async logout(): Promise<void> {
+    this.loggedOut = true;
+    this.loggedIn = false;
+    this.connected = false;
+  }
+  async status(): Promise<{ connected: boolean; loggedIn: boolean; jid?: string | null }> {
+    return { connected: this.connected, loggedIn: this.loggedIn, jid: this.jid };
+  }
+  async qr(): Promise<string | null> {
+    return "data:image/png;base64,aaa";
+  }
+  async pairPhone(_token: string, phone: string): Promise<string> {
+    this.lastPairPhone = phone;
+    return "ABCD1234";
+  }
+  async conversations(): Promise<WuzConversation[]> {
+    return this.conversationsList;
+  }
+  async listGroups(): Promise<WuzGroup[]> {
+    this.listGroupsCalls += 1;
+    return this.groupsList;
+  }
+  groupInfos = new Map<string, WuzGroupInfo>();
+  groupInfoCalls: string[] = [];
+  async getGroupInfo(_token: string, groupJid: string): Promise<WuzGroupInfo | null> {
+    this.groupInfoCalls.push(groupJid);
+    return this.groupInfos.get(groupJid) ?? null;
+  }
+  async listContacts(): Promise<WuzContact[]> {
+    this.listContactsCalls += 1;
+    return this.contactsList;
+  }
+  async getLidForPhone(_token: string, phone: string): Promise<string | null> {
+    this.getLidCalls.push(phone);
+    return this.lidByPhone.get(phone) ?? null;
+  }
+  async sendText(_token: string, input: { phone: string; body: string }): Promise<{ id: string }> {
+    this.sent.push({ phone: input.phone, body: input.body });
+    return { id: `out-${this.sent.length}` };
+  }
+  async downloadAudio(_token: string, _media: MediaDescriptor): Promise<Buffer> {
+    this.downloads += 1;
+    this.lastAudio = Buffer.from(this.audioBytes);
+    return this.lastAudio;
+  }
+}

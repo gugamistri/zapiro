@@ -1,0 +1,1455 @@
+(() => {
+  const toastRoot = document.getElementById("toast-root");
+
+  function showToast(message, isError = false) {
+    if (!toastRoot) return;
+    const el = document.createElement("div");
+    el.className = isError ? "toast is-error" : "toast";
+    // Erros são anunciados imediatamente; confirmações, de forma educada.
+    el.setAttribute("role", isError ? "alert" : "status");
+    if (!isError) el.setAttribute("aria-live", "polite");
+    el.textContent = message;
+    toastRoot.appendChild(el);
+    setTimeout(() => el.remove(), isError ? 6000 : 3200);
+  }
+
+  const PERM_SVGS = {
+    reply: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+    read: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>',
+    blocked: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></svg>',
+  };
+
+  function permIconFor(perm) {
+    if (perm === "reply") return { cls: "perm-icon perm-icon-reply", label: "Ler e enviar", title: "Ler e enviar", svg: PERM_SVGS.reply };
+    // Mesma regra do servidor (canRead): em allowlist, "read" continua legível; bloqueado usa sempre o círculo cortado.
+    if (perm === "read") {
+      return { cls: "perm-icon perm-icon-read", label: "Só leitura", title: "Só leitura", svg: PERM_SVGS.read };
+    }
+    return { cls: "perm-icon perm-icon-blocked", label: "Bloqueado", title: "Bloqueado", svg: PERM_SVGS.blocked };
+  }
+
+  /* ---------------- Copiar para a área de transferência ---------------- */
+
+  const copyFeedbackTimers = new WeakMap();
+
+  document.addEventListener("click", async (event) => {
+    const btn = event.target.closest("[data-copy]");
+    if (!btn) return;
+    const text = btn.getAttribute("data-copy") || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Copiado para a área de transferência.");
+      const previous = copyFeedbackTimers.get(btn);
+      if (previous?.timer) clearTimeout(previous.timer);
+      const original = previous?.original ?? btn.innerHTML;
+      btn.innerHTML = "Copiado!";
+      btn.classList.add("is-copied");
+      const timer = setTimeout(() => {
+        btn.innerHTML = original;
+        btn.classList.remove("is-copied");
+        copyFeedbackTimers.delete(btn);
+      }, 2000);
+      copyFeedbackTimers.set(btn, { original, timer });
+    } catch {
+      showToast("Não foi possível copiar automaticamente.", true);
+    }
+  });
+
+  /* ---------------- Abas de pareamento (acessíveis por teclado) ---------------- */
+
+  const pairTabs = Array.from(document.querySelectorAll("[data-pair-tab]"));
+  const pairPanels = Array.from(document.querySelectorAll("[data-pair-panel]"));
+
+  if (pairTabs.length > 0) {
+    let manualSelection = false;
+    const selectTab = (target, focus = false, manual = false) => {
+      if (manual) manualSelection = true;
+      pairTabs.forEach((item) => {
+        const active = item.getAttribute("data-pair-tab") === target;
+        item.classList.toggle("is-active", active);
+        item.setAttribute("aria-selected", active ? "true" : "false");
+        item.setAttribute("tabindex", active ? "0" : "-1");
+        if (active && focus) item.focus();
+      });
+      pairPanels.forEach((panel) => {
+        const active = panel.getAttribute("data-pair-panel") === target;
+        panel.classList.toggle("hidden", !active);
+        panel.hidden = !active;
+      });
+    };
+
+    pairTabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => selectTab(tab.getAttribute("data-pair-tab"), false, true));
+      tab.addEventListener("keydown", (event) => {
+        let next = null;
+        if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (index + 1) % pairTabs.length;
+        if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (index - 1 + pairTabs.length) % pairTabs.length;
+        if (event.key === "Home") next = 0;
+        if (event.key === "End") next = pairTabs.length - 1;
+        if (next === null) return;
+        event.preventDefault();
+        const target = pairTabs[next];
+        selectTab(target.getAttribute("data-pair-tab"), true, true);
+      });
+    });
+
+    // Sem ?method= e sem código exibido, alinha a aba ao viewport. Fora disso a
+    // escolha do servidor (ou do usuário) prevalece.
+    const hasMethodParam = new URLSearchParams(window.location.search).has("method");
+    const hasPairingCode = Boolean(document.getElementById("pair-code-value"));
+    if (!manualSelection && !hasMethodParam && !hasPairingCode) {
+      const preferred = window.matchMedia("(max-width: 768px)").matches ? "phone" : "qr";
+      selectTab(preferred);
+    }
+  }
+
+  const PAIR_ACCEPT_KEY = "zapiro.pairAccept";
+  // Sair da conta esquece o aceite lembrado nesta aba, para a próxima conta marcar de novo.
+  document.querySelectorAll('form[action="/logout"]').forEach((form) => {
+    form.addEventListener("submit", () => {
+      try { window.sessionStorage.removeItem(PAIR_ACCEPT_KEY); } catch { /* sem armazenamento */ }
+    });
+  });
+
+  /* ---------------- Aceite obrigatório antes de conectar ---------------- */
+
+  const pairAccepts = Array.from(document.querySelectorAll("[data-pair-accept]"));
+  const pairSubmits = Array.from(document.querySelectorAll("[data-pair-submit]"));
+
+  if (pairAccepts.length > 0) {
+    const pairAcceptHints = Array.from(document.querySelectorAll("[data-pair-accept-hint]"));
+    // Lembra o aceite só nesta aba do navegador, para gerar outro código (por exemplo,
+    // depois de expirar) sem remarcar a caixa. Nada é gravado de forma persistente.
+    const readPairAccept = () => {
+      try { return window.sessionStorage.getItem(PAIR_ACCEPT_KEY) === "1"; } catch { return false; }
+    };
+    const writePairAccept = (accepted) => {
+      try {
+        if (accepted) window.sessionStorage.setItem(PAIR_ACCEPT_KEY, "1");
+        else window.sessionStorage.removeItem(PAIR_ACCEPT_KEY);
+      } catch { /* navegador sem armazenamento: segue só com o estado da página */ }
+    };
+    const syncPairAccept = () => {
+      const accepted = pairAccepts.some((checkbox) => checkbox.checked);
+      pairSubmits.forEach((button) => {
+        button.disabled = !accepted;
+      });
+      pairAcceptHints.forEach((hint) => {
+        hint.hidden = accepted;
+      });
+    };
+    // Depois do erro "marque o aceite", respeita o servidor e não restaura o aceite lembrado.
+    if (!document.querySelector("[data-pair-accept-error]") && readPairAccept()) {
+      pairAccepts.forEach((checkbox) => { checkbox.checked = true; });
+    }
+    if (pairAccepts.some((checkbox) => checkbox.checked)) writePairAccept(true);
+    pairAccepts.forEach((checkbox) => {
+      checkbox.addEventListener("change", () => {
+        // Um único aceite vale para os dois modos; mantém os checkboxes em sincronia.
+        pairAccepts.forEach((other) => { other.checked = checkbox.checked; });
+        writePairAccept(checkbox.checked);
+        syncPairAccept();
+      });
+    });
+    syncPairAccept();
+    // Voltando pelo bfcache, o navegador pode restaurar o check sem o estado do botão.
+    window.addEventListener("pageshow", syncPairAccept);
+  }
+
+  /* ---------------- Polling de pareamento ---------------- */
+
+  const pairCodeTimer = document.querySelector("[data-pair-code-timer]");
+  const pairPhoneForm = document.querySelector("[data-pair-phone-form]");
+  const pairShowForm = document.querySelector("[data-pair-show-form]");
+  const pairPhoneInput = document.getElementById("pair-phone");
+
+  function revealPhoneForm() {
+    if (!pairPhoneForm) return;
+    pairPhoneForm.hidden = false;
+    pairPhoneForm.classList.remove("hidden");
+    if (pairPhoneInput && typeof pairPhoneInput.focus === "function") {
+      pairPhoneInput.focus();
+    }
+  }
+
+  if (pairCodeTimer) {
+    const totalSeconds = Number(pairCodeTimer.getAttribute("data-pair-code-timer")) || 120;
+    // O prazo é fixo em wall-clock: se a aba ficar em segundo plano (WhatsApp no
+    // celular), o contador não "ganha" tempo ao voltar; ele recalcula pelo prazo.
+    const deadline = Date.now() + totalSeconds * 1000;
+    const renderTimer = (seconds) => {
+      const safe = Math.max(seconds, 0);
+      const minutes = Math.floor(safe / 60);
+      pairCodeTimer.textContent = "Código válido por ~" + minutes + ":" + String(safe % 60).padStart(2, "0");
+    };
+    let timerId = null;
+    const tick = () => {
+      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      if (remaining <= 0) {
+        if (timerId) {
+          window.clearInterval(timerId);
+          timerId = null;
+        }
+        pairCodeTimer.textContent = "Código expirado — gere um novo código";
+        // Não abre o formulário sozinho: só o clique em "Gerar outro código" faz isso.
+        return;
+      }
+      renderTimer(remaining);
+    };
+    renderTimer(totalSeconds);
+    timerId = window.setInterval(tick, 1000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") tick();
+    });
+  }
+
+  if (pairShowForm) {
+    pairShowForm.addEventListener("click", () => {
+      revealPhoneForm();
+    });
+  }
+
+  const pollEl = document.querySelector("[data-pairing-poll]");
+  if (pollEl) {
+    const url = pollEl.getAttribute("data-pairing-poll");
+    const textEl = document.getElementById("pair-poll-text");
+    const dotEl = document.getElementById("pair-poll-dot");
+    let stopped = false;
+    let inFlight = false;
+    let restartAfterCurrent = false;
+    let timerId = null;
+
+    const schedule = (delay) => {
+      if (stopped || !url) return;
+      if (timerId) window.clearTimeout(timerId);
+      timerId = window.setTimeout(poll, delay);
+    };
+
+    const markConnected = () => {
+      stopped = true;
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      if (dotEl) dotEl.className = "status-dot";
+      if (textEl) textEl.textContent = "WhatsApp conectado! Abrindo…";
+      const pill = document.querySelector(".conn-pill");
+      if (pill) {
+        const dot = pill.querySelector(".status-dot");
+        if (dot) dot.className = "status-dot";
+        const sr = pill.querySelector(".sr-only");
+        if (sr) sr.textContent = "— conectado";
+        const label = Array.from(pill.querySelectorAll("span")).find(
+          (span) => !span.classList.contains("status-dot") && !span.classList.contains("sr-only"),
+        );
+        if (label) label.textContent = "WhatsApp conectado";
+      }
+      window.location.replace("/?just_connected=1");
+    };
+
+    const poll = async () => {
+      if (stopped || inFlight || !url) return;
+      inFlight = true;
+      let ok = false;
+      try {
+        const res = await fetch(url, {
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+        });
+        if (res.ok) {
+          ok = true;
+          const data = await res.json();
+          if (data.status === "connected" || data.loggedIn) {
+            markConnected();
+            return;
+          }
+          if (textEl) {
+            textEl.textContent = data.status === "pairing"
+              ? "Aguardando confirmação no WhatsApp…"
+              : "Verificando conexão…";
+          }
+        }
+      } catch {
+        // silencia erros temporários de rede
+      } finally {
+        inFlight = false;
+        if (!stopped) {
+          if (restartAfterCurrent) {
+            restartAfterCurrent = false;
+            void poll();
+          } else {
+            schedule(ok ? 2500 : 4000);
+          }
+        }
+      }
+    };
+
+    // Voltar do WhatsApp no celular deixa a aba em segundo plano; ao retornar,
+    // consulta o status imediatamente em vez de esperar o próximo intervalo.
+    const pollNow = () => {
+      if (stopped || !url) return;
+      if (inFlight) {
+        restartAfterCurrent = true;
+        return;
+      }
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      void poll();
+    };
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") pollNow();
+    });
+    window.addEventListener("focus", pollNow);
+    window.addEventListener("pageshow", pollNow);
+    pollNow();
+  }
+
+  /* ---------------- Modal de confirmação (foco preso e Escape) ---------------- */
+
+  const modal = document.getElementById("confirm-modal");
+  const modalTitle = document.getElementById("confirm-modal-title");
+  const modalBody = document.getElementById("confirm-modal-body");
+  const modalCancel = document.getElementById("confirm-modal-cancel");
+  const modalOk = document.getElementById("confirm-modal-ok");
+  let pendingForm = null;
+  let lastFocused = null;
+
+  function closeModal() {
+    if (modal) modal.hidden = true;
+    pendingForm = null;
+    if (lastFocused && typeof lastFocused.focus === "function") lastFocused.focus();
+    lastFocused = null;
+  }
+
+  function openModal(form) {
+    pendingForm = form;
+    lastFocused = form.querySelector("button[type=submit]") || form;
+    modalTitle.textContent = form.getAttribute("data-confirm-title") || "Confirmar ação";
+    modalBody.textContent = form.getAttribute("data-confirm-body") || "";
+    modalOk.textContent = form.getAttribute("data-confirm-label") || "Confirmar";
+    modal.hidden = false;
+    modalCancel.focus();
+  }
+
+  if (modal && modalCancel && modalOk) {
+    modalCancel.addEventListener("click", closeModal);
+    modal.addEventListener("click", (event) => {
+      if (event.target === modal) closeModal();
+    });
+    modal.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        // Não deixa o Esc chegar ao listener das configurações (que fecharia o modal de baixo também).
+        event.stopPropagation();
+        closeModal();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const focusables = [modalCancel, modalOk];
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+    modalOk.addEventListener("click", () => {
+      if (!pendingForm) return;
+      const form = pendingForm;
+      form.dataset.confirmed = "1";
+      pendingForm = null;
+      modal.hidden = true;
+      form.submit();
+    });
+    document.addEventListener("submit", (event) => {
+      const form = event.target.closest("form[data-confirm-title]");
+      if (!form || form.dataset.confirmed === "1") return;
+      event.preventDefault();
+      openModal(form);
+    });
+  }
+
+  /* ---------------- Configurações globais (modal pela engrenagem) ---------------- */
+
+  const settingsModal = document.getElementById("settings-modal");
+  const settingsOpeners = Array.from(document.querySelectorAll("[data-settings-open]"));
+  if (settingsModal && settingsOpeners.length > 0) {
+    let settingsOpener = null;
+    const settingsFocusables = () =>
+      Array.from(settingsModal.querySelectorAll("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])"))
+        .filter((el) => !el.disabled && el.offsetParent !== null);
+    const openSettings = (opener) => {
+      settingsOpener = opener;
+      settingsModal.hidden = false;
+      document.body.classList.add("modal-open");
+      settingsOpeners.forEach((b) => b.setAttribute("aria-expanded", "true"));
+      (settingsModal.querySelector("[data-settings-close]") || settingsModal).focus();
+    };
+    const closeSettings = () => {
+      if (settingsModal.hidden) return;
+      settingsModal.hidden = true;
+      document.body.classList.remove("modal-open");
+      settingsOpeners.forEach((b) => b.setAttribute("aria-expanded", "false"));
+      if (settingsOpener && typeof settingsOpener.focus === "function") settingsOpener.focus();
+      settingsOpener = null;
+    };
+    settingsOpeners.forEach((btn) => {
+      btn.setAttribute("aria-expanded", "false");
+      btn.addEventListener("click", () => openSettings(btn));
+    });
+    settingsModal.addEventListener("click", (event) => {
+      if (event.target === settingsModal || event.target.closest("[data-settings-close]")) closeSettings();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (settingsModal.hidden) return;
+      // O modal de confirmação fica por cima; deixa ele tratar o Esc primeiro.
+      if (modal && !modal.hidden) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeSettings();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = settingsFocusables();
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+  }
+
+  /* ---------------- Painel de conversas (paginação via /api/chats) ---------------- */
+
+  const shell = document.querySelector(".wa-shell");
+  if (!shell) return;
+
+  const scope = shell.getAttribute("data-panel-scope") === "grupos" ? "grupos" : "conversas";
+  const listNoun = scope === "grupos" ? "grupos" : "contatos";
+  const sidebar = document.querySelector(".wa-sidebar");
+  const chatList = document.getElementById("chat-list");
+  const searchInput = document.getElementById("chat-search");
+  const filterChips = Array.from(document.querySelectorAll("[data-filter]"));
+  const resultsStatus = document.getElementById("chat-results-status");
+  const skeleton = document.getElementById("chat-skeleton");
+  const footerEl = document.getElementById("chat-list-footer");
+  const progressEl = document.getElementById("chat-list-progress");
+  const loadMoreBtn = document.getElementById("chat-load-more");
+  const syncIndicator = document.getElementById("chat-sync-indicator");
+  const syncBanner = document.getElementById("chat-sync-banner");
+  const syncBannerText = document.getElementById("chat-sync-banner-text");
+  const refreshBtn = document.getElementById("chat-refresh-btn");
+  const justConnected = new URLSearchParams(window.location.search).get("just_connected") === "1";
+  const pageSize = Number(shell.getAttribute("data-panel-page-size")) || 40;
+
+  const JUST_CONNECTED_TEXT = "WhatsApp conectado — sincronizando seus contatos e grupos. A lista atualiza sozinha em instantes.";
+  const SYNCING_TEXT = "Sincronizando contatos e grupos…";
+  let refreshBusy = false;
+  let followUpSyncScheduled = false;
+  let followUpSyncDone = false;
+
+  const STATIC_SVGS = {
+    users: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+    chat: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>',
+    selectCheck: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
+  };
+
+  let activeFilter = "all";
+  let counts = { all: Number(shell.getAttribute("data-panel-total")) || 0, reply: 0, read: 0, blocked: 0 };
+  let currentTotal = counts.all;
+  let nextOffset = Number(shell.getAttribute("data-panel-next-offset")) || 0;
+  let hasMore = shell.getAttribute("data-panel-has-more") === "true" || shell.getAttribute("data-panel-has-more") === "1";
+  let loading = false;
+  let loadingMore = false;
+  let requestController = null;
+  let debounceTimer = null;
+  const selectedIds = new Set();
+
+  /* Constrói um SVG estático (markup fixo do bundle, nunca texto do usuário). */
+  function svgNode(markup) {
+    const template = document.createElement("template");
+    template.innerHTML = markup;
+    return template.content.firstElementChild;
+  }
+
+  function chatItems() {
+    return chatList ? Array.from(chatList.querySelectorAll(".chat-item")) : [];
+  }
+
+  function visibleItems() {
+    return chatItems().filter((item) => !item.classList.contains("hidden"));
+  }
+
+  function announceResults() {
+    if (!resultsStatus) return;
+    resultsStatus.textContent = chatItems().length + " de " + currentTotal + " " + listNoun + " exibidos.";
+  }
+
+  function updateProgress() {
+    const shown = chatItems().length;
+    if (progressEl) progressEl.textContent = "Mostrando " + shown + " de " + currentTotal + " " + listNoun;
+    if (loadMoreBtn) loadMoreBtn.hidden = !hasMore;
+  }
+
+  function updateChips() {
+    const allChip = filterChips.find((chip) => chip.getAttribute("data-filter") === "all");
+    if (allChip) allChip.textContent = "Todos (" + (Number(counts.all) || 0) + ")";
+  }
+
+  function setBusy(busy) {
+    if (sidebar) {
+      if (busy) sidebar.setAttribute("aria-busy", "true");
+      else sidebar.removeAttribute("aria-busy");
+    }
+    if (skeleton) skeleton.hidden = !busy;
+    if (chatList) chatList.hidden = busy;
+    if (footerEl) footerEl.hidden = busy;
+  }
+
+  /* ---------------- Skeleton ---------------- */
+
+  function buildSkeletonItem() {
+    const item = document.createElement("div");
+    item.className = "chat-skeleton-item";
+    const avatar = document.createElement("span");
+    avatar.className = "skeleton-avatar";
+    const lines = document.createElement("span");
+    lines.className = "skeleton-lines";
+    const name = document.createElement("span");
+    name.className = "skeleton-line skeleton-line-name";
+    const sub = document.createElement("span");
+    sub.className = "skeleton-line skeleton-line-sub";
+    lines.appendChild(name);
+    lines.appendChild(sub);
+    const icon = document.createElement("span");
+    icon.className = "skeleton-icon";
+    item.appendChild(avatar);
+    item.appendChild(lines);
+    item.appendChild(icon);
+    return item;
+  }
+
+  let footerSkeleton = null;
+  function showFooterSkeleton(show) {
+    if (!footerEl) return;
+    if (show) {
+      if (!footerSkeleton) {
+        footerSkeleton = document.createElement("div");
+        footerSkeleton.className = "chat-skeleton-list chat-skeleton-footer";
+        footerSkeleton.setAttribute("aria-hidden", "true");
+        footerSkeleton.appendChild(buildSkeletonItem());
+        footerSkeleton.appendChild(buildSkeletonItem());
+        footerEl.insertBefore(footerSkeleton, footerEl.firstChild);
+      }
+      footerSkeleton.hidden = false;
+    } else if (footerSkeleton) {
+      footerSkeleton.hidden = true;
+    }
+  }
+
+  /* ---------------- Renderização de itens (mesma estrutura do SSR) ---------------- */
+
+  function buildChatItem(item) {
+    const li = document.createElement("li");
+    li.className = "chat-item";
+    li.setAttribute("data-chat-id", item.id);
+    li.setAttribute("data-chat-label", item.label);
+    li.setAttribute("data-chat-group", item.isGroup ? "1" : "0");
+    li.setAttribute("data-chat-perm", item.permission);
+    li.setAttribute(
+      "data-chat-search",
+      [
+        item.label,
+        item.showPhoneSubline ? item.maskedPhone : "",
+        item.isGroup ? "grupo" : "individual",
+      ].filter(Boolean).join(" ").toLowerCase(),
+    );
+
+    const row = document.createElement("label");
+    row.className = "chat-row";
+    row.title = "Selecionar " + item.label;
+
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.setAttribute("data-chat-check", item.id);
+    input.setAttribute("aria-label", "Selecionar " + item.label);
+    input.checked = selectedIds.has(item.id);
+
+    const avatar = document.createElement("span");
+    avatar.className = "avatar avatar-" + item.colorIdx;
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.appendChild(document.createTextNode(item.initials));
+    if (item.isGroup) {
+      const groupDot = document.createElement("span");
+      groupDot.className = "avatar-group-dot";
+      groupDot.appendChild(svgNode(STATIC_SVGS.users));
+      avatar.appendChild(groupDot);
+    }
+    const avatarCheck = document.createElement("span");
+    avatarCheck.className = "avatar-check";
+    avatarCheck.setAttribute("aria-hidden", "true");
+    avatarCheck.appendChild(svgNode(STATIC_SVGS.selectCheck));
+    avatar.appendChild(avatarCheck);
+
+    const meta = document.createElement("span");
+    meta.className = "chat-meta";
+    const topRow = document.createElement("span");
+    topRow.className = "chat-top-row";
+    const nameEl = document.createElement("span");
+    nameEl.className = "chat-name";
+    nameEl.textContent = item.label;
+    topRow.appendChild(nameEl);
+    if (item.iso) {
+      const time = document.createElement("time");
+      time.className = "chat-time";
+      time.setAttribute("datetime", item.iso);
+      time.textContent = item.shortTime;
+      topRow.appendChild(time);
+    } else {
+      const time = document.createElement("span");
+      time.className = "chat-time";
+      time.textContent = "—";
+      topRow.appendChild(time);
+    }
+
+    const subRow = document.createElement("span");
+    subRow.className = "chat-sub-row";
+    if (item.showPhoneSubline) {
+      const phone = document.createElement("span");
+      phone.className = "chat-phone";
+      phone.textContent = item.maskedPhone;
+      subRow.appendChild(phone);
+    } else {
+      const phone = document.createElement("span");
+      phone.className = "chat-phone chat-phone-empty";
+      phone.setAttribute("aria-hidden", "true");
+      subRow.appendChild(phone);
+    }
+
+    const info = permIconFor(item.permission);
+    const icon = document.createElement("span");
+    icon.className = info.cls;
+    icon.setAttribute("data-perm-icon-for", "");
+    icon.setAttribute("role", "img");
+    icon.setAttribute("aria-label", info.label);
+    icon.setAttribute("title", info.title);
+    icon.appendChild(svgNode(info.svg));
+    subRow.appendChild(icon);
+
+    meta.appendChild(topRow);
+    meta.appendChild(subRow);
+    row.appendChild(input);
+    row.appendChild(avatar);
+    row.appendChild(meta);
+    li.appendChild(row);
+    if (selectedIds.has(item.id)) li.classList.add("is-checked");
+    return li;
+  }
+
+  function emptyState() {
+    const li = document.createElement("li");
+    li.className = "empty-state";
+    const isGroups = scope === "grupos";
+    const filtered = activeFilter !== "all" || Boolean(searchInput && searchInput.value && searchInput.value.trim());
+    li.appendChild(svgNode(isGroups ? STATIC_SVGS.users : STATIC_SVGS.chat));
+    const title = document.createElement("strong");
+    title.textContent = filtered
+      ? (isGroups ? "Nenhum grupo encontrado" : "Nenhum contato encontrado")
+      : (isGroups ? "Nenhum grupo sincronizado" : "Nenhum contato sincronizado");
+    const hint = document.createElement("span");
+    hint.className = "small";
+    hint.textContent = filtered
+      ? "Tente outra busca ou outro filtro de permissão."
+      : (isGroups ? "Importando seus grupos — eles aparecem aqui em instantes." : "Importando suas conversas — elas aparecem aqui em instantes.");
+    li.appendChild(title);
+    li.appendChild(hint);
+    return li;
+  }
+
+  function replaceItems(items) {
+    if (!chatList) return;
+    chatList.textContent = "";
+    if (items.length === 0) {
+      chatList.appendChild(emptyState());
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    items.forEach((item) => fragment.appendChild(buildChatItem(item)));
+    chatList.appendChild(fragment);
+  }
+
+  function appendItems(items) {
+    if (!chatList) return;
+    if (chatList.querySelector(".empty-state")) chatList.textContent = "";
+    const existing = new Set(chatItems().map((el) => el.getAttribute("data-chat-id")));
+    const fragment = document.createDocumentFragment();
+    items.forEach((item) => {
+      if (existing.has(item.id)) return;
+      fragment.appendChild(buildChatItem(item));
+    });
+    chatList.appendChild(fragment);
+  }
+
+  /* ---------------- Busca paginada ---------------- */
+
+  async function fetchPage(offset, append) {
+    if (!chatList) return;
+    if (requestController) requestController.abort();
+    const controller = new AbortController();
+    requestController = controller;
+    loading = !append;
+    loadingMore = append;
+    if (append) showFooterSkeleton(true);
+    else setBusy(true);
+
+    const params = new URLSearchParams({
+      tab: scope,
+      filter: activeFilter,
+      q: (searchInput && searchInput.value ? searchInput.value : "").trim(),
+      limit: String(pageSize),
+      offset: String(offset),
+    });
+
+    try {
+      const res = await fetch("/api/chats?" + params.toString(), {
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error("Falha ao carregar " + listNoun);
+      const data = await res.json();
+      if (controller.signal.aborted) return;
+
+      if (data.counts) counts = data.counts;
+      currentTotal = Number(data.total) || 0;
+      hasMore = Boolean(data.hasMore);
+      nextOffset = Number(data.nextOffset) || 0;
+      shell.setAttribute("data-panel-total", String(currentTotal));
+      shell.setAttribute("data-panel-has-more", hasMore ? "true" : "false");
+      shell.setAttribute("data-panel-next-offset", String(nextOffset));
+
+      const items = Array.isArray(data.items) ? data.items : [];
+      if (append) appendItems(items);
+      else replaceItems(items);
+
+      updateChips();
+      updateProgress();
+      syncBulkBar();
+      announceResults();
+    } catch (error) {
+      if (!error || error.name !== "AbortError") {
+        showToast("Não foi possível carregar os " + listNoun + ". Tente novamente.", true);
+      }
+    } finally {
+      if (requestController === controller) {
+        requestController = null;
+        loading = false;
+        loadingMore = false;
+        showFooterSkeleton(false);
+        setBusy(false);
+      }
+    }
+  }
+
+  async function loadNextPage() {
+    if (loading || loadingMore || !hasMore) return;
+    const offset = Number(shell.getAttribute("data-panel-next-offset"));
+    await fetchPage(Number.isFinite(offset) ? offset : nextOffset, true);
+  }
+
+  if (searchInput) {
+    searchInput.addEventListener("input", () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        fetchPage(0, false);
+      }, 180);
+    });
+  }
+
+  filterChips.forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const next = chip.getAttribute("data-filter") || "all";
+      if (next === activeFilter) return;
+      activeFilter = next;
+      filterChips.forEach((item) => {
+        const active = item === chip;
+        item.classList.toggle("is-active", active);
+        item.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+      fetchPage(0, false);
+    });
+  });
+
+  if (loadMoreBtn) loadMoreBtn.addEventListener("click", () => { void loadNextPage(); });
+
+  if (footerEl && typeof IntersectionObserver === "function") {
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting && hasMore && !loading && !loadingMore) void loadNextPage();
+      });
+    }, { rootMargin: "160px" });
+    observer.observe(footerEl);
+  }
+
+  function updateSummaryDom(summary) {
+    if (!summary) return;
+    const readEl = document.getElementById("stat-read");
+    const replyEl = document.getElementById("stat-reply");
+    const blockedEl = document.getElementById("stat-blocked");
+    if (readEl) readEl.textContent = String((summary.readOnlyChats || 0) + (summary.replyChats || 0));
+    if (replyEl) replyEl.textContent = String(summary.replyChats || 0);
+    if (blockedEl) blockedEl.textContent = String(summary.blockedChats || 0);
+  }
+
+  function applyLocalPermission(chatId, permission) {
+    const item = chatItems().find((el) => el.getAttribute("data-chat-id") === chatId);
+    if (!item) return null;
+    item.setAttribute("data-chat-perm", permission);
+    const iconEl = item.querySelector("[data-perm-icon-for]");
+    if (iconEl) {
+      const next = permIconFor(permission);
+      iconEl.className = next.cls;
+      iconEl.setAttribute("aria-label", next.label);
+      iconEl.setAttribute("title", next.title);
+      iconEl.textContent = "";
+      iconEl.appendChild(svgNode(next.svg));
+    }
+    return item;
+  }
+
+  /* ---------------- Seleção múltipla (estilo WhatsApp) ---------------- */
+
+  const bulkBar = document.getElementById("bulk-bar");
+  const bulkCount = document.getElementById("bulk-count");
+  const checks = () => Array.from(document.querySelectorAll("[data-chat-check]"));
+  const itemOf = (input) => input.closest(".chat-item");
+  let bulkBusy = false;
+
+  function syncBulkBar() {
+    if (!bulkBar) return;
+    const selected = Array.from(selectedIds);
+    const count = selected.length;
+    checks().forEach((check) => {
+      const id = check.getAttribute("data-chat-check") || "";
+      check.checked = selectedIds.has(id);
+      itemOf(check)?.classList.toggle("is-checked", check.checked);
+    });
+    shell.classList.toggle("has-selection", count > 0);
+    bulkBar.hidden = count === 0;
+    const actionHint = document.getElementById("chat-selection-action-hint");
+    if (actionHint) actionHint.hidden = count === 0;
+    if (bulkCount) {
+      bulkCount.textContent = String(count);
+      bulkCount.setAttribute("aria-label", count === 1 ? "1 selecionado" : count + " selecionados");
+    }
+    const visibleBtn = bulkBar.querySelector("[data-bulk-visible]");
+    const replyBtn = bulkBar.querySelector('[data-bulk-action="reply"]');
+    if (replyBtn) {
+      replyBtn.disabled = count === 0;
+      const replyTitle = selected.length === 1
+        ? "Ler e enviar (liberar envio neste " + (scope === "grupos" ? "grupo" : "contato") + ")"
+        : "Ler e enviar (liberar envio nos selecionados)";
+      replyBtn.setAttribute("title", replyTitle);
+      replyBtn.setAttribute("aria-label", "Ler e enviar");
+    }
+    if (visibleBtn) {
+      const visible = visibleItems().map((item) => item.querySelector("[data-chat-check]")).filter(Boolean);
+      const allVisibleSelected = visible.length > 0 && visible.every((check) => selectedIds.has(check.getAttribute("data-chat-check")));
+      const visibleLabel = allVisibleSelected ? "Desmarcar visíveis" : "Selecionar visíveis";
+      visibleBtn.setAttribute("aria-label", visibleLabel);
+      visibleBtn.setAttribute("title", visibleLabel);
+      visibleBtn.classList.toggle("is-active", allVisibleSelected);
+      visibleBtn.setAttribute("aria-pressed", allVisibleSelected ? "true" : "false");
+    }
+  }
+
+  function clearSelection() {
+    selectedIds.clear();
+    syncBulkBar();
+  }
+
+  if (bulkBar) {
+    document.addEventListener("change", (event) => {
+      const target = event.target;
+      if (!target || !target.matches || !target.matches("[data-chat-check]")) return;
+      const id = target.getAttribute("data-chat-check") || "";
+      if (target.checked) selectedIds.add(id);
+      else selectedIds.delete(id);
+      syncBulkBar();
+    });
+
+    bulkBar.querySelector("[data-bulk-clear]")?.addEventListener("click", () => {
+      clearSelection();
+      checks()[0]?.focus();
+    });
+
+    bulkBar.querySelector("[data-bulk-visible]")?.addEventListener("click", () => {
+      const visible = visibleItems().map((item) => item.querySelector("[data-chat-check]")).filter(Boolean);
+      const allVisibleSelected = visible.length > 0 && visible.every((check) => selectedIds.has(check.getAttribute("data-chat-check")));
+      visible.forEach((check) => {
+        const id = check.getAttribute("data-chat-check") || "";
+        if (allVisibleSelected) selectedIds.delete(id);
+        else selectedIds.add(id);
+      });
+      syncBulkBar();
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || selectedIds.size === 0 || bulkBusy) return;
+      if (settingsModal && !settingsModal.hidden) return;
+      if (modal && !modal.hidden) return;
+      clearSelection();
+    });
+
+    bulkBar.querySelectorAll("[data-bulk-action]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const permission = btn.getAttribute("data-bulk-action") || "";
+        if (permission !== "blocked" && permission !== "read" && permission !== "reply") return;
+        const ids = Array.from(selectedIds);
+        if (ids.length === 0 || bulkBusy) return;
+        const previous = new Map(ids.map((id) => {
+          const item = chatItems().find((el) => el.getAttribute("data-chat-id") === id);
+          return [id, item?.getAttribute("data-chat-perm") || "blocked"];
+        }));
+        bulkBusy = true;
+        bulkBar.setAttribute("aria-busy", "true");
+        ids.forEach((id) => applyLocalPermission(id, permission));
+        try {
+          const res = await fetch("/api/chats/bulk-permission", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({ chats: ids, permission, tab: scope }),
+          });
+          if (!res.ok) throw new Error("Falha ao salvar");
+          const data = await res.json();
+          updateSummaryDom(data.summary);
+          if (data.counts) {
+            counts = data.counts;
+            updateChips();
+          }
+          const n = Number(data.updated || 0);
+          const verb = permission === "reply"
+            ? "em ler e enviar"
+            : permission === "read"
+              ? "em só leitura"
+              : (n === 1 ? "bloqueado" : "bloqueados");
+          const single = scope === "grupos" ? "1 grupo " : "1 contato ";
+          showToast((n === 1 ? single : n + " " + listNoun + " ") + verb + ".");
+          clearSelection();
+          // Com filtro ativo, a conversa pode ter saído do filtro: recarrega a página.
+          if (activeFilter !== "all") await fetchPage(0, false);
+        } catch {
+          previous.forEach((perm, id) => applyLocalPermission(id, perm));
+          showToast("Não foi possível atualizar os " + listNoun + " selecionados. Tente novamente.", true);
+        } finally {
+          bulkBusy = false;
+          bulkBar.removeAttribute("aria-busy");
+          syncBulkBar();
+        }
+      });
+    });
+  }
+
+  /* ---------------- Sincronização em segundo plano ---------------- */
+
+  function updateConnPill(phoneMasked) {
+    const pill = document.querySelector(".conn-pill");
+    if (!pill) return;
+    const label = Array.from(pill.querySelectorAll("span")).find(
+      (span) => !span.classList.contains("status-dot") && !span.classList.contains("sr-only"),
+    );
+    if (label) label.textContent = phoneMasked;
+  }
+
+  function setSyncBanner(visible, text) {
+    if (!syncBanner) return;
+    if (text && syncBannerText) syncBannerText.textContent = text;
+    syncBanner.hidden = !visible;
+    syncBanner.classList.toggle("hidden", !visible);
+  }
+
+  function clearJustConnectedParam() {
+    if (!justConnected) return;
+    const current = new window.URL(window.location.href);
+    if (!current.searchParams.has("just_connected")) return;
+    current.searchParams.delete("just_connected");
+    const next = current.pathname + (current.search ? current.search : "") + current.hash;
+    window.history.replaceState(window.history.state, "", next);
+  }
+
+  function scopeAllFromCounts(payload) {
+    if (!payload) return null;
+    const raw = scope === "grupos" ? payload.grupos : payload.conversas;
+    if (raw && typeof raw === "object") {
+      const value = Number(raw.all);
+      return Number.isFinite(value) ? value : null;
+    }
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  function applySyncData(data) {
+    if (!data) return false;
+    if (data.phoneMasked) updateConnPill(String(data.phoneMasked));
+    const nextAll = scopeAllFromCounts(data.counts);
+    if (nextAll === null) return false;
+    const changed = Number(counts.all) !== nextAll;
+    counts = { ...counts, all: nextAll };
+    updateChips();
+    return changed;
+  }
+
+  function idleOnFirstPage() {
+    return !loading && !requestController && !bulkBusy
+      && selectedIds.size === 0 && activeFilter === "all"
+      && !(searchInput && searchInput.value ? searchInput.value : "").trim()
+      && nextOffset <= pageSize;
+  }
+
+  async function runBackgroundSync(options = {}) {
+    const forced = options.force === true;
+    if (syncIndicator) syncIndicator.hidden = false;
+    setSyncBanner(true, justConnected ? JUST_CONNECTED_TEXT : SYNCING_TEXT);
+    try {
+      const res = await fetch(forced ? "/api/chats/sync?force=1" : "/api/chats/sync", {
+        method: "POST",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        setSyncBanner(false);
+        return;
+      }
+      const data = await res.json();
+      const changed = applySyncData(data);
+      // Nomes resolvidos podem mudar sem alterar a contagem: atualiza a página 0
+      // sempre que o sync concluiu e o usuário está parado na primeira página.
+      if ((data.synced || changed) && idleOnFirstPage()) await fetchPage(0, false);
+
+      const emptyAfterConnect = !forced && justConnected && Number(counts.all) === 0;
+      if (emptyAfterConnect && !followUpSyncDone) {
+        // Uma única repetição forçada: o WuzAPI pode levar alguns segundos para
+        // expor contatos/grupos logo após a conexão. O banner permanece visível
+        // até essa rodada terminar (ou até a lista deixar de estar vazia).
+        setSyncBanner(true, JUST_CONNECTED_TEXT);
+        if (!followUpSyncScheduled) {
+          followUpSyncScheduled = true;
+          window.setTimeout(() => {
+            followUpSyncDone = true;
+            void runBackgroundSync({ force: true });
+          }, 5000);
+        }
+        return;
+      }
+      setSyncBanner(false);
+      clearJustConnectedParam();
+    } catch {
+      // silencioso: a sincronização é best-effort
+      setSyncBanner(false);
+      if (forced) clearJustConnectedParam();
+    } finally {
+      if (syncIndicator) syncIndicator.hidden = true;
+    }
+  }
+
+  async function forceRefresh() {
+    if (refreshBusy) return;
+    refreshBusy = true;
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.classList.add("is-busy");
+      refreshBtn.setAttribute("aria-busy", "true");
+    }
+    setSyncBanner(true, SYNCING_TEXT);
+    if (syncIndicator) syncIndicator.hidden = false;
+    try {
+      const res = await fetch("/api/chats/sync?force=1", {
+        method: "POST",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error("sync failed");
+      const data = await res.json();
+      applySyncData(data);
+    } catch {
+      showToast("Não foi possível atualizar agora. Tente novamente.", true);
+    } finally {
+      refreshBusy = false;
+      if (refreshBtn) {
+        refreshBtn.disabled = false;
+        refreshBtn.classList.remove("is-busy");
+        refreshBtn.removeAttribute("aria-busy");
+      }
+      if (syncIndicator) syncIndicator.hidden = true;
+      // Sempre recarrega a primeira página: novos contatos, chats e nomes
+      // resolvidos aparecem imediatamente mesmo sem mudar a contagem.
+      await fetchPage(0, false);
+      setSyncBanner(false);
+      clearJustConnectedParam();
+    }
+  }
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => {
+      void forceRefresh();
+    });
+  }
+
+  syncBulkBar();
+  updateProgress();
+  announceResults();
+  if (justConnected) setSyncBanner(true, JUST_CONNECTED_TEXT);
+  void runBackgroundSync();
+})();
+
+/* ---------------- Avisos fecháveis do painel ---------------- */
+(() => {
+  const KEYS = ["permissionsIntro", "connectAssistantCta"];
+
+  function dismissedAttr(key) {
+    return "data-dismissed-" + key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+  }
+
+  function storageKey(key) {
+    return "zapiro.dismissed." + key;
+  }
+
+  function isDismissed(key) {
+    try {
+      return window.localStorage.getItem(storageKey(key)) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function applyDismissed() {
+    KEYS.forEach((key) => {
+      if (isDismissed(key)) document.documentElement.setAttribute(dismissedAttr(key), "");
+    });
+  }
+
+  document.addEventListener("click", (event) => {
+    const btn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-dismiss-notice]") : null;
+    if (!btn) return;
+    const key = btn.getAttribute("data-dismiss-notice") || "";
+    if (!KEYS.includes(key)) return;
+    event.preventDefault();
+    try {
+      window.localStorage.setItem(storageKey(key), "1");
+    } catch {
+      // Armazenamento bloqueado: fecha só nesta visita.
+    }
+    document.documentElement.setAttribute(dismissedAttr(key), "");
+    // O botão some junto com o aviso; move o foco para algo útil.
+    const next = key === "permissionsIntro"
+      ? document.getElementById("chat-search")
+      : document.querySelector(".next-step-banner-wrap + * input, .next-step-banner-wrap + * button");
+    if (next && typeof next.focus === "function") next.focus({ preventScroll: true });
+  });
+
+  // Voltar/avançar do navegador pode restaurar a página do bfcache.
+  window.addEventListener("pageshow", applyDismissed);
+  applyDismissed();
+  /* ---------------- Popover do status do número conectado ---------------- */
+
+  const connStatus = document.querySelector("[data-conn-status]");
+  const connToggle = connStatus ? connStatus.querySelector("[data-conn-status-toggle]") : null;
+  const connPopover = document.getElementById("conn-status-popover");
+  if (connStatus && connToggle && connPopover) {
+    const connClose = connPopover.querySelector("[data-conn-status-close]");
+    const placeConnPopover = () => {
+      const rect = connToggle.getBoundingClientRect();
+      connPopover.style.setProperty("--conn-popover-top", Math.round(rect.bottom + 8) + "px");
+      // Desktop: se ancorado à esquerda da pílula passar da borda direita, alinha pela direita.
+      connPopover.style.left = "";
+      connPopover.style.right = "";
+      if (window.innerWidth > 760) {
+        const width = connPopover.offsetWidth;
+        if (rect.left + width > window.innerWidth - 12) {
+          connPopover.style.left = "auto";
+          connPopover.style.right = "0";
+        }
+      }
+    };
+    const isConnOpen = () => !connPopover.hidden;
+    const openConnPopover = () => {
+      connPopover.hidden = false;
+      connToggle.setAttribute("aria-expanded", "true");
+      placeConnPopover();
+      if (connClose && typeof connClose.focus === "function") connClose.focus();
+    };
+    const closeConnPopover = (restoreFocus) => {
+      if (!isConnOpen()) return;
+      connPopover.hidden = true;
+      connToggle.setAttribute("aria-expanded", "false");
+      if (restoreFocus) connToggle.focus();
+    };
+    connToggle.addEventListener("click", () => {
+      if (isConnOpen()) closeConnPopover(false);
+      else openConnPopover();
+    });
+    if (connClose) connClose.addEventListener("click", () => closeConnPopover(true));
+    document.addEventListener("click", (event) => {
+      if (!isConnOpen()) return;
+      const target = event.target;
+      if (target instanceof window.Node && connStatus.contains(target)) return;
+      // O modal de confirmação do "Desconectar" fica fora do popover; não fecha ao interagir com ele.
+      const confirmModal = document.getElementById("confirm-modal");
+      if (confirmModal && target instanceof window.Node && confirmModal.contains(target)) return;
+      closeConnPopover(false);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (!isConnOpen() || event.key !== "Escape") return;
+      const confirmModal = document.getElementById("confirm-modal");
+      if (confirmModal && !confirmModal.hidden) return;
+      event.preventDefault();
+      closeConnPopover(true);
+    });
+    window.addEventListener("resize", () => {
+      if (isConnOpen()) placeConnPopover();
+    });
+  }
+
+})();
+
+/* ---------------- Tooltip explicativo do "Sincronizar histórico" (Privacidade) ---------------- */
+(() => {
+  const ROOT_SELECTOR = "[data-sync-history-tooltip]";
+  const TRIGGER_SELECTOR = "[data-sync-history-tooltip-trigger]";
+  const PANEL_SELECTOR = "[data-sync-history-tooltip-panel]";
+  const CLOSE_DELAY_MS = 180;
+
+  const states = new WeakMap();
+  let activeRoot = null;
+  let lastPointerType = "";
+
+  const isElement = (value) => value instanceof Element;
+  const isCoarsePointer = () => {
+    try {
+      return window.matchMedia("(hover: none), (pointer: coarse)").matches;
+    } catch {
+      return false;
+    }
+  };
+  const isFocusVisible = (el) => {
+    try {
+      return el.matches(":focus-visible");
+    } catch {
+      return true;
+    }
+  };
+  const rootFromNode = (node) => {
+    if (isElement(node)) return node.closest(ROOT_SELECTOR);
+    if (node && node.parentElement instanceof Element) return node.parentElement.closest(ROOT_SELECTOR);
+    return null;
+  };
+  const triggerFor = (root) => root.querySelector(TRIGGER_SELECTOR);
+  const panelFor = (root) => root.querySelector(PANEL_SELECTOR);
+  const stateFor = (root) => {
+    let state = states.get(root);
+    if (!state) {
+      state = { pinned: false, hovered: false, focused: false, closeTimer: null };
+      states.set(root, state);
+    }
+    return state;
+  };
+  const clearCloseTimer = (state) => {
+    if (state.closeTimer) {
+      window.clearTimeout(state.closeTimer);
+      state.closeTimer = null;
+    }
+  };
+  const isOpen = (root) => {
+    const panel = panelFor(root);
+    return Boolean(panel && !panel.hidden);
+  };
+  const placeTooltip = (trigger, panel) => {
+    if (!trigger.isConnected || !panel.isConnected) return;
+    const rect = trigger.getBoundingClientRect();
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    const top = Math.round(rect.bottom + 8);
+    if (viewportWidth <= 760) {
+      panel.style.removeProperty("--sync-tooltip-left");
+      panel.style.setProperty(
+        "--sync-tooltip-top",
+        Math.round(Math.max(12, Math.min(top, viewportHeight - 120))) + "px",
+      );
+      return;
+    }
+    const width = panel.offsetWidth || Math.min(360, Math.max(240, viewportWidth - 24));
+    let left = rect.left;
+    if (left + width > viewportWidth - 12) left = rect.right - width;
+    left = Math.max(12, Math.min(left, Math.max(12, viewportWidth - width - 12)));
+    panel.style.setProperty("--sync-tooltip-left", Math.round(left) + "px");
+    panel.style.setProperty(
+      "--sync-tooltip-top",
+      Math.round(Math.max(12, Math.min(top, viewportHeight - 12))) + "px",
+    );
+  };
+  const setOpen = (root, open) => {
+    const trigger = triggerFor(root);
+    const panel = panelFor(root);
+    if (!trigger || !panel) return;
+    panel.hidden = !open;
+    trigger.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) placeTooltip(trigger, panel);
+  };
+  const closeTooltip = (root, restoreFocus) => {
+    if (!root) return;
+    const state = stateFor(root);
+    clearCloseTimer(state);
+    state.pinned = false;
+    state.hovered = false;
+    state.focused = false;
+    if (root.isConnected) setOpen(root, false);
+    if (activeRoot === root) activeRoot = null;
+    if (restoreFocus && root.isConnected) {
+      const trigger = triggerFor(root);
+      if (trigger && typeof trigger.focus === "function") trigger.focus();
+    }
+  };
+  const openTooltip = (root) => {
+    if (!root || !root.isConnected) return;
+    if (activeRoot && activeRoot !== root && activeRoot.isConnected) closeTooltip(activeRoot, false);
+    activeRoot = root;
+    setOpen(root, true);
+  };
+  const scheduleClose = (root) => {
+    const state = stateFor(root);
+    if (state.pinned || state.hovered || state.focused) return;
+    clearCloseTimer(state);
+    state.closeTimer = window.setTimeout(() => {
+      state.closeTimer = null;
+      if (!state.pinned && !state.hovered && !state.focused) closeTooltip(root, false);
+    }, CLOSE_DELAY_MS);
+  };
+
+  document.addEventListener("pointerdown", (event) => {
+    lastPointerType = event.pointerType || "mouse";
+  }, true);
+
+  const handlePointerOver = (event) => {
+    if (event.pointerType === "touch") return;
+    const root = rootFromNode(event.target);
+    if (!root) return;
+    const state = stateFor(root);
+    clearCloseTimer(state);
+    state.hovered = true;
+    if (!isOpen(root) || activeRoot !== root) openTooltip(root);
+  };
+  const handlePointerOut = (event) => {
+    if (event.pointerType === "touch") return;
+    const root = rootFromNode(event.target);
+    if (!root) return;
+    const related = event.relatedTarget;
+    if (related instanceof Node && root.contains(related)) return;
+    const state = stateFor(root);
+    state.hovered = false;
+    if (!state.pinned && !state.focused) scheduleClose(root);
+  };
+  document.addEventListener("pointerover", handlePointerOver);
+  document.addEventListener("pointerout", handlePointerOut);
+  // Fallback para navegadores/eventos sintéticos que só disparam mouseover/mouseout.
+  document.addEventListener("mouseover", (event) => {
+    if (lastPointerType === "touch" || isCoarsePointer()) return;
+    handlePointerOver(event);
+  });
+  document.addEventListener("mouseout", (event) => {
+    if (lastPointerType === "touch" || isCoarsePointer()) return;
+    handlePointerOut(event);
+  });
+
+  document.addEventListener("focusin", (event) => {
+    const target = event.target;
+    if (!isElement(target)) return;
+    const trigger = target.closest(TRIGGER_SELECTOR);
+    if (!trigger) return;
+    if (lastPointerType === "touch" || isCoarsePointer()) return;
+    if (!isFocusVisible(trigger)) return;
+    const root = rootFromNode(trigger);
+    if (!root) return;
+    const state = stateFor(root);
+    state.focused = true;
+    clearCloseTimer(state);
+    if (!isOpen(root) || activeRoot !== root) openTooltip(root);
+  });
+
+  document.addEventListener("focusout", (event) => {
+    const root = rootFromNode(event.target);
+    if (!root) return;
+    const related = event.relatedTarget;
+    if (related instanceof Node && root.contains(related)) return;
+    const state = stateFor(root);
+    state.focused = false;
+    if (!state.pinned && !state.hovered) closeTooltip(root, false);
+  });
+
+  document.addEventListener("click", (event) => {
+    const target = event.target;
+    const trigger = isElement(target) ? target.closest(TRIGGER_SELECTOR) : null;
+    if (!trigger) {
+      if (activeRoot) {
+        if (!activeRoot.isConnected) {
+          activeRoot = null;
+        } else if (!(target instanceof Node) || !activeRoot.contains(target)) {
+          closeTooltip(activeRoot, false);
+        }
+      }
+      return;
+    }
+    const root = rootFromNode(trigger);
+    if (!root) return;
+    event.preventDefault();
+    const state = stateFor(root);
+    clearCloseTimer(state);
+    if (activeRoot && activeRoot !== root && activeRoot.isConnected) closeTooltip(activeRoot, false);
+    if (isOpen(root)) {
+      if (state.pinned) {
+        closeTooltip(root, false);
+      } else {
+        state.pinned = true;
+        activeRoot = root;
+        setOpen(root, true);
+      }
+    } else {
+      state.pinned = true;
+      openTooltip(root);
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !activeRoot) return;
+    const root = activeRoot;
+    if (!root.isConnected) {
+      activeRoot = null;
+      return;
+    }
+    event.preventDefault();
+    closeTooltip(root, true);
+  });
+
+  const reposition = () => {
+    if (!activeRoot) return;
+    if (!activeRoot.isConnected) {
+      activeRoot = null;
+      return;
+    }
+    const trigger = triggerFor(activeRoot);
+    const panel = panelFor(activeRoot);
+    if (trigger && panel && !panel.hidden) placeTooltip(trigger, panel);
+  };
+  window.addEventListener("resize", reposition);
+  window.addEventListener("scroll", reposition, true);
+})();

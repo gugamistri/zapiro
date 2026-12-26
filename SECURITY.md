@@ -1,0 +1,53 @@
+# Security Policy
+
+## Reporting a vulnerability
+
+Please report security vulnerabilities privately through **GitHub Security Advisories**: open the [Security tab](https://github.com/gugamistri/zapiro/security) of this repository and select **Report a vulnerability**. Do not open a public issue, and do not include real WhatsApp messages, phone numbers, credentials, or other personal data in your report.
+
+Please include the affected version or commit, a description of the impact, and the steps needed to reproduce the issue on a local instance. We aim to acknowledge reports within 5 business days and to coordinate a fix and disclosure timeline with the reporter. Please give us a reasonable opportunity to release a fix before disclosing details publicly.
+
+## Supported versions
+
+Security fixes are provided for the latest version on the `main` branch. Self-hosted operators are responsible for updating their own deployments.
+
+## Scope
+
+Security research should be performed on your own local or self-hosted instance. **Testing, scanning, or probing the hosted service at [zapiro.app](https://zapiro.app), or any other instance you do not operate, is explicitly out of scope and is not authorized.**
+
+## Threat model
+
+### What Zapiro protects
+
+- **Tenant isolation:** user data is isolated by `user_id` in the database, and message cache keys are scoped to each user.
+- **Restrictive sending defaults:** new chats are read-only, and sending is blocked until the user enables it for a specific chat. Users can also block chats entirely or use an allowlist mode.
+- **Sending guardrails:** messages can only be sent to existing chats that the user has enabled for sending. The same normalized message can be sent to at most 5 distinct recipients within 24 hours (by default). These limits reduce, but do not eliminate, the risk of WhatsApp restrictions or bans.
+- **Permission control:** no MCP tool can change chat permissions. Only the signed-in user can do so in the dashboard.
+- **Authorized MCP access:** OAuth 2.1 with PKCE S256, exact redirect URI validation, single-use authorization codes, rate limiting, and CSRF protection for cookie-authenticated actions.
+- **Memory-only message cache:** message content is encrypted with AES-256-GCM and stored in Redis with a TTL of 1, 6, or 24 hours. The included Redis configuration disables RDB snapshots and AOF persistence. Audio is downloaded on demand for transcription and discarded afterwards.
+- **Protected identifiers:** WhatsApp phone numbers and JIDs are stored in the application database using AES-256-GCM encryption and HMAC-SHA256 lookup hashes.
+
+### Residual risks and trust boundaries
+
+Zapiro is not end-to-end encrypted with respect to the server operator or the AI assistant you connect.
+
+- **Server operator:** anyone with root access to the host of a hosted instance can inspect server memory, environment variables, and encryption keys, and can access WhatsApp sessions. If you do not want to trust a hosting operator, you can self-host Zapiro on infrastructure you control.
+- **Persistent metadata:** the application database stores account emails, chat names, permissions, encrypted identifiers, sending records, and MCP call metadata. WuzAPI persists WhatsApp session keys and contact data. Memory-only storage applies to the message cache, not to all service data.
+- **AI assistants:** content returned by MCP tools is sent to the AI assistant you connect and is subject to that provider's policies and retention.
+- **Authentication provider:** Clerk processes account sign-in data.
+- **External transcription:** if you enable Deepgram or OpenAI, audio messages are sent to the selected provider for transcription. Transcription is disabled by default.
+- **Prompt injection:** incoming WhatsApp messages in chats available to an assistant may contain malicious instructions. Treat message content as untrusted data, grant sending permission only where necessary, and review actions taken by your assistant.
+- **Operating system and infrastructure:** memory may be written to disk by host swap, core dumps, or snapshots. Redis eviction or restarts can also remove cached messages earlier than their TTL.
+- **Unofficial WhatsApp API:** the connection depends on WuzAPI and WhatsApp behavior, and accounts may still be restricted or banned.
+
+## Self-hosting security checklist
+
+- [ ] Serve the app over **HTTPS** using a reverse proxy such as Caddy or Nginx, and set `PUBLIC_BASE_URL` to your HTTPS origin.
+- [ ] **Block `/webhooks/wuzapi` from the public internet** at the reverse proxy. WuzAPI calls this endpoint over the internal Docker network, and the webhook URL carries a secret in its query string. Make sure proxy logs do not record that query string.
+- [ ] Set `WUZAPI_HMAC_KEY` so webhook requests must also carry a valid signature.
+- [ ] Generate unique random secrets of **at least 32 bytes** for passwords, tokens, and keys, following the formats in [`.env.example`](.env.example). Restrict access to `.env` and never commit it.
+- [ ] Keep **PostgreSQL, Redis, and WuzAPI internal**. Do not publish their ports to the host or the internet.
+- [ ] Keep Redis persistence disabled (`--save "" --appendonly no`). Consider disabling or encrypting host swap and core dumps.
+- [ ] Encrypt and restrict access to backups of the **`wuzapi_pg`** volume and the `wuzapi_dbdata` volume: they contain WhatsApp session keys and related data. Protect `app_pg` backups and store encryption keys separately from backups.
+- [ ] Set `CONTROLLER_NAME` and `PRIVACY_CONTACT_EMAIL`, and review the privacy policy and terms before offering the service to other users.
+- [ ] The app trusts one reverse proxy hop (`trust proxy: 1`). Keep the app port bound to localhost so clients cannot reach it directly and forge forwarded headers; review this setting if you use additional proxies or a CDN.
+- [ ] Keep the host, container images, and dependencies updated, and monitor the service without logging message content or secrets.

@@ -1,0 +1,591 @@
+import type { AppConfig } from "../config.js";
+import { esc, ICONS, publicLayout, unofficialApiCallout } from "./layout.js";
+
+function transcribeDisclosure(config: AppConfig): string {
+  if (config.transcribeProvider === "deepgram") {
+    return `Deepgram (ativo neste servidor): apenas o áudio solicitado pelo agente é enviado para transcrição em pt-BR e o buffer em memória é zerado imediatamente após o retorno.`;
+  }
+  if (config.transcribeProvider === "openai") {
+    return `OpenAI / Whisper (ativo neste servidor): apenas o áudio solicitado pelo agente é enviado para transcrição em português e o buffer em memória é zerado imediatamente após o retorno.`;
+  }
+  return `Nenhum provedor de transcrição está ativo neste servidor no momento — nenhum áudio é enviado a terceiros.`;
+}
+
+function mailDisclosure(): string {
+  return `Autenticação e e-mails de login/verificação são processados pelo Clerk (provedor de identidade). Este servidor não envia e-mails de login nem armazena códigos de acesso.`;
+}
+
+export function landingPage(config: AppConfig, isLoggedIn = false): string {
+  const ctaHref = isLoggedIn ? "/" : "/signup";
+  const assistants = [
+    ["grok-bot", "Grok Bot", "SpaceX.ai"],
+    ["dots", "Dots", "OpenAI"],
+    ["duet", "Duet", "Anthropic"],
+    ["muse", "Muse", "Meta"],
+  ] as const;
+  const assistantsText = "Grok Bot (SpaceX.ai), Dots (OpenAI), Duet (Anthropic) ou Muse (Meta)";
+  const audioUsageCard =
+    config.transcribeProvider !== "none"
+      ? `<li class="card usage-item">
+          <div class="card-icon">${ICONS.mic}</div>
+          <h3>Transcrever e resumir áudios</h3>
+          <p>Peça a transcrição de um áudio recebido e um resumo do que foi dito, sob demanda.</p>
+          <p class="usage-prompt">“Transcreva e resuma o áudio que a Maria mandou.”</p>
+        </li>`
+      : "";
+  const assistantCards = assistants
+    .map(
+      ([file, name, company]) => `<li class="assistant-card">
+              <img src="/assets/assistant-${file}.svg" width="72" height="72" alt="" loading="lazy" decoding="async">
+              <span class="assistant-id"><span class="assistant-name">${name}</span><span class="assistant-company">${company}</span></span>
+            </li>`,
+    )
+    .join("\n            ");
+
+  const body = `
+    <section class="hero">
+      <div class="hero-inner">
+        <div>
+          <span class="eyebrow">${ICONS.chat} Seu WhatsApp + seu assistente de IA</span>
+          <h1>Seu WhatsApp conectado ao seu assistente de IA.</h1>
+          <p class="hero-lead">
+            Conecte em poucos minutos e peça para o <strong>${assistantsText}</strong> resumir conversas, encontrar recados e preparar respostas. <strong>Você escolhe</strong> o que ele pode ver.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-on-dark" href="${ctaHref}">${isLoggedIn ? "Abrir meu painel" : "Conectar meu WhatsApp"}</a>
+            <a class="btn btn-ghost-dark" href="/seguranca">${ICONS.lock} Como protegemos seus dados</a>
+          </div>
+          <p class="hero-cta-note">Grátis no primeiro número · Sem cartão · Leva 2 minutos</p>
+          <div class="hero-micro">
+            <span>${ICONS.check} Fácil de conectar</span>
+            <span>${ICONS.check} Você decide conversa por conversa</span>
+            <span>${ICONS.check} Nada aparece no painel</span>
+          </div>
+        </div>
+
+        <div class="hero-visual">
+          <figure class="hero-art">
+            <img src="/assets/hero-whatsapp-assistants.jpg" width="1152" height="864" alt="Mascote fofo do WhatsApp cercado por assistentes de IA de pelúcia, com ícones de conversa" decoding="async" fetchpriority="high">
+            <figcaption class="hero-art-caption">
+              <span>Você escolhe conversa por conversa</span>
+              <span>Suas mensagens não aparecem no painel</span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="assistants-showcase" aria-labelledby="assistants-title">
+      <div class="assistants-inner">
+        <p class="assistants-kicker">Feito para os assistentes always-on de cada empresa</p>
+        <h2 id="assistants-title" class="assistants-title">Seus assistentes favoritos, agora com o seu WhatsApp</h2>
+        <div class="assistants-compose">
+          <ul class="assistants-list">
+            ${assistantCards}
+          </ul>
+          <div class="assistants-link" aria-hidden="true"><span></span>${ICONS.chat}<span></span></div>
+          <div class="assistants-wa">
+            <img src="/assets/whatsapp-badge.svg" width="72" height="72" alt="" loading="lazy" decoding="async">
+            <span>Seu WhatsApp</span>
+          </div>
+        </div>
+        <p class="assistants-note">E outros assistentes compatíveis.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <div class="section-kicker">Por que usar</div>
+        <h2>Simples, privado e do seu jeito</h2>
+      </div>
+      <div class="grid-4">
+        <article class="card">
+          <div class="card-icon">${ICONS.qr}</div>
+          <h3>Conexão fácil</h3>
+          <p>Conecte seu WhatsApp em poucos minutos, com código de 8 dígitos ou QR code.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">${ICONS.shield}</div>
+          <h3>Privacidade total</h3>
+          <p>Você escolhe, conversa por conversa, o que o assistente pode ler ou responder. E nenhuma mensagem aparece no painel.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">${ICONS.clock}</div>
+          <h3>Sem salvar em disco</h3>
+          <p>As mensagens ficam protegidas só na memória temporária por 1, 6 ou 24 horas, como você preferir. Depois, somem automaticamente.</p>
+        </article>
+        <article class="card">
+          <div class="card-icon">${ICONS.check}</div>
+          <h3>Grátis no primeiro número</h3>
+          <p>Seu primeiro número de WhatsApp é 100% gratuito, sem cartão de crédito.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <div class="section-kicker">Leva 2 minutos</div>
+        <h2>Como conectar</h2>
+      </div>
+      <div class="grid-3">
+        <article class="card">
+          <div class="step-num">1</div>
+          <h3>Entre com seu e-mail</h3>
+          <p>Sem senha. É só usar o link mágico que chega no seu e-mail.</p>
+        </article>
+        <article class="card">
+          <div class="step-num">2</div>
+          <h3>Conecte com código de 8 dígitos ou QR code</h3>
+          <p>No WhatsApp do celular, abra os dispositivos conectados e digite o código de 8 dígitos ou leia o QR code.</p>
+        </article>
+        <article class="card">
+          <div class="step-num">3</div>
+          <h3>Escolha e conecte</h3>
+          <p>Diga quais conversas o assistente pode ver e conecte o ${assistantsText}.</p>
+        </article>
+      </div>
+      <p class="usage-jump"><a href="#como-usar">Já conectou? Veja o que pedir ao seu assistente ↓</a></p>
+    </section>
+
+    <section class="section usage-guide" id="como-usar" tabindex="-1" aria-labelledby="usage-title">
+      <div class="section-head">
+        <div class="section-kicker">Como usar</div>
+        <h2 id="usage-title">O que pedir ao seu assistente</h2>
+        <p>Depois de conectar, é só conversar com seu assistente em linguagem natural, como você faria com alguém do dia a dia.</p>
+      </div>
+
+      <p class="usage-subtitle">Na prática, o que pedir ao seu assistente</p>
+      <ul class="usage-grid">
+        <li class="card usage-item">
+          <div class="card-icon">${ICONS.chat}</div>
+          <h3>Resumir conversas e grupos</h3>
+          <p>Peça um panorama das últimas conversas ou foque em um grupo específico.</p>
+          <p class="usage-prompt">“Resuma minhas últimas conversas do WhatsApp.”</p>
+          <p class="usage-prompt">“O que rolou hoje no grupo da família?”</p>
+        </li>
+        <li class="card usage-item">
+          <div class="card-icon">${ICONS.search}</div>
+          <h3>Buscar recados, links ou decisões</h3>
+          <p>Encontre algo que passou em conversas que você liberou para leitura.</p>
+          <p class="usage-prompt">“Procure o link da reunião que o João mandou.”</p>
+          <p class="usage-prompt">“Qual foi a decisão sobre o orçamento no grupo do projeto?”</p>
+        </li>
+        <li class="card usage-item">
+          <div class="card-icon">${ICONS.clock}</div>
+          <h3>Puxar histórico mais antigo sob demanda</h3>
+          <p>Normalmente o assistente só vê as mensagens dentro da retenção que você escolheu (1, 6 ou 24 horas). Quando precisar de algo mais antigo, ele pode pedir mais histórico de uma conversa específica — e essas mensagens ficam disponíveis por 1 hora, só na memória temporária.</p>
+          <p class="usage-prompt">“Preciso de mensagens mais antigas do grupo X, pode buscar o histórico anterior?”</p>
+        </li>
+        ${audioUsageCard}
+        <li class="card usage-item">
+          <div class="card-icon">${ICONS.send}</div>
+          <h3>Redigir e enviar mensagens</h3>
+          <p>O envio só funciona nas conversas ou grupos em que você liberou “Ler e enviar”, um a um, sem envio em lote. Vale confirmar o texto antes de enviar.</p>
+          <p class="usage-prompt">“Escreva uma resposta para a Ana confirmando o horário de amanhã.”</p>
+        </li>
+      </ul>
+
+      <div class="usage-perms">
+        <div class="usage-perms-head">
+          <h3 class="usage-subtitle">Permissões na prática</h3>
+          <p class="usage-perms-lead">Você decide conversa por conversa nas abas Contatos e Grupos do painel. <a href="/seguranca">Veja os detalhes de segurança</a>.</p>
+        </div>
+        <div class="usage-perm-grid">
+          <article class="usage-perm usage-perm-blocked">
+            <div class="usage-perm-title">${ICONS.ban}<h4>Bloqueado</h4></div>
+            <p>O assistente não vê nada dessa conversa.</p>
+          </article>
+          <article class="usage-perm usage-perm-read">
+            <div class="usage-perm-title">${ICONS.eye}<h4>Só leitura</h4></div>
+            <p>Padrão em conversas individuais e grupos novos — o assistente lê e resume, mas não envia.</p>
+          </article>
+          <article class="usage-perm usage-perm-reply">
+            <div class="usage-perm-title">${ICONS.send}<h4>Ler e enviar</h4></div>
+            <p>Você libera um a um; aí o assistente pode redigir e enviar, sem envio em lote.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="callout callout-warn" role="note">
+        ${ICONS.alert}
+        <div>
+          <strong>Serviço independente</strong>
+          O Zapiro não é afiliado ao WhatsApp e usa uma conexão não oficial. Use com moderação. <a href="/termos#api-nao-oficial">Saiba mais</a>.
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <div class="section-kicker">Perguntas frequentes</div>
+        <h2>Dúvidas comuns</h2>
+      </div>
+      <div class="faq-list">
+        <details class="faq-item">
+          <summary>Quais assistentes posso conectar?</summary>
+          <div class="faq-body">${assistantsText} e outros assistentes compatíveis.</div>
+        </details>
+        <details class="faq-item">
+          <summary>É grátis?</summary>
+          <div class="faq-body">Sim. Seu primeiro número de WhatsApp é 100% gratuito, sem cartão de crédito.</div>
+        </details>
+        <details class="faq-item">
+          <summary>O assistente pode mandar mensagem sozinho?</summary>
+          <div class="faq-body">Não. Ele só responde nas conversas em que você liberar o envio, uma por uma.</div>
+        </details>
+        <details class="faq-item">
+          <summary>Minhas mensagens aparecem no painel?</summary>
+          <div class="faq-body">Não. O painel mostra só os nomes das conversas e o que você liberou.</div>
+        </details>
+        <details class="faq-item">
+          <summary>Por quanto tempo as mensagens ficam guardadas?</summary>
+          <div class="faq-body">Pouco tempo: só na memória temporária, sem salvar em disco, por 1, 6 ou 24 horas, como você escolher. Depois, somem automaticamente. Você também pode apagar tudo quando quiser.</div>
+        </details>
+        <details class="faq-item">
+          <summary>E se eu quiser sair?</summary>
+          <div class="faq-body">É só desconectar e apagar tudo em 1 clique.</div>
+        </details>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="cta-band">
+        <div>
+          <h2>Conecte seu WhatsApp ao seu assistente</h2>
+          <p>Fácil, privado e grátis no primeiro número.</p>
+        </div>
+        <div class="hero-actions">
+          <a class="btn btn-on-dark" href="${ctaHref}">${isLoggedIn ? "Ir para o painel" : "Começar grátis"}</a>
+          <a class="btn btn-ghost-dark" href="/seguranca">Como protegemos seus dados</a>
+        </div>
+        <p class="cta-band-note">Grátis no primeiro número · Sem cartão · Leva 2 minutos</p>
+      </div>
+    </section>
+
+    <div class="mobile-cta-bar" role="region" aria-label="Criar conta ou entrar">
+      ${
+        isLoggedIn
+          ? `<a class="btn mobile-cta-primary" href="/">Abrir meu painel</a>`
+          : `<a class="btn mobile-cta-primary" href="${ctaHref}">Criar conta grátis</a>
+      <a class="btn mobile-cta-secondary" href="/login">Entrar</a>`
+      }
+    </div>`;
+
+  return publicLayout({
+    title: "Seu WhatsApp no seu assistente de IA",
+    shareTitle: "Zapiro — Seu WhatsApp no seu assistente de IA",
+    description: "Resuma conversas, busque recados e responda no WhatsApp com sua IA. Grátis no 1º número.",
+    path: "/",
+    active: "home",
+    isLoggedIn,
+    config,
+    body,
+  });
+}
+
+export function privacyPage(config: AppConfig, isLoggedIn = false): string {
+  const updated = "20 de dezembro de 2026";
+  const body = `
+    <div class="doc-wrap">
+      <article class="doc-card">
+        <div class="stack-sm">
+          <span class="badge badge-navy" style="width:fit-content;">LGPD · Lei nº 13.709/2018</span>
+          <h1>Política de Privacidade</h1>
+          <p class="doc-meta">Última atualização: ${updated} · Controlador: <strong>${esc(config.controllerName)}</strong> · Contato/DPO: <a href="mailto:${esc(config.privacyContactEmail)}">${esc(config.privacyContactEmail)}</a></p>
+        </div>
+
+        <p>Esta política explica, em linguagem simples e transparente, quais dados são tratados pelo <strong>Zapiro</strong>, onde ficam armazenados, por quanto tempo são mantidos e como você pode revogar acessos ou apagar tudo imediatamente.</p>
+
+        <p class="small muted">Integração não oficial do WhatsApp: <a href="/termos#api-nao-oficial">entenda os riscos</a>.</p>
+
+        <section class="doc-section">
+          <h2>1. Quais dados tratamos</h2>
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Dado</th><th>Como é armazenado</th><th>Finalidade</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>E-mail da conta</td>
+                  <td>Banco Postgres interno (texto)</td>
+                  <td>Autenticação sem senha (código/link mágico) e vínculo de 1 número por e-mail.</td>
+                </tr>
+                <tr>
+                  <td>Códigos de login, sessões e tokens OAuth</td>
+                  <td>Apenas hash SHA-256</td>
+                  <td>Autenticar sua sessão no painel e os assistentes de IA autorizados.</td>
+                </tr>
+                <tr>
+                  <td>Seu número de WhatsApp</td>
+                  <td>Nunca em texto claro: HMAC-SHA256 (para garantir 1 número por e-mail) + AES-256-GCM (para exibir mascarado, 4 primeiros e 4 últimos dígitos)</td>
+                  <td>Vincular o número à sua conta.</td>
+                </tr>
+                <tr>
+                  <td>Sessão do WhatsApp e token da integração não oficial</td>
+                  <td>Criptografado (AES-256-GCM no app; volume interno da integração)</td>
+                  <td>Manter o aparelho conectado para sincronizar e enviar mensagens autorizadas.</td>
+                </tr>
+                <tr>
+                  <td>Lista de conversas (nome e permissão)</td>
+                  <td>Metadados no Postgres; identificador da conversa/telefone protegido por HMAC-SHA256 e AES-256-GCM (nunca em texto claro)</td>
+                  <td>Exibir o painel de permissões estilo WhatsApp para você controlar o acesso.</td>
+                </tr>
+                <tr>
+                  <td>Texto das mensagens recentes</td>
+                  <td><strong>Zero persistência em disco</strong>: cache volátil em memória (Redis), criptografado (AES-256-GCM), com expiração curta</td>
+                  <td>Permitir leitura e busca rápida pelo agente apenas nas conversas permitidas.</td>
+                </tr>
+                <tr>
+                  <td>Arquivos de áudio, imagem, vídeo e documentos</td>
+                  <td><strong>Zero armazenamento no banco do app</strong></td>
+                  <td>Apenas metadados criptografados para baixar o áudio sob demanda, transcrever em memória e descartar (<code>fill(0)</code>).</td>
+                </tr>
+                <tr>
+                  <td>Registro de envio (<code>send_log</code>)</td>
+                  <td>Hash SHA-256 do conteúdo + hash HMAC-SHA256 do chat (sem telefone)</td>
+                  <td>Aplicar a trava anti-spam (máximo de 5 destinatários para a mesma mensagem em 24h).</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Permissões por padrão:</strong> conversas individuais e grupos novos começam em <em>Só leitura</em> e o envio só é liberado quando você escolhe <em>Ler e enviar</em> em uma conversa ou grupo específico. Você pode bloquear ou liberar o envio quando quiser.</p>
+        </section>
+
+        <section class="doc-section">
+          <h2>2. O que NÃO fazemos com seus dados</h2>
+          <ul>
+            <li>Não vendemos, alugamos ou compartilhamos suas mensagens com anunciantes ou corretoras de dados.</li>
+            <li>Não utilizamos suas conversas para treinar modelos próprios de IA.</li>
+            <li>Não carregamos fontes externas (como Google Fonts), scripts de analytics de terceiros ou pixels de rastreamento nas páginas do painel.</li>
+            <li>Não permitimos que agentes de IA alterem suas permissões ou acessem conversas bloqueadas.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section">
+          <h2>3. Retenção e expiração automática</h2>
+          <p>Você escolhe por quanto tempo o cache temporário em memória mantém as mensagens de texto, diretamente no painel: <strong>1 hora, 6 horas ou 24 horas (padrão e máximo)</strong>. Não é retenção zero: o texto fica disponível para as tools do agente durante esse prazo e depois expira sozinho.</p>
+          <ul>
+            <li>Ao reduzir o prazo (por exemplo, de 24 para 1 hora), a expiração das mensagens existentes é recalculada imediatamente e o excesso é excluído.</li>
+            <li>Reiniciar o serviço de cache ou o servidor apaga todo o cache de mensagens.</li>
+            <li>Uma rotina automática do servidor remove mensagens expiradas a cada <strong>30 segundos</strong>.</li>
+            <li>Você também pode clicar em <strong>Limpar apenas o cache de mensagens</strong> a qualquer momento para zerar o texto salvo sem desconectar o número.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section">
+          <h2>4. Serviços terceiros (operadores) e agentes conectados</h2>
+          <p>Dependendo da configuração deste servidor, os seguintes serviços podem participar estritamente das operações abaixo:</p>
+          <ul>
+            <li><strong>E-mail transacional:</strong> ${mailDisclosure()}</li>
+            <li><strong>Transcrição de áudio (opcional):</strong> ${transcribeDisclosure(config)}</li>
+            <li><strong>Agentes de IA autorizados por você (OAuth 2.1):</strong> quando você clica em <em>Permitir</em> na tela de autorização OAuth, o agente passa a receber apenas os dados das conversas que você liberou. O tratamento posterior dessas informações pelo agente segue a política de privacidade do próprio provedor do agente que você escolheu.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section">
+          <h2>5. Segurança técnica</h2>
+          <p>Utilizamos criptografia autenticada <strong>AES-256-GCM</strong> com vetor aleatório por mensagem, hashes <strong>SHA-256</strong> para segredos, cookies <code>HttpOnly</code> + <code>SameSite=Lax</code> (e <code>Secure</code> em HTTPS), OAuth 2.1 com PKCE <strong>S256</strong> e validação de assinatura HMAC nos webhooks (quando configurada). Mais detalhes estão em <a href="/seguranca">Segurança &amp; Arquitetura</a>.</p>
+        </section>
+
+        <section class="doc-section">
+          <h2>6. Seus direitos (LGPD) e exclusão imediata</h2>
+          <p>Você pode exercer seus direitos de confirmação, acesso, correção, revogação de consentimento e eliminação de dados diretamente pelo painel ou entrando em contato em <a href="mailto:${esc(config.privacyContactEmail)}">${esc(config.privacyContactEmail)}</a>:</p>
+          <ul>
+            <li><strong>Revogar agente:</strong> na aba <em>Agentes</em> do painel, encerre imediatamente os tokens OAuth de qualquer cliente conectado.</li>
+            <li><strong>Limpar cache:</strong> na aba <em>Privacidade &amp; Dados</em>, apague todas as mensagens em cache mantendo o aparelho conectado.</li>
+            <li><strong>Desconectar e apagar tudo agora:</strong> faz logout no WhatsApp, remove a integração não oficial e apaga o cache de mensagens em memória e exclui do banco local suas conversas, histórico de envio, tokens OAuth e vínculo de aparelho.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section">
+          <h2>7. Bases legais</h2>
+          <p>O tratamento de dados ocorre principalmente mediante <strong>execução de contrato / serviço solicitado por você</strong> (art. 7º, V da LGPD) e <strong>consentimento explícito</strong> (art. 7º, I) ao parear o número e autorizar agentes OAuth, além de <strong>legítimo interesse de segurança e prevenção a abuso</strong> (art. 7º, IX) nas travas técnicas de envio.</p>
+        </section>
+
+        <div class="row-between" style="padding-top:0.5rem;border-top:1px solid var(--line);">
+          <a class="btn btn-secondary btn-sm" href="/seguranca">Ver arquitetura de segurança</a>
+          <a class="btn btn-primary btn-sm" href="${isLoggedIn ? "/?tab=privacidade" : "/login"}">${isLoggedIn ? "Gerenciar meus dados" : "Entrar na conta"}</a>
+        </div>
+      </article>
+    </div>`;
+
+  return publicLayout({
+    title: "Política de Privacidade",
+    path: "/privacidade",
+    description: "Política de Privacidade do Zapiro em conformidade com a LGPD: armazenamento, criptografia, retenção e exclusão.",
+    active: "privacy",
+    isLoggedIn,
+    config,
+    body,
+  });
+}
+
+export function termsPage(config: AppConfig, isLoggedIn = false): string {
+  const updated = "20 de dezembro de 2026";
+  const body = `
+    <div class="doc-wrap">
+      <article class="doc-card">
+        <div class="stack-sm">
+          <span class="badge badge-navy" style="width:fit-content;">Uso consciente e transparente</span>
+          <h1>Termos de Uso</h1>
+          <p class="doc-meta">Última atualização: ${updated} · Responsável: <strong>${esc(config.controllerName)}</strong> · Contato: <a href="mailto:${esc(config.privacyContactEmail)}">${esc(config.privacyContactEmail)}</a></p>
+        </div>
+
+        <section class="doc-section" id="api-nao-oficial">
+          <h2>1. Uso de API não oficial e risco de bloqueio do número</h2>
+          <div class="callout callout-warn" role="note">
+            ${ICONS.alert}
+            <div>
+              <strong>Leia com atenção antes de parear seu número</strong>
+              O Zapiro é um produto independente e <strong>não possui qualquer afiliação, parceria, patrocínio ou endosso da Meta Platforms, Inc. ou do WhatsApp LLC</strong>. A conexão é realizada por meio de uma integração <strong>não oficial</strong> baseada no protocolo do WhatsApp Web.
+            </div>
+          </div>
+          <p>Ao conectar seu número de WhatsApp, você reconhece e concorda que:</p>
+          <ul>
+            <li>O uso de clientes e integrações não oficiais pode contrariar os Termos de Serviço do WhatsApp / Meta.</li>
+            <li><strong>Existe risco real de desconexão, limitação temporária, verificação adicional ou banimento permanente do número</strong> conectado, mesmo em uso moderado.</li>
+            <li>O ${esc(config.controllerName)} <strong>não garante</strong> disponibilidade ininterrupta da sessão do WhatsApp nem se responsabiliza por suspensões, bloqueios ou perda de acesso aplicados pela Meta.</li>
+            <li><strong>Recomendação de segurança:</strong> avalie cuidadosamente antes de conectar um número crítico de trabalho; mantenha as permissões de envio restritas apenas a conversas necessárias e evite qualquer padrão repetitivo ou automatizado em massa.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section">
+          <h2>2. Escopo do serviço</h2>
+          <p>O Zapiro foi projetado para uso pessoal e produtivo como uma <strong>caixa de entrada consultável</strong> para assistentes e agentes de IA, com conexão segura via OAuth 2.1. Ele não é um sistema de disparo em massa, CRM, chatbot comercial nem ferramenta de marketing não solicitado.</p>
+          <ul>
+            <li>Cada conta (e-mail) pode conectar <strong>apenas 1 número de WhatsApp</strong>.</li>
+            <li>Para proteger seu número e terceiros, o servidor aplica travas fixas: envio apenas em chats marcados como <em>Ler e enviar</em>, somente para conversas já existentes no histórico e limite de até <strong>5 destinatários</strong> para a mesma mensagem em uma janela de 24 horas.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section">
+          <h2>3. Responsabilidades do usuário</h2>
+          <ul>
+            <li>Você é o único responsável por quais conversas libera para leitura ou envio e por revisar as ações do agente de IA que conectar à sua conta.</li>
+            <li>Você declara ter autorização e base legal para tratar mensagens e contatos da conta conectada, respeitando a privacidade de terceiros e a legislação aplicável (incluindo LGPD e Marco Civil da Internet).</li>
+            <li>É proibido utilizar o serviço para spam, assédio, golpes, envio de conteúdo ilegal ou contorno das travas técnicas de segurança.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section">
+          <h2>4. Limitação de responsabilidade</h2>
+          <p>O serviço é fornecido "no estado em que se encontra". Embora adotemos boas práticas de criptografia e controle de acesso, não nos responsabilizamos por: (i) bloqueios ou restrições impostos pela Meta/WhatsApp; (ii) respostas geradas ou ações executadas por agentes de IA externos autorizados por você; (iii) falhas decorrentes de indisponibilidade de terceiros (provedores de e-mail, transcrição ou WhatsApp).</p>
+        </section>
+
+        <section class="doc-section">
+          <h2>5. Encerramento e apagamento</h2>
+          <p>Você pode encerrar o uso a qualquer momento usando o botão <strong>Desconectar e apagar tudo agora</strong> dentro do painel. O serviço também pode ser suspenso ou encerrado caso identifique uso abusivo que coloque em risco a infraestrutura ou outros usuários.</p>
+        </section>
+
+        <section class="doc-section">
+          <h2>6. Alterações e contato</h2>
+          <p>Estes termos podem ser atualizados periodicamente para refletir melhorias de segurança ou exigências legais, sempre indicando a data de atualização acima. Dúvidas podem ser enviadas para <a href="mailto:${esc(config.privacyContactEmail)}">${esc(config.privacyContactEmail)}</a>.</p>
+        </section>
+
+        <div class="row-between" style="padding-top:0.5rem;border-top:1px solid var(--line);">
+          <a class="btn btn-secondary btn-sm" href="/privacidade">Ver Política de Privacidade</a>
+          <a class="btn btn-primary btn-sm" href="${isLoggedIn ? "/" : "/login"}">${isLoggedIn ? "Voltar ao painel" : "Entrar na conta"}</a>
+        </div>
+      </article>
+    </div>`;
+
+  return publicLayout({
+    title: "Termos de Uso",
+    path: "/termos",
+    description: "Termos de Uso do Zapiro, incluindo aviso transparente sobre uso de API não oficial e risco de bloqueio do número.",
+    active: "terms",
+    isLoggedIn,
+    config,
+    body,
+  });
+}
+
+export function securityPage(config: AppConfig, isLoggedIn = false): string {
+  const body = `
+    <div class="doc-wrap">
+      <article class="doc-card">
+        <div class="stack-sm">
+          <span class="badge badge-navy" style="width:fit-content;">Arquitetura verificável</span>
+          <h1>Segurança &amp; Arquitetura</h1>
+          <p class="doc-meta">Resumo técnico fiel ao código em execução — sem promessas vagas.</p>
+        </div>
+
+        <p>Projetamos o Zapiro para reduzir ao mínimo a superfície de risco: o agente de IA nunca recebe sua sessão do WhatsApp, nunca vê sua chave de criptografia e nunca tem permissão para mudar regras de acesso.</p>
+
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr><th>Camada</th><th>Proteção implementada</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Criptografia de texto</strong></td>
+                <td>AES-256-GCM com IV aleatório de 12 bytes e tag de autenticação por mensagem (<code>v1.iv.tag.ciphertext</code>). Chaves mantidas em variável de ambiente dedicada.</td>
+              </tr>
+              <tr>
+                <td><strong>Mídia e áudios</strong></td>
+                <td>Nenhum arquivo de áudio/imagem/vídeo é persistido no banco do app. Áudios são baixados sob demanda em memória, transcritos (se ativo) e sobrescritos com zeros (<code>audio.fill(0)</code>) em bloco <code>finally</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Autenticação do painel</strong></td>
+                <td>Login sem senha com código de 6 dígitos / link mágico (expira em 15 min, uso único, salvo como hash SHA-256). Cookie de sessão <code>HttpOnly</code>, <code>SameSite=Lax</code> e <code>Secure</code> em HTTPS.</td>
+              </tr>
+              <tr>
+                <td><strong>Autenticação do agente de IA</strong></td>
+                <td>OAuth 2.1 com PKCE <strong>S256 obrigatório</strong>, Dynamic Client Registration, tokens opacos de 1 hora (refresh de 30 dias) guardados apenas como hash SHA-256 e revogáveis no painel.</td>
+              </tr>
+              <tr>
+                <td><strong>Isolamento das ferramentas do agente</strong></td>
+                <td>Apenas 5 tools: <code>list_chats</code>, <code>get_messages</code>, <code>search_messages</code>, <code>send_message</code> e <code>sync_chat_history</code>. Nenhuma tool consegue alterar permissões ou modo da conta.</td>
+              </tr>
+              <tr>
+                <td><strong>Travas fixas de envio</strong></td>
+                <td>(1) Chat explicitamente em <em>Ler e enviar</em>; (2) chat já existente no histórico; (3) limite máximo de 5 destinatários distintos para a mesma mensagem normalizada em 24 horas.</td>
+              </tr>
+              <tr>
+                <td><strong>Isolamento de rede</strong></td>
+                <td>No deploy recomendado via Docker Compose, apenas o serviço <code>app</code> fica exposto atrás de HTTPS. A integração não oficial, os dois bancos Postgres e o Redis (somente em memória) ficam apenas na rede interna.</td>
+              </tr>
+              <tr>
+                <td><strong>Webhooks internos</strong></td>
+                <td>Cada conta possui um segredo próprio validado por hash SHA-256 e suporte opcional a assinatura HMAC-SHA256 em tempo constante (<code>timingSafeEqual</code>).</td>
+              </tr>
+              <tr>
+                <td><strong>Privacidade no navegador</strong></td>
+                <td>Zero fontes externas (sem Google Fonts), zero analytics de terceiros, zero CDN de scripts. Todo CSS e JS é servido localmente pelo próprio app.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <section class="doc-section">
+          <h2>Comportamento padrão das permissões</h2>
+          <ul>
+            <li><strong>Conversas individuais novas:</strong> iniciam em <em>Só leitura</em> (envio sempre bloqueado). Você pode bloquear qualquer contato, liberar o envio ou mudar o modo da conta para <em>Só o que eu liberar</em>.</li>
+            <li><strong>Grupos novos:</strong> iniciam em <em>Só leitura</em>, como as conversas individuais. Você pode bloquear um grupo ou liberar o envio quando quiser.</li>
+            <li><strong>Envio em lote:</strong> propositalmente desabilitado. Ativar envio requer uma ação individual sua em cada conversa.</li>
+          </ul>
+        </section>
+
+        ${unofficialApiCallout(true)}
+
+        <div class="row-between" style="padding-top:0.5rem;border-top:1px solid var(--line);">
+          <a class="btn btn-secondary btn-sm" href="/privacidade">Política de Privacidade</a>
+          <a class="btn btn-primary btn-sm" href="${isLoggedIn ? "/?tab=privacidade" : "/login"}">${isLoggedIn ? "Ver meus dados no painel" : "Começar agora"}</a>
+        </div>
+      </article>
+    </div>`;
+
+  return publicLayout({
+    title: "Segurança e Arquitetura",
+    path: "/seguranca",
+    description: "Detalhes técnicos de criptografia AES-256-GCM, OAuth 2.1 PKCE, descarte de áudio e travas de envio do Zapiro.",
+    active: "security",
+    isLoggedIn,
+    config,
+    body,
+  });
+}

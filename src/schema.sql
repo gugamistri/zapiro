@@ -1,0 +1,110 @@
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  clerk_user_id TEXT,
+  permission_mode TEXT NOT NULL DEFAULT 'except_blocked',
+  retention_days INTEGER NOT NULL DEFAULT 7,
+  -- Retenção do cache efêmero de mensagens, em horas (1, 6 ou 24).
+  retention_hours INTEGER NOT NULL DEFAULT 24,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_clerk_user_id_uq
+  ON users (clerk_user_id)
+  WHERE clerk_user_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS wa_accounts (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  -- Telefone nunca em texto claro: HMAC-SHA256 (unicidade) + AES-256-GCM (exibição mascarada).
+  phone_hash TEXT,
+  phone_enc TEXT,
+  wuzapi_user_id TEXT,
+  wuzapi_token_enc TEXT NOT NULL,
+  webhook_secret_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  pairing_code TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS chats (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  -- JID (telefone) nunca em texto claro: HMAC-SHA256 como chave + AES-256-GCM para uso em memória.
+  jid_hash TEXT NOT NULL,
+  jid_enc TEXT NOT NULL,
+  name TEXT,
+  is_group BOOLEAN NOT NULL,
+  permission TEXT NOT NULL DEFAULT 'read',
+  last_message_at TIMESTAMPTZ,
+  PRIMARY KEY (user_id, jid_hash)
+);
+
+-- Paginação por aba: escopo (individuais/grupos) ordenado por recência.
+CREATE INDEX IF NOT EXISTS chats_user_group_recent_idx ON chats (user_id, is_group, last_message_at DESC NULLS LAST);
+CREATE INDEX IF NOT EXISTS chats_user_recent_idx ON chats (user_id, last_message_at DESC NULLS LAST);
+
+-- Mensagens NÃO ficam no Postgres: vivem só no cache efêmero em RAM (Redis), ver src/message-cache.ts.
+
+CREATE TABLE IF NOT EXISTS send_log (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  jid_hash TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  sent_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS send_log_window_idx ON send_log (user_id, content_hash, sent_at);
+
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id TEXT PRIMARY KEY,
+  client_secret_hash TEXT,
+  client_name TEXT,
+  redirect_uris TEXT NOT NULL,
+  token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS oauth_codes (
+  code_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  redirect_uri TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  resource TEXT,
+  scope TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+  token_hash TEXT PRIMARY KEY,
+  refresh_hash TEXT UNIQUE,
+  client_id TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  resource TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  refresh_expires_at TIMESTAMPTZ,
+  revoked_at TIMESTAMPTZ
+);
+
+-- Telemetria operacional das chamadas MCP: só metadados, nunca conteúdo de mensagens,
+-- texto buscado, nomes, telefones, JIDs ou mensagens de erro brutas.
+CREATE TABLE IF NOT EXISTS mcp_call_log (
+  id BIGSERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  client_id TEXT,
+  client_name TEXT,
+  tool_name TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  error_code TEXT,
+  latency_ms INTEGER NOT NULL,
+  result_count INTEGER,
+  is_group BOOLEAN,
+  retention_hours INTEGER,
+  sync_status TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS mcp_call_log_created_idx ON mcp_call_log (created_at DESC);
+CREATE INDEX IF NOT EXISTS mcp_call_log_user_created_idx ON mcp_call_log (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS mcp_call_log_tool_created_idx ON mcp_call_log (tool_name, created_at DESC);

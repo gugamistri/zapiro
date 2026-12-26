@@ -1,0 +1,1171 @@
+import type { AppConfig, ChatPermission, PermissionMode } from "./config.js";
+import { mcpResourceUrl } from "./config.js";
+import { canRead } from "./permissions.js";
+import { COUNTRY_OPTIONS, findCountry, inferCountryCode, isLidJid, nationalPhonePart } from "./phone.js";
+import type { ActiveAgentRow, ChatListCounts, ChatPageResult, ChatRow, McpUsageSummary, PrivacySummary } from "./store.js";
+import {
+  avatarColorIndex,
+  baseDocument,
+  brandMarkup,
+  esc,
+  formatDateTime,
+  formatShortTime,
+  ICONS,
+  initialsFromLabel,
+  chatDisplayLabel,
+  obfuscatePhone,
+  versionedAssetUrl,
+} from "./views/layout.js";
+
+// Reexporta os helpers de formatação para a API (/api/chats) usar a mesma
+// lógica do SSR, sem duplicação.
+export {
+  avatarColorIndex,
+  chatDisplayLabel,
+  formatShortTime,
+  initialsFromLabel,
+  obfuscatePhone,
+} from "./views/layout.js";
+
+export type PanelTab = "conversas" | "grupos" | "agentes" | "privacidade";
+
+function appHeader(input: {
+  email: string;
+  phone: string | null;
+  activeTab?: PanelTab;
+  connected?: boolean;
+  /** Etapa do pareamento (só na tela de conexão): 1 = informar número, 2 = confirmar no WhatsApp. */
+  pairingStep?: 1 | 2;
+  /** Dados do popover do status do número (só no painel conectado). */
+  statusDetails?: PhoneStatusDetails;
+}): string {
+  const connected = input.connected !== false;
+  const tab = input.activeTab;
+  const navItem = (target: PanelTab, icon: string, label: string) => {
+    const active = tab === target;
+    return `<a href="/?tab=${target}"${active ? ` class="is-active" aria-current="page"` : ""}>${icon}<span>${label}</span></a>`;
+  };
+  const nav = tab
+    ? `<nav class="app-nav" aria-label="Áreas do painel">
+        ${navItem("conversas", ICONS.chat, "Contatos")}
+        ${navItem("grupos", ICONS.users, "Grupos")}
+        ${navItem("agentes", ICONS.bot, "Agentes")}
+        ${navItem("privacidade", ICONS.shield, "Privacidade")}
+      </nav>`
+    : "";
+  const pairingStep = input.pairingStep === 2 ? 2 : 1;
+  const connLabel = connected
+    ? esc(input.phone ? obfuscatePhone(input.phone) : "WhatsApp conectado")
+    : pairingStep === 2
+      ? "Passo 2 de 2 · Confirme no WhatsApp"
+      : "Passo 1 de 2 · Conecte seu WhatsApp";
+  return `<a class="skip-link" href="#main-content">Pular para o conteúdo principal</a>
+  <header class="app-topbar">
+    <div class="app-topbar-inner">
+      <div class="app-topbar-left">
+        ${brandMarkup("/")}
+        ${input.statusDetails && connected && tab
+          ? phoneStatusPopover(connLabel, input.statusDetails)
+          : `<span class="conn-pill">
+          <span class="status-dot${connected ? "" : " warn"}" aria-hidden="true"></span>
+          <span class="conn-pill-label">${connLabel}</span>
+          ${connected ? `<span class="sr-only">— conectado</span>` : ""}
+        </span>`}
+      </div>
+      ${nav}
+      <div class="app-topbar-right">
+        ${tab ? `<button type="button" class="topbar-icon-btn" data-settings-open aria-label="Configurações globais" title="Configurações globais" aria-haspopup="dialog" aria-controls="settings-modal">${ICONS.settings}</button>` : ""}
+        <span class="app-email" title="${esc(input.email)}">${esc(input.email)}</span>
+        <form method="post" action="/logout">
+          <button class="btn btn-ghost-dark btn-sm" type="submit" aria-label="Sair da conta">${ICONS.logout}<span class="btn-label">Sair</span></button>
+        </form>
+      </div>
+    </div>
+  </header>`;
+}
+
+
+/** Dados exibidos ao tocar no status do número conectado no topo do painel. */
+export interface PhoneStatusDetails {
+  retention: number;
+  usage: McpUsageSummary;
+  permissions: { reply: number; read: number; blocked: number };
+}
+
+const PANEL_TIME_ZONE = "America/Sao_Paulo";
+
+/** Tempo relativo curto em PT-BR ("agora", "há 5 min", "há 3 h", "ontem", "há 4 dias"). */
+export function formatRelativeTime(value: Date | string | null, now = new Date()): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const diffMs = Math.max(0, now.getTime() - date.getTime());
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 1) return "agora";
+  if (minutes < 60) return `há ${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `há ${hours} h`;
+  const days = Math.floor(hours / 24);
+  if (days === 1) return "ontem";
+  return `há ${days} dias`;
+}
+
+function formatAbsoluteTime(value: Date): string {
+  return value.toLocaleString("pt-BR", {
+    timeZone: PANEL_TIME_ZONE,
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function retentionLabel(hours: number): string {
+  const h = hours === 1 || hours === 6 ? hours : 24;
+  return h === 1 ? "1 hora" : `${h} horas`;
+}
+
+function phoneStatusPopover(connLabel: string, details: PhoneStatusDetails): string {
+  const { usage, permissions } = details;
+  const lastCall = usage.lastCallAt
+    ? `<time datetime="${esc(usage.lastCallAt.toISOString())}" title="${esc(formatAbsoluteTime(usage.lastCallAt))}">${esc(formatRelativeTime(usage.lastCallAt))}</time>${usage.lastClientName ? ` · <span class="conn-popover-client">${esc(usage.lastClientName)}</span>` : ""}`
+    : "Nenhuma chamada recente";
+  return `<div class="conn-status" data-conn-status>
+          <button type="button" class="conn-pill conn-pill-btn" data-conn-status-toggle aria-expanded="false" aria-haspopup="dialog" aria-controls="conn-status-popover" aria-label="Status do WhatsApp ${connLabel}, conectado. Ver uso e opções">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="conn-pill-label">${connLabel}</span>
+            <span class="conn-pill-chevron" aria-hidden="true">▾</span>
+          </button>
+          <div class="conn-popover" id="conn-status-popover" role="dialog" aria-labelledby="conn-status-title" hidden>
+            <div class="conn-popover-head">
+              <div>
+                <h2 id="conn-status-title" class="conn-popover-title"><span class="status-dot" aria-hidden="true"></span> WhatsApp conectado</h2>
+                <p class="conn-popover-sub"><span class="conn-popover-phone">${connLabel}</span> · Cache em memória: ${esc(retentionLabel(details.retention))}</p>
+              </div>
+              <button type="button" class="conn-popover-close" data-conn-status-close aria-label="Fechar detalhes da conexão" title="Fechar (Esc)">×</button>
+            </div>
+
+            <section class="conn-popover-section" aria-labelledby="conn-status-usage">
+              <h3 id="conn-status-usage" class="conn-popover-kicker">Uso pelo assistente · últimos 7 dias</h3>
+              <dl class="conn-popover-stats">
+                <div><dt>Consultas MCP</dt><dd data-stat="queries">${usage.queries7d}</dd></div>
+                <div><dt>Mensagens enviadas</dt><dd data-stat="sent">${usage.sentMessages7d}</dd></div>
+              </dl>
+              <p class="conn-popover-last"><span>Última chamada:</span> ${lastCall}</p>
+            </section>
+
+            <section class="conn-popover-section" aria-labelledby="conn-status-perms">
+              <h3 id="conn-status-perms" class="conn-popover-kicker">Permissões das conversas</h3>
+              <ul class="conn-popover-perms">
+                <li><span class="perm-dot perm-dot-reply" aria-hidden="true"></span><strong data-perm="reply">${permissions.reply}</strong> Com envio</li>
+                <li><span class="perm-dot perm-dot-read" aria-hidden="true"></span><strong data-perm="read">${permissions.read}</strong> Só leitura</li>
+                <li><span class="perm-dot perm-dot-blocked" aria-hidden="true"></span><strong data-perm="blocked">${permissions.blocked}</strong> Bloqueadas</li>
+              </ul>
+            </section>
+
+            <div class="conn-popover-foot">
+              <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio." data-confirm-label="Sim, desconectar e apagar tudo">
+                <button class="btn btn-danger-outline btn-sm conn-popover-disconnect" type="submit">Desconectar WhatsApp</button>
+              </form>
+              <p class="conn-popover-hint">Desconecta o WhatsApp do Zapiro e apaga os dados guardados. Pedimos confirmação antes.</p>
+            </div>
+          </div>
+        </div>`;
+}
+
+function layout(title: string, body: string, bodyClass = ""): string {
+  return `<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${esc(title)} — Zapiro</title>
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="${versionedAssetUrl("styles.css")}">
+</head>
+<body${bodyClass ? ` class="${esc(bodyClass)}"` : ""}>
+  <main>${body}</main>
+</body>
+</html>`;
+}
+
+interface ClerkAuthPageInput {
+  next: string;
+  publishableKey: string | null;
+  frontendApi: string | null;
+  notice?: string;
+}
+
+function authAlternatePath(targetPath: "/login" | "/signup", next: string): string {
+  return next === "/" ? targetPath : `${targetPath}?next=${encodeURIComponent(next)}`;
+}
+
+function clerkAuthPage(mode: "sign-in" | "sign-up", input: ClerkAuthPageInput): string {
+  const isSignUp = mode === "sign-up";
+  const title = isSignUp ? "Criar conta" : "Entrar";
+  const mountId = isSignUp ? "clerk-sign-up" : "clerk-sign-in";
+  const alternateUrl = authAlternatePath(isSignUp ? "/login" : "/signup", input.next);
+  const switchHtml = isSignUp
+    ? `Já tem conta? <a href="${esc(alternateUrl)}">Entrar</a>`
+    : `Não tem conta? <a href="${esc(alternateUrl)}">Criar conta</a>`;
+
+  if (!input.publishableKey || !input.frontendApi) {
+    return layout(title, `
+    <section class="card stack login-card">
+      <h1>${esc(title)}</h1>
+      <p>Configure <code>CLERK_PUBLISHABLE_KEY</code> e <code>CLERK_SECRET_KEY</code> para autenticar.</p>
+      ${input.notice ? `<p class="notice">${esc(input.notice)}</p>` : ""}
+      <p class="auth-switch">${switchHtml}</p>
+    </section>`, "login-body");
+  }
+
+  const boot = {
+    mode,
+    mountId,
+    next: input.next,
+    alternateUrl,
+    publishableKey: input.publishableKey,
+    frontendApi: input.frontendApi,
+  };
+  const serializedBoot = JSON.stringify(boot).replace(/</g, "\\u003c");
+
+  return layout(title, `
+    <section class="auth-shell">
+      <h1 class="sr-only">${esc(title)}</h1>
+      ${input.notice ? `<p class="notice">${esc(input.notice)}</p>` : ""}
+      <div id="${esc(mountId)}" class="clerk-mount"></div>
+      <p class="auth-switch">${switchHtml}</p>
+      <p class="auth-back"><a href="/">← Voltar para o início</a></p>
+    </section>
+    <script type="module">
+      const boot = ${serializedBoot};
+      const CLERK_THEME = {
+        colorPrimary: "#047857",
+        colorText: "#18181b",
+        colorTextSecondary: "#52525b",
+        colorBackground: "#ffffff",
+        colorInputBackground: "#ffffff",
+        colorInputText: "#18181b",
+        colorDanger: "#b91c1c",
+        borderRadius: "8px",
+        fontFamily: '"Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+      };
+      const loadScript = (src, publishableKey) => new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = src;
+        script.async = true;
+        script.crossOrigin = "anonymous";
+        if (publishableKey) script.setAttribute("data-clerk-publishable-key", publishableKey);
+        script.onload = resolve;
+        script.onerror = () => reject(new Error("Falha ao carregar o Clerk"));
+        document.head.appendChild(script);
+      });
+      try {
+        await loadScript("https://" + boot.frontendApi + "/npm/@clerk/ui@1/dist/ui.browser.js");
+        await loadScript("https://" + boot.frontendApi + "/npm/@clerk/clerk-js@6/dist/clerk.browser.js", boot.publishableKey);
+        const { ptBR } = await import("/assets/clerk-pt-BR.mjs");
+        const clerk = window.Clerk;
+        await clerk.load({
+          ui: { ClerkUI: window.__internal_ClerkUICtor },
+          localization: {
+          ...ptBR,
+          formFieldInputPlaceholder__signUpPassword: ptBR.formFieldInputPlaceholder__signUpPassword ?? "Crie uma senha",
+          formFieldInputPlaceholder__firstName: "Primeiro nome",
+          formFieldInputPlaceholder__lastName: "Sobrenome",
+        },
+        });
+        if (clerk.isSignedIn) {
+          location.replace(boot.next);
+        } else if (boot.mode === "sign-up") {
+          clerk.mountSignUp(document.getElementById(boot.mountId), {
+            signInUrl: boot.alternateUrl,
+            forceRedirectUrl: boot.next,
+            signInForceRedirectUrl: boot.next,
+            fallbackRedirectUrl: boot.next,
+            signInFallbackRedirectUrl: boot.next,
+            appearance: {
+              variables: CLERK_THEME,
+              elements: {
+                footerAction__signUp: { display: "none" },
+              },
+            },
+          });
+        } else {
+          clerk.mountSignIn(document.getElementById(boot.mountId), {
+            signUpUrl: boot.alternateUrl,
+            forceRedirectUrl: boot.next,
+            signUpForceRedirectUrl: boot.next,
+            fallbackRedirectUrl: boot.next,
+            signUpFallbackRedirectUrl: boot.next,
+            appearance: {
+              variables: CLERK_THEME,
+              elements: {
+                footerAction__signIn: { display: "none" },
+              },
+            },
+          });
+        }
+      } catch (error) {
+        const notice = document.createElement("p");
+        notice.className = "notice";
+        notice.textContent = error instanceof Error ? error.message : "Não foi possível abrir a autenticação.";
+        document.querySelector(".auth-shell")?.appendChild(notice);
+      }
+    </script>`, "login-body");
+}
+
+export function loginPage(input: ClerkAuthPageInput): string {
+  return clerkAuthPage("sign-in", input);
+}
+
+export function signupPage(input: ClerkAuthPageInput): string {
+  return clerkAuthPage("sign-up", input);
+}
+
+export function clerkLogoutPage(input: { publishableKey: string; frontendApi: string }): string {
+  const boot = {
+    publishableKey: input.publishableKey,
+    frontendApi: input.frontendApi,
+  };
+  return layout("Saindo", `
+    <section class="card stack login-card">
+      <h1>Saindo</h1>
+      <p>Encerrando a sessão…</p>
+      <noscript><p><a href="/">Voltar para o início</a></p></noscript>
+    </section>
+    <script type="module">
+      const boot = ${JSON.stringify(boot)};
+      const loadScript = (src, publishableKey) => new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = src;
+        script.async = true;
+        script.crossOrigin = "anonymous";
+        if (publishableKey) script.setAttribute("data-clerk-publishable-key", publishableKey);
+        script.onload = resolve;
+        script.onerror = () => reject(new Error("Falha ao carregar o Clerk"));
+        document.head.appendChild(script);
+      });
+      // A sessão já foi revogada no servidor pelo POST /logout; no Clerk JS v6,
+      // signOut() pode resolver sem navegar quando não há sessão ativa no navegador.
+      // Por isso sempre forçamos a volta para a home logo depois.
+      const HOME = "/";
+      let redirected = false;
+      const goHome = () => {
+        if (redirected) return;
+        redirected = true;
+        clearTimeout(fallback);
+        location.replace(HOME);
+      };
+      // Rede de segurança: script do Clerk lento ou bloqueado nunca prende o usuário aqui.
+      const fallback = setTimeout(goHome, 3000);
+      try {
+        await loadScript("https://" + boot.frontendApi + "/npm/@clerk/ui@1/dist/ui.browser.js");
+        await loadScript("https://" + boot.frontendApi + "/npm/@clerk/clerk-js@6/dist/clerk.browser.js", boot.publishableKey);
+        await window.Clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor } });
+        await window.Clerk.signOut({ redirectUrl: HOME });
+      } catch {
+        // Mesmo se o Clerk falhar, a sessão do servidor já foi encerrada.
+      }
+      goHome();
+    </script>`, "login-body");
+}
+
+function appFooterMini(config?: Pick<AppConfig, "controllerName" | "privacyContactEmail">): string {
+  const email = config?.privacyContactEmail ?? "privacy@example.com";
+  return `<footer class="app-footer-mini">
+    <span>Serviço independente (API não oficial). Uso moderado recomendado — <a href="/termos#api-nao-oficial">entenda os riscos</a>.</span>
+    <span>
+      <a href="/seguranca">Segurança</a> ·
+      <a href="/privacidade">Privacidade</a> ·
+      <a href="/termos">Termos</a> ·
+      <a href="mailto:${esc(email)}">${esc(email)}</a>
+    </span>
+  </footer>`;
+}
+
+function noticeMessage(code?: string): { kind: "ok" | "warn" | "info"; text: string } | null {
+  const bulk = /^bulk_(blocked|read)_(\d+)$/.exec(code ?? "");
+  if (bulk) {
+    const total = bulk[2];
+    const verb = bulk[1] === "read" ? "em só leitura" : "bloqueadas";
+    return {
+      kind: "ok",
+      text: total === "0"
+        ? "Nenhuma conversa no escopo escolhido."
+        : `${total} conversa(s) ${verb}. Envio segue exigindo liberação individual.`,
+    };
+  }
+  const synced = /^sync_history_requested_(\d+)$/.exec(code ?? "");
+  if (synced) {
+    const total = Number(synced[1]);
+    return {
+      kind: "ok",
+      text: `Sincronização pedida ao celular para ${total} conversa(s) liberada(s). As mensagens chegam em alguns segundos e ficam só em memória, dentro do seu prazo de retenção.`,
+    };
+  }
+  switch (code) {
+    case "sync_history_disconnected":
+      return { kind: "warn", text: "O WhatsApp não está conectado. Conecte o WhatsApp para sincronizar o histórico." };
+    case "sync_history_no_anchor":
+      return { kind: "info", text: "Ainda não há conversas liberadas com uma mensagem de referência para sincronizar. Quando chegar uma mensagem nova, tente de novo." };
+    case "sync_history_failed":
+      return { kind: "warn", text: "Não foi possível pedir a sincronização agora. Tente novamente em instantes." };
+    case "cache_cleared":
+      return { kind: "ok", text: "Cache de mensagens apagado agora. Sua conexão e suas permissões foram mantidas." };
+    case "agent_revoked":
+      return { kind: "ok", text: "Acesso do agente revogado imediatamente. Ele não pode mais consultar seu WhatsApp." };
+    case "retention_updated":
+      return { kind: "ok", text: "Prazo de retenção atualizado e mensagens fora do novo prazo foram removidas." };
+    case "mode_updated":
+      return { kind: "ok", text: "Modo de acesso da conta atualizado." };
+    case "bulk_updated":
+      return { kind: "ok", text: "Permissões em lote aplicadas com sucesso." };
+    case "wiped":
+      return { kind: "info", text: "WhatsApp desconectado e todos os dados locais foram apagados." };
+    default:
+      return null;
+  }
+}
+
+const GENERIC_PAIRING_ERROR = "Não foi possível iniciar a conexão agora. Tente novamente em instantes.";
+
+/**
+ * Erros de terceiros nunca expõem o fornecedor nem caminhos internos na
+ * interface. Erros de validação nossos passam intactos.
+ */
+function publicErrorMessage(message: string): string {
+  const trimmed = message.trim();
+  const upstreamFailure =
+    /falhou/i.test(trimmed) ||
+    /wuzapi/i.test(trimmed) ||
+    trimmed.includes("/");
+  if (!trimmed || upstreamFailure) return GENERIC_PAIRING_ERROR;
+  return trimmed;
+}
+
+export function pairingPage(input: {
+  email: string;
+  qr: string | null;
+  code: string | null;
+  phone: string | null;
+  /** Valor exatamente como o usuário digitou (preservado após erro no POST). */
+  phoneInput?: string | null;
+  countryCode?: string | null;
+  error?: string;
+  activeMethod?: "phone" | "qr";
+  config?: AppConfig;
+}): string {
+  // A rota decide o método padrão (mobile: código; desktop: QR); o fallback é o código.
+  const activeMethod = input.activeMethod === "qr" ? "qr" : "phone";
+  const selectedCountry = findCountry(input.countryCode) ?? findCountry(inferCountryCode(input.phone)) ?? COUNTRY_OPTIONS[0]!;
+  const countryOptions = COUNTRY_OPTIONS.map((country) => (
+    `<option value="${esc(country.code)}"${country.code === selectedCountry.code ? " selected" : ""}>${country.flag} +${esc(country.code)}</option>`
+  )).join("");
+  const acceptError = Boolean(input.error && input.error.includes("Marque a caixa de aceite"));
+  const errorHtml = input.error
+    ? `<div class="callout callout-danger" role="alert"${acceptError ? " data-pair-accept-error" : ""}>${ICONS.alert}<div>${esc(publicErrorMessage(input.error))}</div></div>`
+    : "";
+  // "phone" é o número salvo completo; "phoneInput" é o que o usuário digitou.
+  // Só o número salvo precisa perder o DDI (o seletor já mostra o país).
+  const phoneInputValue =
+    input.phoneInput ?? (input.phone ? nationalPhonePart(selectedCountry.code, input.phone) : "");
+
+  // Um código ativo só existe depois de um aceite válido: ao gerar outro código
+  // (por exemplo, depois de expirar), o aceite continua marcado e não precisa ser refeito.
+  const acceptedBefore = Boolean(input.code);
+  const acceptRisk = (idSuffix: string) => `
+    <label class="risk-ack" for="pair-accept-${idSuffix}">
+      <input id="pair-accept-${idSuffix}" type="checkbox" name="accept_risk" value="1" required data-pair-accept${acceptedBefore ? " checked" : ""}>
+      <span>Li e aceito os <a href="/termos" target="_blank" rel="noopener">Termos de Uso</a> e a <a href="/privacidade" target="_blank" rel="noopener">Política de Privacidade</a>, e entendo os <a href="/termos#api-nao-oficial" target="_blank" rel="noopener">riscos da API não oficial</a>.</span>
+    </label>`;
+
+  const codeGif = `<img src="/img/como-conectar-codigo.gif" alt="Passo a passo no WhatsApp para conectar por código de 8 dígitos" loading="lazy" decoding="async" class="pair-help-gif" width="420" height="640">`;
+
+  const phoneHelp = `
+    <details class="pair-help">
+      <summary>Como conectar?</summary>
+      <ol>
+        <li>Informe o número e toque em <strong>Gerar código de 8 dígitos</strong>.</li>
+        <li>No WhatsApp: <strong>Dispositivos conectados → Conectar dispositivo → Conectar com número de telefone</strong>.</li>
+        <li>Digite no WhatsApp o código de 8 dígitos exibido aqui.</li>
+      </ol>
+      ${codeGif}
+    </details>`;
+
+  // Com o código ativo, o passo a passo fica aberto (inclusive para quem usa o mesmo celular).
+  const codeSteps = `
+    <div class="pair-steps pair-code-steps">
+      <strong class="pair-steps-title">Como conectar no WhatsApp</strong>
+      <ol>
+        <li>Toque em <strong>Copiar código</strong>.</li>
+        <li>Abra o <strong>WhatsApp</strong> → <strong>Dispositivos conectados</strong> → <strong>Conectar dispositivo</strong> → <strong>Conectar com número de telefone</strong>.</li>
+        <li>Cole o código e volte para esta tela — a conexão confirma sozinha.</li>
+      </ol>
+    </div>
+    <details class="pair-help">
+      <summary>Ver demonstração</summary>
+      ${codeGif}
+    </details>`;
+
+  const acceptHint = (text: string) =>
+    `<p class="pair-accept-hint" id="pair-accept-hint-${text.includes("QR") ? "qr" : "phone"}" data-pair-accept-hint${acceptedBefore ? " hidden" : ""}>${text}</p>`;
+
+  // O QR é pré-buscado mesmo no modo código; só conta como etapa 2 quando a aba QR está ativa.
+  const pairingStep: 1 | 2 = input.code || (activeMethod === "qr" && input.qr) ? 2 : 1;
+
+  const qrHelp = `
+    <details class="pair-help">
+      <summary>Como conectar?</summary>
+      <ol>
+        <li>Toque em <strong>Mostrar QR Code</strong>.</li>
+        <li>No WhatsApp: <strong>Dispositivos conectados → Conectar dispositivo</strong>.</li>
+        <li>Aponte a câmera para o código.</li>
+      </ol>
+      <img src="/img/como-conectar-qr.gif" alt="Passo a passo no WhatsApp para conectar por QR Code" loading="lazy" decoding="async" class="pair-help-gif" width="420" height="640">
+    </details>`;
+
+  const body = `
+    ${appHeader({ email: input.email, phone: input.phone, connected: false, pairingStep })}
+    <main class="pair-wrap">
+      <div class="pair-card pair-card-compact">
+        <div class="pair-head">
+          <h1>Conectar seu WhatsApp</h1>
+        </div>
+
+        ${errorHtml}
+
+        <div class="tabs-bar" role="tablist" aria-label="Método de pareamento">
+          <button type="button" class="tab-btn${activeMethod === "phone" ? " is-active" : ""}" data-pair-tab="phone" role="tab" aria-selected="${activeMethod === "phone"}">
+            ${ICONS.phone} Código (8 dígitos)
+          </button>
+          <button type="button" class="tab-btn${activeMethod === "qr" ? " is-active" : ""}" data-pair-tab="qr" role="tab" aria-selected="${activeMethod === "qr"}">
+            ${ICONS.qr} QR Code
+          </button>
+        </div>
+
+        <section data-pair-panel="phone"${activeMethod === "phone" ? "" : ` class="hidden"`}>
+          <div class="stack-md">
+            <div class="pair-phone-form-wrap${input.code ? " hidden" : ""}" data-pair-phone-form${input.code ? " hidden" : ""}>
+              <form method="post" action="/pair/phone" class="stack-md pair-form">
+                <div class="field">
+                  <label for="pair-phone">Número do WhatsApp</label>
+                  <div class="pair-phone-row">
+                    <select id="pair-country" name="country_code" class="select pair-country" aria-label="País (DDI)">
+                      ${countryOptions}
+                    </select>
+                    <input id="pair-phone" class="input" name="phone" type="tel" inputmode="tel" autocomplete="tel-national" placeholder="(11) 99999-9999" value="${esc(phoneInputValue)}" required>
+                  </div>
+                </div>
+                ${acceptRisk("phone")}
+                <button class="btn btn-primary" type="submit" data-pair-submit aria-describedby="pair-accept-hint-phone"${acceptedBefore ? "" : " disabled"}>${ICONS.phone} ${input.code ? "Gerar novo código de 8 dígitos" : "Gerar código de 8 dígitos"}</button>
+                ${acceptHint("Marque o aceite dos termos acima para liberar o código.")}
+              </form>
+            </div>
+            ${input.code ? `
+              <div class="pair-code-box">
+                <span class="badge badge-navy">Digite este código no WhatsApp</span>
+                <div class="pair-code" id="pair-code-value">${esc(input.code)}</div>
+                <div class="pair-code-actions">
+                  <button type="button" class="btn btn-soft btn-sm" data-copy="${esc(input.code.replace(/-/g, ""))}">${ICONS.copy} Copiar código</button>
+                </div>
+                <div class="pair-poll-row" role="status" aria-live="polite">
+                  <span class="status-dot status-dot-warn" id="pair-poll-dot" aria-hidden="true"></span>
+                  <span id="pair-poll-text">Aguardando confirmação no WhatsApp…</span>
+                </div>
+                <p class="pair-code-timer" id="pair-code-timer" data-pair-code-timer="120">Código válido por ~2:00</p>
+                <button type="button" class="btn btn-soft btn-sm pair-code-toggle" data-pair-show-form>Gerar outro código</button>
+              </div>
+              ${codeSteps}` : phoneHelp}
+          </div>
+        </section>
+
+        <section data-pair-panel="qr"${activeMethod === "qr" ? "" : ` class="hidden"`}>
+          <div class="stack-md">
+            <form method="post" action="/pair/qr" class="stack-md pair-form">
+              ${acceptRisk("qr")}
+              <button class="btn btn-primary" type="submit" data-pair-submit aria-describedby="pair-accept-hint-qr"${acceptedBefore ? "" : " disabled"}>${ICONS.qr} ${input.qr ? "Atualizar QR Code" : "Mostrar QR Code"}</button>
+              ${acceptHint("Marque o aceite dos termos acima para liberar o QR Code.")}
+            </form>
+            ${input.qr ? `
+              <div class="qr-frame">
+                <img alt="QR Code do WhatsApp" src="${esc(input.qr)}">
+              </div>` : ""}
+            ${qrHelp}
+          </div>
+        </section>
+
+        <span hidden data-pairing-poll="/api/pairing/status"></span>
+      </div>
+
+      <p class="pair-footnote">Conversas e grupos novos abrem em só leitura; você pode bloquear ou liberar o envio quando quiser.</p>
+    </main>
+    ${appFooterMini(input.config)}
+    <div class="toast-root" id="toast-root" aria-live="polite"></div>`;
+
+  return baseDocument({
+    title: "Conectar WhatsApp",
+    bodyClass: "app-body",
+    includeScript: true,
+    body,
+  });
+}
+
+function permIconHtml(permission: ChatPermission, readable: boolean): string {
+  if (permission === "reply") {
+    return `<span class="perm-icon perm-icon-reply" data-perm-icon-for role="img" aria-label="Ler e enviar" title="Ler e enviar">${ICONS.send}</span>`;
+  }
+  // Ícones unificados: só leitura é sempre o olho; bloqueado/sem acesso é sempre o círculo cortado (nunca olho cortado).
+  if (permission === "read" && readable) {
+    return `<span class="perm-icon perm-icon-read" data-perm-icon-for role="img" aria-label="Só leitura" title="Só leitura">${ICONS.eye}</span>`;
+  }
+  return `<span class="perm-icon perm-icon-blocked" data-perm-icon-for role="img" aria-label="Bloqueado" title="Bloqueado">${ICONS.ban}</span>`;
+}
+
+const SELECT_CHECK_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+const BULK_CLOSE_ICON = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+
+function renderChatListItem(chat: ChatRow & { opaqueId: string }, mode: PermissionMode, _selected: boolean): string {
+  const label = chatDisplayLabel({ name: chat.name, jid: chat.jid, is_group: chat.is_group });
+  // @lid não é telefone: não inventa uma máscara 4+4 para um identificador interno.
+  const maskedPhone = chat.is_group || isLidJid(chat.jid) ? "" : obfuscatePhone(chat.jid);
+  const showPhoneSubline = !chat.is_group && Boolean(maskedPhone) && label !== maskedPhone;
+  const initials = initialsFromLabel(label);
+  const colorIdx = avatarColorIndex(chat.jid);
+  const time = formatShortTime(chat.last_message_at);
+  const readable = canRead(mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission });
+  const iso = chat.last_message_at ? new Date(chat.last_message_at).toISOString() : "";
+  const searchTokens = [label, showPhoneSubline ? maskedPhone : "", chat.is_group ? "grupo" : "individual"]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  // Linha limpa estilo WhatsApp: nome + horário em cima; número 4+4 à esquerda e ícone de permissão à direita embaixo.
+  return `<li
+      class="chat-item"
+      data-chat-id="${esc(chat.opaqueId)}"
+      data-chat-label="${esc(label)}"
+      data-chat-group="${chat.is_group ? "1" : "0"}"
+      data-chat-perm="${esc(chat.permission)}"
+      data-chat-search="${esc(searchTokens)}">
+    <label class="chat-row" title="Selecionar ${esc(label)}">
+      <input type="checkbox" data-chat-check="${esc(chat.opaqueId)}" aria-label="Selecionar ${esc(label)}">
+      <span class="avatar avatar-${colorIdx}" aria-hidden="true">
+        ${esc(initials)}
+        ${chat.is_group ? `<span class="avatar-group-dot">${ICONS.users}</span>` : ""}
+        <span class="avatar-check" aria-hidden="true">${SELECT_CHECK_ICON}</span>
+      </span>
+      <span class="chat-meta">
+        <span class="chat-top-row">
+          <span class="chat-name">${esc(label)}</span>
+          ${iso ? `<time class="chat-time" datetime="${esc(iso)}">${esc(time)}</time>` : `<span class="chat-time">—</span>`}
+        </span>
+        <span class="chat-sub-row">
+          ${showPhoneSubline ? `<span class="chat-phone">${esc(maskedPhone)}</span>` : `<span class="chat-phone chat-phone-empty" aria-hidden="true"></span>`}
+          ${permIconHtml(chat.permission, readable)}
+        </span>
+      </span>
+    </label>
+  </li>`;
+}
+
+function renderGeneralSettings(input: { mode: PermissionMode; summary: PrivacySummary }): string {
+  const readableNow = input.summary.readOnlyChats + input.summary.replyChats;
+  const action = (
+    scope: "all" | "groups" | "individuals",
+    permission: "blocked" | "read",
+    icon: string,
+    label: string,
+    confirm?: { title: string; body: string },
+  ) => `
+    <form method="post" action="/settings/chats-bulk"${confirm ? ` data-confirm-title="${esc(confirm.title)}" data-confirm-body="${esc(confirm.body)}" data-confirm-label="${esc(label)}"` : ""}>
+      <input type="hidden" name="scope" value="${scope}">
+      <input type="hidden" name="permission" value="${permission}">
+      <button class="btn ${permission === "blocked" ? "btn-danger-outline" : "btn-secondary"} btn-sm" type="submit">${icon}<span>${label}</span></button>
+    </form>`;
+
+  return `<section class="panel-card general-settings" aria-labelledby="general-settings-title">
+    <button type="button" class="settings-close" data-settings-close aria-label="Fechar configurações" title="Fechar (Esc)">${BULK_CLOSE_ICON}</button>
+    <div class="panel-card-head">
+      <div>
+        <h2 id="general-settings-title">Configurações gerais</h2>
+        <p>Uma ação vale para todas as conversas. Envio nunca é liberado em massa.</p>
+      </div>
+      <span class="badge badge-navy">${ICONS.sliders}${input.summary.totalChats} conversas</span>
+    </div>
+    <div class="general-actions" role="group" aria-label="Aplicar a todas as conversas">
+      ${action("all", "blocked", ICONS.lock, "Bloquear todos", {
+        title: "Bloquear todas as conversas?",
+        body: "Conversas e grupos ficam invisíveis ao agente e qualquer envio liberado é revogado. Você pode reabrir uma a uma depois.",
+      })}
+      ${action("all", "read", ICONS.eye, "Todos em só leitura", {
+        title: "Deixar todas em só leitura?",
+        body: "Todas as conversas ficam legíveis, mas o envio liberado por conversa é revogado. O agente não poderá responder nenhuma.",
+      })}
+      ${action("groups", "blocked", ICONS.users, "Bloquear grupos")}
+      ${action("individuals", "read", ICONS.user, "Individuais em leitura")}
+    </div>
+    <ul class="mini-stats" aria-label="Resumo atual de permissões">
+      <li><strong id="stat-read">${readableNow}</strong><span>com leitura</span></li>
+      <li><strong id="stat-reply">${input.summary.replyChats}</strong><span>com envio</span></li>
+      <li><strong id="stat-blocked">${input.summary.blockedChats}</strong><span>bloqueadas</span></li>
+      <li><strong>${input.summary.groupChats}</strong><span>grupos</span></li>
+    </ul>
+    <section class="settings-account-danger" aria-labelledby="settings-account-title">
+      <p class="settings-account-kicker">Zona de risco</p>
+      <h3 id="settings-account-title">Conta e conexão</h3>
+      <p class="settings-account-desc">Desconecta seu WhatsApp do Zapiro, revoga os agentes e apaga chats, mensagens e registros.</p>
+      <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio." data-confirm-label="Sim, desconectar e apagar tudo">
+        <button class="btn btn-danger" type="submit">${ICONS.trash} Desconectar e apagar tudo</button>
+      </form>
+    </section>
+  </section>`;
+}
+
+function chatCountsOf(chats: Array<ChatRow & { opaqueId: string }>): ChatListCounts {
+  const counts: ChatListCounts = { all: 0, reply: 0, read: 0, blocked: 0 };
+  for (const chat of chats) {
+    counts.all += 1;
+    if (chat.permission === "reply" || chat.permission === "read" || chat.permission === "blocked") {
+      counts[chat.permission] += 1;
+    }
+  }
+  return counts;
+}
+
+function chatSkeletonRows(count = 6): string {
+  return Array.from({ length: count }, () => `
+        <div class="chat-skeleton-item">
+          <span class="skeleton-avatar"></span>
+          <span class="skeleton-lines">
+            <span class="skeleton-line skeleton-line-name"></span>
+            <span class="skeleton-line skeleton-line-sub"></span>
+          </span>
+          <span class="skeleton-icon"></span>
+        </div>`).join("");
+}
+
+function renderChatsTab(input: {
+  scope: "conversas" | "grupos";
+  mode: PermissionMode;
+  retention: number;
+  chats?: Array<ChatRow & { opaqueId: string }>;
+  chatPage?: ChatPageResult;
+  summary: PrivacySummary;
+  selectedJid: string | null;
+  justConnected?: boolean;
+}): string {
+  const isGroups = input.scope === "grupos";
+  const listNoun = isGroups ? "grupos" : "contatos";
+  const allChats = input.chats ?? [];
+  const scoped = input.chatPage ? input.chatPage.items : allChats.filter((chat) => (isGroups ? chat.is_group : !chat.is_group));
+  const selected = input.selectedJid
+    ? scoped.find((chat) => chat.jid === input.selectedJid) ?? null
+    : null;
+  const counts = input.chatPage?.counts ?? chatCountsOf(scoped);
+  const total = input.chatPage?.total ?? scoped.length;
+  const hasMore = input.chatPage?.hasMore ?? false;
+  const nextOffset = input.chatPage?.nextOffset ?? scoped.length;
+  const justConnected = Boolean(input.justConnected);
+
+  const listHtml = scoped.length > 0
+    ? scoped.map((chat) => renderChatListItem(chat, input.mode, selected?.jid === chat.jid)).join("")
+    : `<li class="empty-state">
+        ${isGroups ? ICONS.users : ICONS.chat}
+        <strong>${isGroups ? "Nenhum grupo sincronizado" : "Nenhum contato sincronizado"}</strong>
+        <span class="small">${isGroups ? "Importando seus grupos — eles aparecem aqui em instantes." : "Importando suas conversas — elas aparecem aqui em instantes."}</span>
+      </li>`;
+
+  return `<div class="wa-shell" data-panel-mode="${esc(input.mode)}" data-panel-scope="${input.scope}" data-panel-total="${total}" data-panel-has-more="${hasMore ? "true" : "false"}" data-panel-next-offset="${nextOffset}" data-panel-page-size="40">
+    <aside class="wa-sidebar" aria-label="${isGroups ? "Lista de grupos" : "Lista de contatos"}">
+      <div class="bulk-bar" id="bulk-bar" role="toolbar" aria-label="${isGroups ? "Ações para os grupos selecionados" : "Ações para os contatos selecionados"}" hidden>
+        <button type="button" class="bulk-icon-btn" data-bulk-clear aria-label="Cancelar seleção" title="Cancelar seleção (Esc)">${BULK_CLOSE_ICON}</button>
+        <span class="bulk-count" id="bulk-count" aria-live="polite" aria-label="0 selecionados">0</span>
+        <button type="button" class="bulk-icon-btn" data-bulk-visible aria-label="Selecionar visíveis" title="Selecionar visíveis" aria-pressed="false">${ICONS.listChecks}</button>
+        <span class="bulk-spacer" aria-hidden="true"></span>
+        <button type="button" class="bulk-icon-btn bulk-action-block" data-bulk-action="blocked" aria-label="Bloquear" title="Bloquear o acesso do agente">${ICONS.ban}<span class="bulk-action-label">Bloquear</span></button>
+        <button type="button" class="bulk-icon-btn bulk-action-read" data-bulk-action="read" aria-label="Só ler (só leitura)" title="Só leitura">${ICONS.eye}<span class="bulk-action-label">Só ler</span></button>
+        <button type="button" class="bulk-icon-btn bulk-action-reply" data-bulk-action="reply" aria-label="Ler e enviar" title="Ler e enviar (liberar envio)">${ICONS.send}<span class="bulk-action-label">Enviar</span></button>
+      </div>
+      <div class="chat-select-help" data-dismissible="permissionsIntro">
+        <button type="button" class="notice-close" data-dismiss-notice="permissionsIntro" aria-label="Fechar aviso" title="Fechar aviso"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+        <p class="chat-defaults-note">Conversas e grupos começam em só leitura; você pode bloquear ou liberar o envio quando quiser.</p>
+        <ul class="perm-legend" aria-label="Legenda das permissões">
+          <li class="perm-legend-item"><span class="perm-icon perm-icon-reply" aria-hidden="true">${ICONS.send}</span>Com envio</li>
+          <li class="perm-legend-item"><span class="perm-icon perm-icon-read" aria-hidden="true">${ICONS.eye}</span>Só leitura</li>
+          <li class="perm-legend-item"><span class="perm-icon perm-icon-blocked" aria-hidden="true">${ICONS.ban}</span>Bloqueado</li>
+        </ul>
+        <p class="chat-selection-action-hint" id="chat-selection-action-hint" hidden>Escolha a permissão nos 3 botões acima.</p>
+        ${scoped.length > 0 ? `<p class="chat-select-hint">${isGroups ? "Toque em um ou mais grupos para mudar a permissão do agente." : "Toque em um ou mais contatos para mudar a permissão do agente."}</p>` : ""}
+      </div>
+      <div class="chat-sync-banner${justConnected ? "" : " hidden"}" id="chat-sync-banner" role="status" aria-live="polite"${justConnected ? "" : " hidden"}>
+        <span class="chat-sync-spinner" aria-hidden="true"></span>
+        <span id="chat-sync-banner-text">${justConnected ? "WhatsApp conectado — sincronizando seus contatos e grupos. A lista atualiza sozinha em instantes." : "Sincronizando contatos e grupos…"}</span>
+      </div>
+      <div class="next-step-banner-wrap" data-dismissible="connectAssistantCta">
+        <a class="next-step-banner" href="/?tab=agentes">
+          <span>Tudo certo com as permissões?</span>
+          <strong>Conectar assistente <span aria-hidden="true">→</span></strong>
+        </a>
+        <button type="button" class="notice-close" data-dismiss-notice="connectAssistantCta" aria-label="Fechar aviso" title="Fechar aviso"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+      </div>
+      <div class="wa-sidebar-head">
+        <label class="sr-only" for="chat-search">Buscar ${isGroups ? "grupo" : "contato"}</label>
+        <div class="wa-search-row">
+          <div class="search-box">
+            ${ICONS.search}
+            <input id="chat-search" type="search" placeholder="Buscar…" autocomplete="off" aria-describedby="chat-results-status">
+          </div>
+          <button type="button" class="chat-refresh-btn" id="chat-refresh-btn" data-chat-refresh aria-label="Atualizar lista" title="Atualizar lista">${ICONS.refresh}</button>
+        </div>
+        <div class="filter-chips" role="group" aria-label="Filtrar por permissão">
+          <button type="button" class="chip is-active" data-filter="all" aria-pressed="true">Todos (${counts.all})</button>
+          <button type="button" class="chip" data-filter="reply" aria-pressed="false">Com envio</button>
+          <button type="button" class="chip" data-filter="read" aria-pressed="false">Só leitura</button>
+          <button type="button" class="chip" data-filter="blocked" aria-pressed="false">Bloqueados</button>
+        </div>
+        <span class="chat-sync-indicator" id="chat-sync-indicator" role="status" aria-live="polite" hidden>Sincronizando ${listNoun}…</span>
+        <p class="sr-only" id="chat-results-status" role="status" aria-live="polite"></p>
+      </div>
+      <div class="chat-skeleton-list" id="chat-skeleton" hidden aria-hidden="true">${chatSkeletonRows()}
+      </div>
+      <ul class="chat-list" id="chat-list" aria-label="${isGroups ? "Grupos" : "Contatos"}">
+        ${listHtml}
+      </ul>
+      <div class="chat-list-footer" id="chat-list-footer">
+        <span class="chat-list-progress" id="chat-list-progress">Mostrando ${scoped.length} de ${total} ${listNoun}</span>
+        <button type="button" class="btn btn-secondary btn-sm chat-load-more" id="chat-load-more"${hasMore ? "" : " hidden"}>Carregar mais</button>
+      </div>
+    </aside>
+
+  </div>`;
+}
+
+function connectedAgentsLabel(count: number): string {
+  if (count <= 0) return "Nenhum conectado";
+  return count === 1 ? "1 conectado" : `${count} conectados`;
+}
+
+function renderAgentsTab(input: {
+  config: AppConfig;
+  agents: ActiveAgentRow[];
+  summary: PrivacySummary;
+}): string {
+  const mcpUrl = mcpResourceUrl(input.config);
+  const connectionPrompt = `Conecte o Zapiro em ${mcpUrl}, com o nome "Zapiro", para acessar meu WhatsApp. Depois de conectar, me mostre alguns exemplos práticos do que você pode fazer com as minhas conversas autorizadas.`;
+  const agentRows = input.agents.length > 0
+    ? input.agents.map((agent) => `
+      <div class="agent-row">
+        <div class="agent-info">
+          <strong>${esc(agent.client_name || "Assistente de IA")}</strong>
+          <span class="agent-meta">ID: <code>${esc(agent.client_id.slice(0, 12))}…</code> · Escopos: ${esc(agent.scope)}</span>
+          <span class="agent-meta">Expira em: ${esc(formatDateTime(agent.refresh_expires_at || agent.expires_at))}</span>
+        </div>
+        <form method="post" action="/agents/revoke" data-confirm-title="Revogar acesso deste agente?" data-confirm-body="O agente ${esc(agent.client_name || "de IA")} perderá o acesso imediatamente. Seu WhatsApp continuará conectado." data-confirm-label="Revogar acesso">
+          <input type="hidden" name="client_id" value="${esc(agent.client_id)}">
+          <button class="btn btn-danger-outline btn-sm" type="submit">${ICONS.x} Revogar acesso</button>
+        </form>
+      </div>`).join("")
+    : `<div class="empty-state">
+        ${ICONS.bot}
+        <strong>Nenhum agente conectado ainda</strong>
+        <span class="small">Copie o prompt acima e cole no seu assistente. Ele mostra exemplos do que pode fazer com as suas conversas liberadas.</span>
+      </div>`;
+
+  return `<div class="panel-stack">
+    <section class="panel-card">
+      <div class="panel-card-head">
+        <div>
+          <h2>Conectar um assistente de IA ao Zapiro</h2>
+          <p>Sem senha e sem chave de acesso. Você autoriza o assistente com login seguro.</p>
+        </div>
+        <span class="badge badge-navy">${connectedAgentsLabel(input.summary.activeAgentsCount)}</span>
+      </div>
+      <div class="connect-prompt">
+        <p class="connect-prompt-text">${esc(connectionPrompt)}</p>
+        <div class="connect-prompt-actions">
+          <button type="button" class="btn btn-primary connect-prompt-btn" data-copy="${esc(connectionPrompt)}">${ICONS.copy} Copiar prompt</button>
+        </div>
+        <div class="connect-guide">
+          <strong class="connect-guide-title">Como conectar</strong>
+          <ol>
+            <li>Cole o prompt na conversa do seu assistente: <strong>Grok Bot (SpaceX.ai)</strong>, <strong>Dots (OpenAI)</strong>, <strong>Duet (Anthropic)</strong>, <strong>Muse (Meta)</strong> ou outro assistente compatível.</li>
+            <li>Se ele não adicionar o conector automaticamente pelo chat, copie o endereço abaixo e adicione nas configurações de conectores do assistente com o nome "Zapiro".</li>
+            <li>Autorize o acesso com sua conta Zapiro quando o assistente pedir.</li>
+          </ol>
+        </div>
+        <div class="mcp-address-row">
+          <span class="mcp-address-label">Prefere copiar o endereço de conexão?</span>
+          <code id="mcp-url-value">${esc(mcpUrl)}</code>
+          <button type="button" class="btn btn-secondary btn-sm mcp-address-copy" data-copy="${esc(mcpUrl)}">${ICONS.copy} Copiar endereço</button>
+        </div>
+      </div>
+      <div class="grid-3">
+        <div class="stat-card">
+          <span class="stat-label">Passo 1</span>
+          <strong style="font-size:0.93rem;">Copie o prompt e cole no assistente</strong>
+          <span class="stat-hint">No Grok Bot (SpaceX.ai), Dots (OpenAI), Duet (Anthropic), Muse (Meta) ou outro assistente compatível.</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Passo 2</span>
+          <strong style="font-size:0.93rem;">Autorize o acesso</strong>
+          <span class="stat-hint">Entre com sua conta e confirme as permissões.</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Passo 3</span>
+          <strong style="font-size:0.93rem;">Veja exemplos e peça</strong>
+          <span class="stat-hint">O assistente sugere o que pode fazer com as conversas que você liberou.</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel-card">
+      <div class="panel-card-head">
+        <div>
+          <h2>Agentes autorizados na sua conta</h2>
+          <p>Revogue qualquer conexão imediatamente, sem precisar desconectar seu WhatsApp.</p>
+        </div>
+      </div>
+      <div class="stack-sm">${agentRows}</div>
+    </section>
+
+    <div class="callout callout-info">
+      ${ICONS.lock}
+      <div>
+        <strong>O assistente não consegue mudar suas permissões</strong>
+        O Zapiro oferece ao assistente exatamente 4 ações: listar conversas, ler, buscar e enviar mensagens. Permissões só podem ser alteradas aqui neste painel autenticado.
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderPrivacyTab(input: {
+  config: AppConfig;
+  mode: PermissionMode;
+  retention: number;
+  summary: PrivacySummary;
+}): string {
+  const modeCard = (value: PermissionMode, title: string, desc: string) => `
+    <form method="post" action="/settings/mode" style="display:contents;">
+      <input type="hidden" name="mode" value="${value}">
+      <button type="submit" class="option-card${input.mode === value ? " is-active" : ""}" style="text-align:left;width:100%;">
+        <strong>${title}${input.mode === value ? ` <span class="badge badge-navy" style="margin-left:0.35rem;">Ativo</span>` : ""}</strong>
+        <span>${desc}</span>
+      </button>
+    </form>`;
+
+  const retentionCard = (hours: 1 | 6 | 24, title: string, desc: string) => `
+    <form method="post" action="/settings/retention" style="display:contents;">
+      <input type="hidden" name="hours" value="${hours}">
+      <button type="submit" class="option-card${input.retention === hours ? " is-active" : ""}" style="text-align:left;width:100%;">
+        <strong>${title}${input.retention === hours ? ` <span class="badge badge-navy" style="margin-left:0.35rem;">Ativo</span>` : ""}</strong>
+        <span>${desc}</span>
+      </button>
+    </form>`;
+
+  return `<div class="panel-stack">
+    <section class="panel-card">
+      <div class="panel-card-head">
+        <div>
+          <h2>Sincronizar histórico</h2>
+        </div>
+      </div>
+      <div class="danger-actions">
+        <form method="post" action="/settings/sync-history">
+          <button class="btn btn-secondary" type="submit">Sincronizar histórico agora</button>
+        </form>
+        <div class="sync-history-info" data-sync-history-tooltip>
+          <button type="button" class="sync-history-info-trigger" data-sync-history-tooltip-trigger aria-label="Entenda como funciona a sincronização de histórico" aria-expanded="false" aria-controls="sync-history-tooltip" aria-describedby="sync-history-tooltip">${ICONS.info}</button>
+          <div class="conn-popover sync-history-tooltip" id="sync-history-tooltip" role="tooltip" data-sync-history-tooltip-panel hidden>Pede ao seu celular as mensagens recentes das conversas liberadas, por exemplo logo depois de liberar uma conversa ou grupo. Usa apenas uma referência técnica (identificador e horário, sem conteúdo) guardada em memória. Nada é gravado em disco e vale o seu prazo de retenção.</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel-card">
+      <div class="panel-card-head">
+        <div>
+          <h2>Controle e exclusão</h2>
+          <p>Apague o cache ou encerre a conexão agora.</p>
+        </div>
+      </div>
+      <div class="danger-actions">
+        <form method="post" action="/settings/cache/clear" data-confirm-title="Limpar apenas o cache de mensagens?" data-confirm-body="Remove as mensagens em cache. A conexão e as permissões continuam." data-confirm-label="Limpar cache agora">
+          <button class="btn btn-secondary" type="submit">${ICONS.trash} Limpar cache de mensagens</button>
+        </form>
+        <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio." data-confirm-label="Sim, desconectar e apagar tudo">
+          <button class="btn btn-danger" type="submit">${ICONS.trash} Desconectar e apagar tudo agora</button>
+        </form>
+      </div>
+      <div class="small muted">
+        Documentos: <a href="/privacidade">Privacidade</a> · <a href="/termos">Termos</a> · <a href="/seguranca">Segurança</a> · <a href="/termos#api-nao-oficial">Entenda os riscos da API não oficial</a>
+      </div>
+    </section>
+
+    <section class="panel-card">
+      <div class="panel-card-head">
+        <div>
+          <h2>O que está guardado agora</h2>
+          <p>Dados reais da sua conta, sem estimativas.</p>
+        </div>
+        <span class="badge badge-read">AES-256-GCM</span>
+      </div>
+      <div class="summary-grid">
+        <div class="stat-card">
+          <span class="stat-label">Mensagens em cache</span>
+          <span class="stat-value">${input.summary.cachedMessages}</span>
+          <span class="stat-hint">só em memória, criptografado</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Áudios / mídias</span>
+          <span class="stat-value" style="color:var(--reply-solid);">0</span>
+          <span class="stat-hint">descartados após leitura</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Conversas</span>
+          <span class="stat-value">${input.summary.totalChats}</span>
+          <span class="stat-hint">${input.summary.groupChats} grupo(s)</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Agentes</span>
+          <span class="stat-value">${input.summary.activeAgentsCount}</span>
+          <span class="stat-hint">via OAuth 2.1 + PKCE</span>
+        </div>
+      </div>
+      <div class="row-between small muted" style="padding-top:0.25rem;">
+        <span>Mais antiga: <strong>${esc(formatDateTime(input.summary.oldestMessageAt))}</strong></span>
+        <span>Próxima expiração: <strong>${esc(formatDateTime(input.summary.nextExpiryAt))}</strong></span>
+      </div>
+    </section>
+
+    <section class="panel-card">
+      <div class="panel-card-head">
+        <div>
+          <h2>Modo padrão de leitura</h2>
+          <p>Conversas e grupos novos começam em só leitura; o envio fica bloqueado até você liberar por conversa.</p>
+        </div>
+      </div>
+      <div class="option-grid">
+        ${modeCard("except_blocked", "Tudo, exceto bloqueados", "Conversas e grupos novos em só leitura; você pode bloquear ou liberar o envio quando quiser.")}
+        ${modeCard("allowlist", "Só o que eu liberar", "O agente lê apenas o que você liberar.")}
+      </div>
+    </section>
+
+    <section class="panel-card">
+      <div class="panel-card-head">
+        <div>
+          <h2>Retenção do cache</h2>
+          <p>Só em memória, criptografado e com expiração automática.</p>
+        </div>
+      </div>
+      <div class="option-grid">
+        ${retentionCard(1, "1 hora", "Só o contexto da última hora.")}
+        ${retentionCard(6, "6 horas", "Um turno de trabalho.")}
+        ${retentionCard(24, "24 horas (padrão)", "Máximo: o último dia.")}
+      </div>
+    </section>
+  </div>`;
+}
+
+export function panelPage(input: {
+  config: AppConfig;
+  email: string;
+  phone: string | null;
+  mode: PermissionMode;
+  retention: number;
+  chats?: Array<ChatRow & { opaqueId: string }>;
+  chatPage?: ChatPageResult;
+  summary: PrivacySummary;
+  agents: ActiveAgentRow[];
+  activeTab?: PanelTab;
+  selectedJid?: string | null;
+  noticeCode?: string;
+  justConnected?: boolean;
+  /** Uso do MCP (mcp_call_log) para o popover do status do número. */
+  mcpUsage?: McpUsageSummary;
+}): string {
+  const activeTab: PanelTab = input.activeTab ?? "conversas";
+  const notice = noticeMessage(input.noticeCode);
+  const noticeHtml = notice
+    ? `<div class="callout callout-${notice.kind === "ok" ? "ok" : notice.kind === "warn" ? "warn" : "info"} notice-banner" role="status">${notice.kind === "ok" ? ICONS.check : ICONS.info}<div>${esc(notice.text)}</div></div>`
+    : "";
+
+  const titles: Record<PanelTab, string> = {
+    conversas: "Contatos e Permissões",
+    grupos: "Grupos",
+    agentes: "Agentes Conectados",
+    privacidade: "Privacidade e Dados",
+  };
+  const headings: Record<PanelTab, string> = {
+    conversas: "Contatos: o que sua IA pode ler ou responder",
+    grupos: "Grupos: só leitura por padrão, como as conversas",
+    agentes: "Agentes de IA conectados à sua conta",
+    privacidade: "Privacidade, retenção e exclusão de dados",
+  };
+  const activeTabKey: PanelTab = activeTab === "grupos" ? "grupos" : activeTab;
+
+  const content = activeTab === "agentes"
+    ? renderAgentsTab({ config: input.config, agents: input.agents, summary: input.summary })
+    : activeTab === "privacidade"
+      ? renderPrivacyTab({ config: input.config, mode: input.mode, retention: input.retention, summary: input.summary })
+      : renderChatsTab({
+          scope: activeTab === "grupos" ? "grupos" : "conversas",
+          mode: input.mode,
+          retention: input.retention,
+          chats: input.chats ?? [],
+          chatPage: input.chatPage,
+          summary: input.summary,
+          selectedJid: input.selectedJid ?? null,
+          justConnected: input.justConnected,
+        });
+
+  const body = `
+    ${appHeader({
+      email: input.email,
+      phone: input.phone,
+      activeTab: activeTabKey,
+      connected: true,
+      statusDetails: {
+        retention: input.retention,
+        usage: input.mcpUsage ?? { queries7d: 0, sentMessages7d: 0, totalCalls7d: 0, lastCallAt: null, lastClientName: null },
+        permissions: {
+          reply: input.summary.replyChats,
+          read: input.summary.readOnlyChats,
+          blocked: input.summary.blockedChats,
+        },
+      },
+    })}
+    <main class="app-main" id="main-content" tabindex="-1">
+      <h1 class="sr-only">${esc(headings[activeTabKey])}</h1>
+      ${noticeHtml}
+      ${content}
+    </main>
+    ${appFooterMini(input.config)}
+    <div class="toast-root" id="toast-root" aria-live="polite"></div>
+    <div class="modal-backdrop settings-backdrop" id="settings-modal" hidden>
+      <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="general-settings-title">
+        ${renderGeneralSettings({ mode: input.mode, summary: input.summary })}
+      </div>
+    </div>
+    <div class="modal-backdrop" id="confirm-modal" hidden>
+      <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-body">
+        <h2 id="confirm-modal-title">Confirmar ação</h2>
+        <p id="confirm-modal-body"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="confirm-modal-cancel">Cancelar</button>
+          <button type="button" class="btn btn-danger btn-sm" id="confirm-modal-ok">Confirmar</button>
+        </div>
+      </div>
+    </div>`;
+
+  return baseDocument({
+    title: titles[activeTabKey],
+    bodyClass: "app-body",
+    includeScript: true,
+    body,
+  });
+}
+
+export function permissionFromForm(value: string): ChatPermission | null {
+  if (value === "blocked" || value === "read" || value === "reply") return value;
+  return null;
+}

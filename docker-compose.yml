@@ -1,0 +1,112 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      # Publica apenas em localhost: um proxy reverso local expõe o app para fora.
+      - "127.0.0.1:3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3000}
+      LEGACY_PUBLIC_BASE_URLS: ${LEGACY_PUBLIC_BASE_URLS:-}
+      DATABASE_URL: postgres://wamcp:${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env (see .env.example)}@db:5432/wamcp
+      REDIS_URL: redis://redis:6379
+      MESSAGE_ENCRYPTION_KEY: ${MESSAGE_ENCRYPTION_KEY:?Set MESSAGE_ENCRYPTION_KEY in .env (see .env.example)}
+      CLERK_PUBLISHABLE_KEY: ${CLERK_PUBLISHABLE_KEY:?Set CLERK_PUBLISHABLE_KEY in .env (see .env.example)}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:?Set CLERK_SECRET_KEY in .env (see .env.example)}
+      WUZAPI_BASE_URL: http://wuzapi:8080
+      WUZAPI_ADMIN_TOKEN: ${WUZAPI_ADMIN_TOKEN:?Set WUZAPI_ADMIN_TOKEN in .env (see .env.example)}
+      WUZAPI_HMAC_KEY: ${WUZAPI_HMAC_KEY:-}
+      WEBHOOK_PUBLIC_URL: ${WEBHOOK_PUBLIC_URL:-http://app:3000/webhooks/wuzapi}
+      TRANSCRIBE_PROVIDER: ${TRANSCRIBE_PROVIDER:-none}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_TRANSCRIBE_MODEL: ${OPENAI_TRANSCRIBE_MODEL:-whisper-1}
+      RETENTION_DEFAULT_HOURS: ${RETENTION_DEFAULT_HOURS:-24}
+      MESSAGE_CACHE_PER_CHAT_CAP: ${MESSAGE_CACHE_PER_CHAT_CAP:-200}
+      SEND_WINDOW_HOURS: ${SEND_WINDOW_HOURS:-24}
+      CONTROLLER_NAME: ${CONTROLLER_NAME:-}
+      PRIVACY_CONTACT_EMAIL: ${PRIVACY_CONTACT_EMAIL:-}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      db:
+        condition: service_healthy
+      wuzapi:
+        condition: service_started
+      redis:
+        condition: service_started
+
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wamcp
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env (see .env.example)}
+      POSTGRES_DB: wamcp
+    volumes:
+      - app_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wamcp -d wamcp"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  wuzapi:
+    image: asternic/wuzapi:1.1.2
+    restart: unless-stopped
+    environment:
+      WUZAPI_ADMIN_TOKEN: ${WUZAPI_ADMIN_TOKEN:?Set WUZAPI_ADMIN_TOKEN in .env (see .env.example)}
+      WUZAPI_GLOBAL_ENCRYPTION_KEY: ${WUZAPI_GLOBAL_ENCRYPTION_KEY:?Set WUZAPI_GLOBAL_ENCRYPTION_KEY in .env (see .env.example)}
+      WUZAPI_GLOBAL_HMAC_KEY: ${WUZAPI_HMAC_KEY:-}
+      DB_USER: wuzapi
+      DB_PASSWORD: ${WUZAPI_DB_PASSWORD:?Set WUZAPI_DB_PASSWORD in .env (see .env.example)}
+      DB_NAME: wuzapi
+      DB_HOST: wuzapi-db
+      DB_PORT: "5432"
+      WEBHOOK_FORMAT: json
+      # Mantém o store de contatos do WuzAPI ativo para GET /user/contacts resolver nomes de conversas 1:1 no painel.
+      # Histórico de mensagens segue desligado (history=0) e mídia não é baixada (--skipmedia).
+      TZ: America/Sao_Paulo
+      # Nome do dispositivo exibido no WhatsApp (também passado via --osname).
+      SESSION_DEVICE_NAME: Zapiro
+    # A imagem já define ENTRYPOINT ["/app/wuzapi", "--logtype=console", "--color=true"].
+    # Repetir /app/wuzapi em `command` faria o flag.Parse() parar no primeiro
+    # argumento não-flag e ignorar silenciosamente --skipmedia/--osname.
+    entrypoint: ["/app/wuzapi"]
+    command: ["--logtype=console", "--color=true", "--skipmedia", "--osname=Zapiro"]
+    volumes:
+      - wuzapi_dbdata:/app/dbdata
+    depends_on:
+      wuzapi-db:
+        condition: service_healthy
+
+  wuzapi-db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wuzapi
+      POSTGRES_PASSWORD: ${WUZAPI_DB_PASSWORD:?Set WUZAPI_DB_PASSWORD in .env (see .env.example)}
+      POSTGRES_DB: wuzapi
+    volumes:
+      - wuzapi_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wuzapi -d wuzapi"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Cache efêmero de mensagens: somente RAM, sem RDB/AOF, memória limitada (LRU).
+  # Sem volume e sem porta publicada; reiniciar o container apaga o cache.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+
+volumes:
+  app_pg:
+  wuzapi_pg:
+  wuzapi_dbdata:

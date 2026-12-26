@@ -1,0 +1,464 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:net";
+import { mkdtempSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { loadConfig } from "../src/config.js";
+import { decryptText, keyedHash } from "../src/crypto.js";
+import { migrate, type Db } from "../src/db.js";
+import {
+  createMessageCache,
+  MemoryMessageCache,
+  RedisMessageCache,
+  type MessageCache,
+} from "../src/message-cache.js";
+import { startPhonePairing } from "../src/pairing.js";
+import { Store } from "../src/store.js";
+import { createTranscriber } from "../src/transcribe.js";
+import { disconnectAndWipe } from "../src/wipe.js";
+import { createWuzapiClient } from "../src/wuzapi.js";
+import { FakeWuzapi } from "./fake-wuzapi.js";
+import { createPgliteDb } from "./pglite-db.js";
+
+const KEY = Buffer.from("a".repeat(64), "hex");
+
+function config(extra: Record<string, string> = {}) {
+  return loadConfig({ NODE_ENV: "test", MESSAGE_ENCRYPTION_KEY: "a".repeat(64), TRANSCRIBE_PROVIDER: "none", ...extra });
+}
+
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
+async function setup(cache?: MessageCache, extra: Record<string, string> = {}) {
+  const db = await createPgliteDb();
+  await migrate(db, { encryptionKey: KEY });
+  const wuz = new FakeWuzapi();
+  const cfg = config(extra);
+  const store = new Store(db, cfg, wuz, createTranscriber(cfg), cache);
+  return { db, wuz, store, cfg };
+}
+
+async function connect(store: Store, wuz: FakeWuzapi, email: string, phone = "5511999999999") {
+  const user = await store.ensureUser(email);
+  await startPhonePairing(store, store.config, user.id, phone);
+  wuz.loggedIn = true;
+  wuz.connected = true;
+  await store.db.query("UPDATE wa_accounts SET status = 'connected' WHERE user_id = $1", [user.id]);
+  return user;
+}
+
+function msg(waId: string, chatJid: string, text: string, sentAt = new Date(), extra: Partial<{ isGroup: boolean; kind: "text" | "audio" }> = {}) {
+  return {
+    waId,
+    chatJid,
+    senderJid: chatJid,
+    senderName: "Lia",
+    fromMe: false,
+    isGroup: extra.isGroup ?? chatJid.endsWith("@g.us"),
+    kind: extra.kind ?? ("text" as const),
+    text,
+    sentAt,
+    media: null,
+  };
+}
+
+/** Varre todas as tabelas e devolve o conteúdo como texto para procurar vazamentos. */
+async function dumpDatabase(db: Db): Promise<string> {
+  const tables = await db.query<{ table_name: string }>(
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
+  );
+  let out = "";
+  for (const { table_name } of tables.rows) {
+    const rows = await db.query(`SELECT * FROM "${table_name}"`);
+    out += `${table_name}:${JSON.stringify(rows.rows)}\n`;
+  }
+  return out;
+}
+
+async function columns(db: Db, table: string): Promise<string[]> {
+  const result = await db.query<{ column_name: string }>(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
+    [table],
+  );
+  return result.rows.map((r) => r.column_name).sort();
+}
+
+// ---------------------------------------------------------------------------
+
+describe("cache efêmero em memória", () => {
+  it("criptografa, respeita TTL e limite por conversa", async () => {
+    let now = 1_000_000;
+    const cache = new MemoryMessageCache(() => now);
+    const base = { userId: "u1", chatHash: "c1", payload: "v1.cripto", sentAtMs: now };
+    expect(await cache.put({ ...base, waId: "a", expiresAtMs: now + 1000 }, 3)).toBe(true);
+    expect(await cache.put({ ...base, waId: "a", expiresAtMs: now + 1000 }, 3)).toBe(false); // dedupe
+    for (const [i, id] of ["b", "c", "d"].entries()) {
+      await cache.put({ ...base, waId: id, sentAtMs: now + i + 1, expiresAtMs: now + 5000 }, 3);
+    }
+    const list = await cache.listChat("u1", "c1", 10);
+    expect(list.map((e) => e.waId)).toEqual(["d", "c", "b"]);
+    expect(list.every((e) => e.payload === "v1.cripto")).toBe(true);
+    now += 5001;
+    expect(await cache.listChat("u1", "c1", 10)).toHaveLength(0);
+    expect(await cache.get("u1", "c1", "d")).toBeNull();
+  });
+
+  it("clearUser, retimeUser e isolamento por conta", async () => {
+    const cache = new MemoryMessageCache();
+    const now = Date.now();
+    await cache.put({ userId: "u1", chatHash: "c", waId: "m1", payload: "p", sentAtMs: now - 2 * 3600_000, expiresAtMs: now + 3600_000 }, 10);
+    await cache.put({ userId: "u1", chatHash: "c", waId: "m2", payload: "p", sentAtMs: now, expiresAtMs: now + 3600_000 }, 10);
+    await cache.put({ userId: "u2", chatHash: "c", waId: "m3", payload: "p", sentAtMs: now, expiresAtMs: now + 3600_000 }, 10);
+    expect(await cache.retimeUser("u1", 3600_000, now)).toBe(1);
+    expect((await cache.listUser("u1", 10)).map((e) => e.waId)).toEqual(["m2"]);
+    expect(await cache.clearUser("u1")).toBe(1);
+    expect(await cache.listUser("u1", 10)).toHaveLength(0);
+    expect(await cache.listUser("u2", 10)).toHaveLength(1);
+  });
+
+  it("sem REDIS_URL usa memória; config lê REDIS_URL, retenção em horas e limite por conversa", async () => {
+    expect((await createMessageCache(null)).kind).toBe("memory");
+    const cfg = config({ REDIS_URL: "redis://redis:6379", RETENTION_DEFAULT_HOURS: "6", MESSAGE_CACHE_PER_CHAT_CAP: "50" });
+    expect(cfg.redisUrl).toBe("redis://redis:6379");
+    expect(cfg.retentionDefaultHours).toBe(6);
+    expect(cfg.messageCachePerChatCap).toBe(50);
+    expect(config().retentionDefaultHours).toBe(24);
+    expect(config({ RETENTION_DEFAULT_HOURS: "72" }).retentionDefaultHours).toBe(24);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+async function sharedStoreSuite(label: string, makeCache: () => Promise<MessageCache>) {
+  describe(`fluxo completo com cache ${label}`, () => {
+    it("webhook -> cache efêmero -> get/search -> send_message com JID descriptografado de jid_enc", async () => {
+      const cache = await makeCache();
+      const { db, wuz, store } = await setup(cache);
+      const user = await connect(store, wuz, `fluxo-${label}@example.com`);
+      const chat = "5511911112222@s.whatsapp.net";
+
+      await store.ingestWebhookEvent(user.id, {
+        Info: { ID: "w1", Chat: chat, Sender: chat, PushName: "Lia", Timestamp: new Date().toISOString() },
+        Message: { conversation: "pauta da reunião de amanhã" },
+      });
+      const read = await store.listMessages(user.id, chat, 10, false);
+      expect(read.map((m) => m.text)).toEqual(["pauta da reunião de amanhã"]);
+      const hits = await store.searchMessages(user.id, "reunião", 10);
+      expect(hits).toHaveLength(1);
+      expect(hits[0]?.chat_id).toBe(chat);
+
+      await store.setChatPermission(user.id, chat, "reply");
+      const sent = await store.sendMessage(user.id, chat, "combinado", "w1");
+      expect(sent.id).toBeTruthy();
+      expect(wuz.sent.at(-1)).toEqual({ phone: chat, body: "combinado" });
+
+      const log = await db.query<{ jid_hash: string }>("SELECT jid_hash FROM send_log WHERE user_id = $1", [user.id]);
+      expect(log.rows.map((r) => r.jid_hash)).toEqual([keyedHash(KEY, "jid", chat)]);
+
+      // Nada de mensagem, telefone ou JID em texto claro no Postgres.
+      const dump = await dumpDatabase(db);
+      expect(dump).not.toContain("pauta da reunião");
+      expect(dump).not.toContain("combinado");
+      expect(dump).not.toContain("5511911112222");
+      expect(dump).not.toContain("5511999999999");
+      expect(dump).not.toContain("@s.whatsapp.net");
+
+      expect(await store.clearMessageCache(user.id)).toBe(2);
+      expect(await store.listMessages(user.id, chat, 10, false)).toHaveLength(0);
+      await store.ingestParsed(user.id, msg("w3", chat, "depois"));
+      await disconnectAndWipe(store, user.id);
+      expect(await cache.listUser(user.id, 10)).toHaveLength(0);
+      await db.close();
+    });
+
+    it("limite por conversa no Store", async () => {
+      const cache = await makeCache();
+      const { db, wuz, store } = await setup(cache, { MESSAGE_CACHE_PER_CHAT_CAP: "5" });
+      const user = await connect(store, wuz, `cap-${label}@example.com`);
+      const chat = "5511933334444@s.whatsapp.net";
+      const t0 = Date.now() - 60_000;
+      for (let i = 0; i < 8; i++) {
+        await store.ingestParsed(user.id, msg(`c${i}`, chat, `mensagem ${i}`, new Date(t0 + i * 1000)));
+      }
+      const list = await store.listMessages(user.id, chat, 50, false);
+      expect(list.map((m) => m.id)).toEqual(["c3", "c4", "c5", "c6", "c7"]);
+      await db.close();
+    });
+  });
+}
+
+await sharedStoreSuite("memória", async () => new MemoryMessageCache());
+
+// ---------------------------------------------------------------------------
+
+describe("Postgres sem telefones em texto claro", () => {
+  it("schema novo não tem messages, preview_enc, phone, jid nem chat_jid", async () => {
+    const { db } = await setup();
+    const tables = await db.query<{ table_name: string }>(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()",
+    );
+    expect(tables.rows.map((r) => r.table_name)).not.toContain("messages");
+    expect(await columns(db, "chats")).toEqual(
+      ["is_group", "jid_enc", "jid_hash", "last_message_at", "name", "permission", "user_id"].sort(),
+    );
+    const accounts = await columns(db, "wa_accounts");
+    expect(accounts).toContain("phone_hash");
+    expect(accounts).toContain("phone_enc");
+    expect(accounts).not.toContain("phone");
+    expect(accounts).not.toContain("jid");
+    expect(await columns(db, "send_log")).toContain("jid_hash");
+    expect(await columns(db, "send_log")).not.toContain("chat_jid");
+    await db.close();
+  });
+
+  it("conta, conversas, grupos e envios não deixam telefone legível; comportamento da UI preservado", async () => {
+    const { db, wuz, store } = await setup();
+    const user = await connect(store, wuz, "tel@example.com", "5511988887777");
+    await store.ingestParsed(user.id, msg("p1", "5511912345678@s.whatsapp.net", "oi"));
+    await store.ingestParsed(user.id, msg("p2", "120363000000000123@g.us", "grupo"));
+    await store.setChatPermission(user.id, "5511912345678@s.whatsapp.net", "reply");
+    await store.sendMessage(user.id, "5511912345678@s.whatsapp.net", "resposta");
+
+    const dump = await dumpDatabase(db);
+    for (const leak of ["5511988887777", "5511912345678", "120363000000000123", "@s.whatsapp.net", "@g.us"]) {
+      expect(dump).not.toContain(leak);
+    }
+
+    const account = await store.getAccount(user.id);
+    expect(store.accountPhone(account)).toBe("5511988887777");
+    expect(account?.phone_hash).toBe(keyedHash(KEY, "phone", "5511988887777"));
+    expect(account?.phone_enc?.startsWith("v1.")).toBe(true);
+
+    // JIDs continuam disponíveis em memória (tools e máscara 4+4 da UI).
+    const chats = await store.listRecentChats(user.id, 10);
+    expect(chats.map((c) => c.jid).sort()).toEqual(["120363000000000123@g.us", "5511912345678@s.whatsapp.net"]);
+    const row = await db.query<{ jid_enc: string }>("SELECT jid_enc FROM chats WHERE user_id = $1 AND jid_hash = $2", [
+      user.id,
+      store.jidHash("5511912345678@s.whatsapp.net"),
+    ]);
+    expect(decryptText(KEY, row.rows[0]!.jid_enc)).toBe("5511912345678@s.whatsapp.net");
+
+    // Token opaco continua resolvendo para o JID.
+    const opaque = store.opaqueChatId("5511912345678@s.whatsapp.net");
+    expect(await store.resolveOpaqueChatId(user.id, opaque)).toBe("5511912345678@s.whatsapp.net");
+
+    // Mesmo número não pode ser ligado a outro e-mail (via phone_hash).
+    const other = await store.ensureUser("outro@example.com");
+    await expect(startPhonePairing(store, store.config, other.id, "5511988887777")).rejects.toThrow(/outro e-mail/);
+    await db.close();
+  });
+
+  it("migração converte banco legado com telefones em texto claro e é idempotente", async () => {
+    const db = await createPgliteDb();
+    // Esquema antigo (como em produção antes deste PR).
+    await db.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, clerk_user_id TEXT,
+        permission_mode TEXT NOT NULL DEFAULT 'except_blocked', retention_days INTEGER NOT NULL DEFAULT 7,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+      CREATE TABLE wa_accounts (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, phone TEXT,
+        wuzapi_user_id TEXT, wuzapi_token_enc TEXT NOT NULL, webhook_secret_hash TEXT NOT NULL, status TEXT NOT NULL,
+        jid TEXT, pairing_code TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+      CREATE UNIQUE INDEX wa_accounts_phone_uq ON wa_accounts (phone) WHERE phone IS NOT NULL;
+      CREATE TABLE chats (user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, jid TEXT NOT NULL, name TEXT,
+        is_group BOOLEAN NOT NULL, permission TEXT NOT NULL DEFAULT 'read', last_message_at TIMESTAMPTZ,
+        preview_enc TEXT, message_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, jid));
+      CREATE TABLE messages (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, chat_jid TEXT NOT NULL, wa_id TEXT NOT NULL,
+        body_enc TEXT, sent_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL);
+      CREATE TABLE send_log (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        chat_jid TEXT NOT NULL, content_hash TEXT NOT NULL, sent_at TIMESTAMPTZ NOT NULL);
+    `);
+    await db.query("INSERT INTO users (id, email, retention_days) VALUES ('u1', 'legado@example.com', 30)");
+    await db.query(
+      "INSERT INTO wa_accounts (user_id, phone, wuzapi_token_enc, webhook_secret_hash, status, jid) VALUES ('u1', '5511977776666', 'tok', 'wh', 'connected', '5511977776666@s.whatsapp.net')",
+    );
+    await db.query(
+      "INSERT INTO chats (user_id, jid, name, is_group, permission, preview_enc, message_count) VALUES ('u1', '5511912345678@s.whatsapp.net', 'Lia', false, 'reply', 'v1.previa', 3), ('u1', '120363000000000999@g.us', NULL, true, 'blocked', NULL, 0)",
+    );
+    await db.query("INSERT INTO messages (id, user_id, chat_jid, wa_id, body_enc, sent_at, expires_at) VALUES ('m1', 'u1', '5511912345678@s.whatsapp.net', 'x', 'v1.x', NOW(), NOW())");
+    await db.query("INSERT INTO send_log (id, user_id, chat_jid, content_hash, sent_at) VALUES ('s1', 'u1', '5511912345678@s.whatsapp.net', 'h', NOW())");
+
+    await expect(migrate(db)).rejects.toThrow(/MESSAGE_ENCRYPTION_KEY/);
+    await migrate(db, { encryptionKey: KEY });
+    await migrate(db, { encryptionKey: KEY }); // idempotente
+
+    const dump = await dumpDatabase(db);
+    for (const leak of ["5511977776666", "5511912345678", "120363000000000999", "@s.whatsapp.net", "v1.previa"]) {
+      expect(dump).not.toContain(leak);
+    }
+    const tables = await db.query<{ table_name: string }>("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()");
+    expect(tables.rows.map((r) => r.table_name)).not.toContain("messages");
+
+    const store = new Store(db, config(), new FakeWuzapi(), createTranscriber(config()));
+    expect(store.accountPhone(await store.getAccount("u1"))).toBe("5511977776666");
+    const lia = await store.getChat("u1", "5511912345678@s.whatsapp.net");
+    expect(lia?.permission).toBe("reply");
+    expect(lia?.name).toBe("Lia");
+    expect((await store.getChat("u1", "120363000000000999@g.us"))?.permission).toBe("blocked");
+    const sendLog = await db.query<{ jid_hash: string }>("SELECT jid_hash FROM send_log");
+    expect(sendLog.rows[0]?.jid_hash).toBe(keyedHash(KEY, "jid", "5511912345678@s.whatsapp.net"));
+    expect((await store.getUser("u1"))?.retention_hours).toBe(24);
+    // PK nova impede duplicar a mesma conversa.
+    await store.upsertChat("u1", { jid: "5511912345678@s.whatsapp.net", isGroup: false });
+    expect((await db.query("SELECT jid_hash FROM chats WHERE user_id = 'u1'")).rows).toHaveLength(2);
+    await db.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe("WuzAPI sem histórico", () => {
+  it("provisiona usuário com history=0 e desliga histórico de contas existentes", async () => {
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : {} });
+      return new Response(JSON.stringify({ success: true, data: { id: "42" } }), { status: 200 });
+    }) as typeof fetch;
+    const client = createWuzapiClient("http://wuzapi:8080", "admin", fakeFetch);
+    await client.createUser({ name: "wa-x", token: "t", webhook: "http://app:3000/webhooks/wuzapi", events: "Message" });
+    const created = calls.find((c) => c.url.endsWith("/admin/users"));
+    expect(created?.body.history).toBe(0);
+    await client.disableHistory("t");
+    const history = calls.find((c) => c.url.endsWith("/session/history"));
+    expect(history?.body).toEqual({ history: 0 });
+    await client.connect("t");
+    const connectCall = calls.find((c) => c.url.endsWith("/session/connect"));
+    // HistorySync é assinado para receber o histórico recente pelo webhook, mas o WuzAPI continua sem gravar em disco (history=0).
+    expect(connectCall?.body.Subscribe).toContain("HistorySync");
+  });
+
+  it("pareamento cria usuário WuzAPI sem histórico", async () => {
+    const { db, wuz, store } = await setup();
+    const user = await store.ensureUser("pair@example.com");
+    await startPhonePairing(store, store.config, user.id, "5511999999999");
+    expect(wuz.historyDisabled.length).toBe(1);
+    await db.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+const hasRedis = (() => {
+  try {
+    const probe = spawn("redis-server", ["--version"]);
+    probe.on("error", () => undefined);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+describe.skipIf(!hasRedis)("cache Redis somente RAM", () => {
+  let proc: ChildProcess | null = null;
+  let dir = "";
+  let cache: RedisMessageCache;
+
+  beforeAll(async () => {
+    const port = await freePort();
+    dir = mkdtempSync(join(tmpdir(), "wamcp-redis-"));
+    proc = spawn(
+      "redis-server",
+      ["--port", String(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--dir", dir],
+      { stdio: "ignore" },
+    );
+    for (let i = 0; i < 50; i++) {
+      try {
+        cache = await RedisMessageCache.connect(`redis://127.0.0.1:${port}`);
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    (globalThis as Record<string, unknown>).__redisPort = port;
+  });
+
+  afterAll(async () => {
+    await cache?.close();
+    proc?.kill();
+  });
+
+  it("responde ping e não grava nada em disco", async () => {
+    expect(await cache.ping()).toBe(true);
+    await cache.put({ userId: "disk", chatHash: "c", waId: "1", payload: "v1.x", sentAtMs: Date.now(), expiresAtMs: Date.now() + 60_000 }, 10);
+    expect(readdirSync(dir).filter((f) => f.endsWith(".rdb") || f.endsWith(".aof"))).toEqual([]);
+  });
+
+  it("TTL real: mensagem expira sozinha", async () => {
+    const now = Date.now();
+    await cache.put({ userId: "ttl", chatHash: "c", waId: "1", payload: "v1.x", sentAtMs: now, expiresAtMs: now + 300 }, 10);
+    expect(await cache.get("ttl", "c", "1")).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 450));
+    expect(await cache.get("ttl", "c", "1")).toBeNull();
+    expect(await cache.listChat("ttl", "c", 10)).toHaveLength(0);
+    expect(await cache.listUser("ttl", 10)).toHaveLength(0);
+  });
+
+  it("dedupe, limite por conversa, retime e clear", async () => {
+    const now = Date.now();
+    const base = { userId: "cap", chatHash: "c", payload: "v1.x" };
+    expect(await cache.put({ ...base, waId: "a", sentAtMs: now, expiresAtMs: now + 60_000 }, 2)).toBe(true);
+    expect(await cache.put({ ...base, waId: "a", sentAtMs: now, expiresAtMs: now + 60_000 }, 2)).toBe(false);
+    await cache.put({ ...base, waId: "b", sentAtMs: now + 1, expiresAtMs: now + 60_000 }, 2);
+    await cache.put({ ...base, waId: "c", sentAtMs: now + 2, expiresAtMs: now + 60_000 }, 2);
+    expect((await cache.listChat("cap", "c", 10)).map((e) => e.waId)).toEqual(["c", "b"]);
+
+    await cache.put({ userId: "rt", chatHash: "c1", waId: "old", payload: "v1", sentAtMs: now - 2 * 3600_000, expiresAtMs: now + 3600_000 }, 10);
+    await cache.put({ userId: "rt", chatHash: "c2", waId: "new", payload: "v1", sentAtMs: now, expiresAtMs: now + 3600_000 }, 10);
+    expect(await cache.retimeUser("rt", 3600_000, now)).toBe(1);
+    expect((await cache.listUser("rt", 10)).map((e) => e.waId)).toEqual(["new"]);
+    expect(await cache.clearUser("rt")).toBe(1);
+    expect(await cache.listUser("rt", 10)).toHaveLength(0);
+  });
+});
+
+describe.skipIf(!hasRedis)("fluxo completo com Redis", () => {
+  // Reaproveita a suíte compartilhada apontando para o Redis iniciado acima não é trivial entre describes;
+  // aqui validamos ponta a ponta com uma instância própria.
+  let proc: ChildProcess | null = null;
+  let cache: RedisMessageCache;
+  beforeAll(async () => {
+    const port = await freePort();
+    proc = spawn("redis-server", ["--port", String(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no"], { stdio: "ignore" });
+    for (let i = 0; i < 50; i++) {
+      try {
+        cache = await RedisMessageCache.connect(`redis://127.0.0.1:${port}`);
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+  });
+  afterAll(async () => {
+    await cache?.close();
+    proc?.kill();
+  });
+
+  it("webhook -> Redis -> tools -> send_message, sem nada no Postgres", async () => {
+    const { db, wuz, store } = await setup(cache);
+    expect(store.messages.kind).toBe("redis");
+    const user = await connect(store, wuz, "redis-fluxo@example.com");
+    const chat = "5511955556666@s.whatsapp.net";
+    await store.ingestWebhookEvent(user.id, {
+      Info: { ID: "r1", Chat: chat, Sender: chat, PushName: "Bia", Timestamp: new Date().toISOString() },
+      Message: { conversation: "mensagem só na RAM" },
+    });
+    expect((await store.listMessages(user.id, chat, 10, false)).map((m) => m.text)).toEqual(["mensagem só na RAM"]);
+    expect(await store.searchMessages(user.id, "RAM", 10)).toHaveLength(1);
+    expect(await store.cachedCount(user.id, chat)).toBe(1);
+    await store.setChatPermission(user.id, chat, "reply");
+    await store.sendMessage(user.id, chat, "ok");
+    expect(wuz.sent.at(-1)?.phone).toBe(chat);
+    const dump = await dumpDatabase(db);
+    expect(dump).not.toContain("mensagem só na RAM");
+    expect(dump).not.toContain("5511955556666");
+    await disconnectAndWipe(store, user.id);
+    expect(await cache.listUser(user.id, 10)).toHaveLength(0);
+    await db.close();
+  });
+});

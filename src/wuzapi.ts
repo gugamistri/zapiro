@@ -1,0 +1,481 @@
+import { normalizeChatJid } from "./phone.js";
+
+export interface WuzapiClient {
+  /** Valida apenas conectividade do WuzAPI, sem exigir admin nem expor dados. */
+  healthCheck(timeoutMs?: number): Promise<void>;
+  createUser(input: { name: string; token: string; webhook: string; events: string }): Promise<{ id: string }>;
+  deleteUserFull(id: string): Promise<void>;
+  setWebhook(token: string, webhookUrl: string): Promise<void>;
+  /** Desliga a gravação de histórico de mensagens do usuário no WuzAPI (history=0). */
+  disableHistory(token: string): Promise<void>;
+  /**
+   * Garante que a conta assina o evento HistorySync sem derrubar a sessão conectada.
+   * Lê o webhook atual (GET /webhook) e, se faltar HistorySync, regrava a mesma URL com a lista
+   * de eventos ampliada (PUT /webhook). Retorna true se atualizou.
+   */
+  ensureHistorySyncSubscription(token: string): Promise<boolean>;
+  connect(token: string): Promise<void>;
+  disconnect(token: string): Promise<void>;
+  logout(token: string): Promise<void>;
+  status(token: string): Promise<{ connected: boolean; loggedIn: boolean; jid?: string | null }>;
+  qr(token: string): Promise<string | null>;
+  pairPhone(token: string, phone: string): Promise<string>;
+  conversations(token: string, limit: number): Promise<WuzConversation[]>;
+  /** Grupos dos quais a conta participa, com o assunto (nome) de cada grupo. */
+  listGroups(token: string): Promise<WuzGroup[]>;
+  /**
+   * Dados de um grupo (GET /group/info?groupJID=...): assunto e participantes.
+   * Usado para nomear grupos que ficaram sem nome depois de /group/list (ex.: quando
+   * /group/list falha por rate limit, ou grupo sem assunto). Retorna null em falha.
+   */
+  getGroupInfo(token: string, groupJid: string): Promise<WuzGroupInfo | null>;
+  /** Contatos sincronizados no WuzAPI (/user/contacts) para resolver nomes de conversas 1:1. */
+  listContacts(token: string): Promise<WuzContact[]>;
+  /** Resolve o @lid de um telefone (GET /user/lid/<phone>), usado para nomear o próprio chat. */
+  getLidForPhone(token: string, phone: string): Promise<string | null>;
+  sendText(token: string, input: { phone: string; body: string; replyTo?: { stanzaId: string; participant: string } }): Promise<{ id: string }>;
+  downloadAudio(token: string, media: MediaDescriptor): Promise<Buffer>;
+  /**
+   * Pede ao celular o histórico anterior a uma mensagem-âncora de uma conversa
+   * (GET /session/history do WuzAPI 1.1.2, HISTORY_SYNC_ON_DEMAND). O resultado
+   * chega depois pelo webhook HistorySync. Os 5 parâmetros vão sempre explícitos
+   * para o WuzAPI nunca usar o lastMessageCache da conta (que pode ser de outra conversa).
+   */
+  requestHistorySync(token: string, input: HistorySyncRequest): Promise<void>;
+}
+
+export interface HistorySyncRequest {
+  chatJid: string;
+  /** 1..1000 */
+  count: number;
+  oldestMsgId: string;
+  oldestMsgFromMe: boolean;
+  /** Horário da âncora em milissegundos. */
+  oldestMsgTimestampMs: number;
+}
+
+export interface WuzConversation {
+  chatJid: string;
+  name?: string;
+  preview?: string;
+  timestamp?: string;
+}
+
+export interface WuzGroup {
+  jid: string;
+  name: string;
+}
+
+export interface WuzGroupParticipant {
+  /** Telefone do participante (@s.whatsapp.net), quando informado. */
+  phoneJid: string | null;
+  /** Nome exibido informado pelo WhatsApp, quando houver. */
+  displayName: string | null;
+}
+
+export interface WuzGroupInfo {
+  jid: string;
+  name: string;
+  participants: WuzGroupParticipant[];
+}
+
+export interface WuzContact {
+  jid: string;
+  name: string;
+}
+
+function jidString(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number") return String(value);
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const user = rec.User ?? rec.user;
+    const server = rec.Server ?? rec.server;
+    if (typeof user === "string" && typeof server === "string") return `${user}@${server}`;
+  }
+  return "";
+}
+
+function normalizeLid(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const normalized = normalizeChatJid(trimmed);
+  const lower = normalized.toLowerCase();
+  if (lower.endsWith("@lid")) return `${normalized.slice(0, -4)}@lid`;
+  // Alguns builds devolvem apenas o identificador numérico; nesse caso o @lid é implícito.
+  if (!normalized.includes("@")) return `${normalized}@lid`;
+  return null;
+}
+
+/** Extrai o @lid de uma resposta de GET /user/lid/<telefone> (LID/lid/JID/jid). */
+export function parseLidResponse(data: unknown): string | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    if (typeof data === "string") return normalizeLid(data);
+    if (typeof data === "number") return normalizeLid(String(data));
+    return null;
+  }
+  const rec = data as Record<string, unknown>;
+  const raw = rec.LID ?? rec.lid ?? rec.JID ?? rec.jid;
+  if (typeof raw === "string") return normalizeLid(raw);
+  const jid = jidString(raw);
+  return jid ? normalizeLid(jid) : null;
+}
+
+/**
+ * Extrai JID e nome dos grupos de uma resposta de GET /group/list do WuzAPI 1.1.2:
+ * { Groups: [ { JID: "1203...@g.us", Name: "Assunto", Topic: "..." } ] }.
+ * Aceita variações de caixa (groups/jid/name/subject) por segurança.
+ */
+export function parseGroupList(data: unknown): WuzGroup[] {
+  let list: unknown = data;
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    const rec = data as Record<string, unknown>;
+    list = rec.Groups ?? rec.groups ?? [];
+  }
+  if (!Array.isArray(list)) return [];
+  const groups: WuzGroup[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const jid = jidString(rec.JID ?? rec.jid ?? rec.Jid ?? rec.id);
+    if (!jid.endsWith("@g.us")) continue;
+    const rawName = rec.Name ?? rec.name ?? rec.Subject ?? rec.subject;
+    const name = typeof rawName === "string" ? rawName.trim() : "";
+    groups.push({ jid, name });
+  }
+  return groups;
+}
+
+/** Lê GET /group/info: { JID, Name, Participants: [{ JID, PhoneNumber, DisplayName }] }. */
+export function parseGroupInfo(data: unknown): WuzGroupInfo | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const rec = data as Record<string, unknown>;
+  const inner = rec.JID ?? rec.jid ?? rec.Jid;
+  const source = inner === undefined && rec.data && typeof rec.data === "object"
+    ? (rec.data as Record<string, unknown>)
+    : rec;
+  const jid = jidString(source.JID ?? source.jid ?? source.Jid);
+  const rawName = source.Name ?? source.name ?? source.Subject ?? source.subject;
+  const name = typeof rawName === "string" ? rawName.trim() : "";
+  const rawParticipants = source.Participants ?? source.participants;
+  const participants: WuzGroupParticipant[] = [];
+  if (Array.isArray(rawParticipants)) {
+    for (const item of rawParticipants) {
+      if (!item || typeof item !== "object") continue;
+      const p = item as Record<string, unknown>;
+      const phone = jidString(p.PhoneNumber ?? p.phoneNumber ?? p.PN ?? p.pn);
+      const jidP = jidString(p.JID ?? p.jid ?? p.Jid);
+      const phoneJid = phone.endsWith("@s.whatsapp.net")
+        ? phone
+        : jidP.endsWith("@s.whatsapp.net")
+          ? jidP
+          : null;
+      const rawDisplay = p.DisplayName ?? p.displayName ?? p.display_name;
+      const displayName = typeof rawDisplay === "string" && rawDisplay.trim() ? rawDisplay.trim() : null;
+      participants.push({ phoneJid: phoneJid ? normalizeChatJid(phoneJid) : null, displayName });
+    }
+  }
+  return { jid, name, participants };
+}
+
+/**
+ * Extrai JID e nome dos contatos de uma resposta de GET /user/contacts do WuzAPI:
+ * { "<jid>": { Found, FirstName, FullName, PushName, BusinessName } }.
+ */
+export function parseContactList(data: unknown): WuzContact[] {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return [];
+  const rec = data as Record<string, unknown>;
+  const map = (rec.contacts && typeof rec.contacts === "object" && !Array.isArray(rec.contacts))
+    ? (rec.contacts as Record<string, unknown>)
+    : rec;
+  const contacts: WuzContact[] = [];
+  for (const [rawJid, value] of Object.entries(map)) {
+    const jid = rawJid.trim();
+    if (!jid.includes("@") || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) continue;
+    if (!value || typeof value !== "object") continue;
+    const item = value as Record<string, unknown>;
+    const candidates = [item.FullName, item.fullName, item.FirstName, item.firstName, item.BusinessName, item.businessName, item.PushName, item.pushName];
+    let name = "";
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.trim()) {
+        name = candidate.trim();
+        break;
+      }
+    }
+    if (!name) continue;
+    contacts.push({ jid, name });
+  }
+  return contacts;
+}
+
+export interface MediaDescriptor {
+  url?: string;
+  directPath?: string;
+  mimetype?: string;
+  fileSha256?: string;
+  fileEncSha256?: string;
+  fileLength?: number;
+  mediaKey?: string;
+}
+
+interface WuzResponse<T> {
+  success?: boolean;
+  data?: T;
+  error?: string;
+}
+
+/** Erro devolvido pelo WuzAPI, com o status HTTP e o caminho da chamada. */
+export class WuzapiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly path: string,
+  ) {
+    super(message);
+    this.name = "WuzapiError";
+  }
+}
+
+export function createWuzapiClient(baseUrl: string, adminToken: string, fetchImpl: typeof fetch = fetch): WuzapiClient {
+  async function call<T>(path: string, init: RequestInit, token?: string, admin = false): Promise<T> {
+    const headers = new Headers(init.headers);
+    headers.set("Content-Type", "application/json");
+    if (admin) headers.set("Authorization", adminToken);
+    if (token) headers.set("token", token);
+    const response = await fetchImpl(`${baseUrl}${path}`, { ...init, headers });
+    const text = await response.text();
+    let json: WuzResponse<T> | T | null;
+    try {
+      json = text ? (JSON.parse(text) as WuzResponse<T> | T) : null;
+    } catch {
+      json = null;
+    }
+    if (!response.ok) {
+      const err = json && typeof json === "object" && "error" in json ? String((json as WuzResponse<T>).error) : text;
+      throw new WuzapiError(`WuzAPI ${path} falhou: ${response.status} ${err}`, response.status, path);
+    }
+    if (json && typeof json === "object" && "data" in (json as object)) {
+      return ((json as WuzResponse<T>).data ?? json) as T;
+    }
+    return json as T;
+  }
+
+  return {
+    async healthCheck(timeoutMs) {
+      // /health é público e barato: só interessa o status, sem corpo/usuários/segredos.
+      const path = "/health";
+      const response = await fetchImpl(`${baseUrl}${path}`, {
+        method: "GET",
+        signal: AbortSignal.timeout(timeoutMs ?? 3000),
+      });
+      if (!response.ok) {
+        throw new WuzapiError(`WuzAPI ${path} falhou: ${response.status}`, response.status, path);
+      }
+    },
+    async createUser(input) {
+      const data = await call<{ id?: string | number }>(
+        "/admin/users",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name: input.name,
+            token: input.token,
+            webhook: input.webhook,
+            events: input.events,
+            // history=0 desliga message_history; days_to_sync_history fica no padrão (0).
+            history: 0,
+          }),
+        },
+        undefined,
+        true,
+      );
+      return { id: String(data.id ?? "") };
+    },
+    async deleteUserFull(id) {
+      await call(`/admin/users/${encodeURIComponent(id)}/full`, { method: "DELETE" }, undefined, true);
+    },
+    async setWebhook(token, webhookUrl) {
+      await call("/webhook", { method: "POST", body: JSON.stringify({ webhookurl: webhookUrl, webhookURL: webhookUrl }) }, token);
+    },
+    async disableHistory(token) {
+      try {
+        await call("/session/history", { method: "POST", body: JSON.stringify({ history: 0 }) }, token);
+      } catch {
+        // best-effort: contas antigas são reprocessadas na próxima reconexão
+      }
+    },
+    async ensureHistorySyncSubscription(token) {
+      try {
+        const current = await call<{ webhook?: string; subscribe?: unknown }>("/webhook", { method: "GET" }, token);
+        const webhook = typeof current?.webhook === "string" ? current.webhook : "";
+        const events = Array.isArray(current?.subscribe)
+          ? current.subscribe.map((e) => String(e).trim()).filter(Boolean)
+          : [];
+        // Sem webhook configurado não há o que preservar; o pareamento configura depois.
+        if (!webhook || events.includes("All") || events.includes("HistorySync")) return false;
+        await call(
+          "/webhook",
+          { method: "PUT", body: JSON.stringify({ webhook, events: [...events, "HistorySync"], active: true }) },
+          token,
+        );
+        return true;
+      } catch {
+        // best-effort: tenta de novo no próximo processo
+        return false;
+      }
+    },
+    async connect(token) {
+      try {
+        await call(
+          "/session/connect",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              // HistorySync: o histórico recente do pareamento chega pelo webhook e fica só no cache efêmero.
+              Subscribe: ["Message", "Connected", "Disconnected", "LoggedOut", "PushName", "HistorySync"],
+              Immediate: true,
+            }),
+          },
+          token,
+        );
+      } catch (error) {
+        // 409 = sessão já conectada ou em inicialização: conectar de novo é idempotente.
+        if (error instanceof WuzapiError && error.status === 409) return;
+        throw error;
+      }
+    },
+    async requestHistorySync(token, input) {
+      const count = Math.min(1000, Math.max(1, Math.trunc(input.count) || 50));
+      const params = new URLSearchParams({
+        chat_jid: input.chatJid,
+        count: String(count),
+        oldest_msg_id: input.oldestMsgId,
+        oldest_msg_from_me: input.oldestMsgFromMe ? "true" : "false",
+        oldest_msg_timestamp: String(Math.trunc(input.oldestMsgTimestampMs)),
+      });
+      await call(`/session/history?${params.toString()}`, { method: "GET" }, token);
+    },
+    async disconnect(token) {
+      await call("/session/disconnect", { method: "POST", body: "{}" }, token);
+    },
+    async logout(token) {
+      await call("/session/logout", { method: "POST", body: "{}" }, token);
+    },
+    async status(token) {
+      const data = await call<{ connected?: boolean; loggedIn?: boolean; Connected?: boolean; LoggedIn?: boolean; jid?: unknown; JID?: unknown; Jid?: unknown }>(
+        "/session/status",
+        { method: "GET" },
+        token,
+      );
+      const jid = jidString(data.jid ?? data.JID ?? data.Jid) || null;
+      return {
+        connected: Boolean(data.connected ?? data.Connected),
+        loggedIn: Boolean(data.loggedIn ?? data.LoggedIn),
+        jid,
+      };
+    },
+    async qr(token) {
+      try {
+        const data = await call<{ QRCode?: string }>("/session/qr", { method: "GET" }, token);
+        return data.QRCode ?? null;
+      } catch {
+        return null;
+      }
+    },
+    async pairPhone(token, phone) {
+      const data = await call<{ LinkingCode?: string }>(
+        "/session/pairphone",
+        { method: "POST", body: JSON.stringify({ Phone: phone }) },
+        token,
+      );
+      if (!data.LinkingCode) throw new Error("WuzAPI não devolveu o código de pareamento");
+      return data.LinkingCode;
+    },
+    async conversations(token, limit) {
+      try {
+        const data = await call<{ chats?: Array<Record<string, unknown>> }>(
+          `/chat/conversations?limit=${limit}&offset=0`,
+          { method: "GET" },
+          token,
+        );
+        return (data.chats ?? []).map((chat) => ({
+          chatJid: String(chat.chat_jid ?? chat.chatJid ?? ""),
+          timestamp: chat.timestamp ? String(chat.timestamp) : undefined,
+        })).filter((chat) => chat.chatJid);
+      } catch {
+        return [];
+      }
+    },
+    async listGroups(token) {
+      try {
+        const data = await call<unknown>("/group/list", { method: "GET" }, token);
+        return parseGroupList(data);
+      } catch {
+        return [];
+      }
+    },
+    async getGroupInfo(token, groupJid) {
+      try {
+        const data = await call<unknown>(
+          "/group/info?groupJID=" + encodeURIComponent(groupJid),
+          { method: "GET" },
+          token,
+        );
+        return parseGroupInfo(data);
+      } catch {
+        return null;
+      }
+    },
+    async listContacts(token) {
+      try {
+        const data = await call<unknown>("/user/contacts", { method: "GET" }, token);
+        return parseContactList(data);
+      } catch {
+        return [];
+      }
+    },
+    async getLidForPhone(token, phone) {
+      try {
+        const data = await call<unknown>(`/user/lid/${encodeURIComponent(phone)}`, { method: "GET" }, token);
+        return parseLidResponse(data);
+      } catch {
+        return null;
+      }
+    },
+    async sendText(token, input) {
+      const body: Record<string, unknown> = { Phone: input.phone, Body: input.body };
+      if (input.replyTo) {
+        body.ContextInfo = { StanzaId: input.replyTo.stanzaId, Participant: input.replyTo.participant };
+      }
+      const data = await call<{ Id?: string }>("/chat/send/text", { method: "POST", body: JSON.stringify(body) }, token);
+      return { id: String(data.Id ?? "") };
+    },
+    async downloadAudio(token, media) {
+      const data = await call<{ Data?: string; data?: string } | string>(
+        "/chat/downloadaudio",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            Url: media.url,
+            DirectPath: media.directPath,
+            Mimetype: media.mimetype,
+            FileSHA256: media.fileSha256,
+            FileEncSHA256: media.fileEncSha256,
+            FileLength: media.fileLength,
+            MediaKey: media.mediaKey,
+          }),
+        },
+        token,
+      );
+      const encoded = typeof data === "string" ? data : String(data.Data ?? data.data ?? "");
+      const base64 = encoded.includes(",") ? encoded.slice(encoded.indexOf(",") + 1) : encoded;
+      return Buffer.from(base64, "base64");
+    },
+  };
+}
+
+export function formatPairingCode(code: string): string {
+  const compact = code.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  if (compact.length === 8) return `${compact.slice(0, 4)}-${compact.slice(4)}`;
+  return code;
+}

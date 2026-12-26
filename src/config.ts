@@ -1,0 +1,117 @@
+export type PermissionMode = "allowlist" | "except_blocked";
+export type ChatPermission = "blocked" | "read" | "reply";
+export type RetentionHours = 1 | 6 | 24;
+export type TranscribeProvider = "deepgram" | "openai" | "none";
+
+export interface AppConfig {
+  nodeEnv: string;
+  port: number;
+  publicBaseUrl: string;
+  /** URLs públicas antigas aceitas em paralelo durante a transição de domínio (ex.: https://legacy.example.com). */
+  legacyPublicBaseUrls: string[];
+  databaseUrl: string | null;
+  /** Redis só em RAM para o cache efêmero de mensagens. Sem REDIS_URL usa memória do processo (dev/testes). */
+  redisUrl: string | null;
+  messageEncryptionKey: Buffer;
+  clerkPublishableKey: string | null;
+  clerkSecretKey: string | null;
+  wuzapiBaseUrl: string;
+  wuzapiAdminToken: string;
+  wuzapiHmacKey: string | null;
+  webhookPublicUrl: string;
+  transcribeProvider: TranscribeProvider;
+  deepgramApiKey: string | null;
+  openaiApiKey: string | null;
+  openaiTranscribeModel: string;
+  retentionDefaultHours: RetentionHours;
+  messageCachePerChatCap: number;
+  sendWindowHours: number;
+  maxRecipientsPerContent: number;
+  controllerName: string;
+  privacyContactEmail: string;
+}
+
+function requiredInProd(name: string, value: string | undefined, nodeEnv: string): string {
+  if (value && value.trim()) return value.trim();
+  if (nodeEnv === "production") {
+    throw new Error(`Variável obrigatória ausente: ${name}`);
+  }
+  return "";
+}
+
+function parseKey(raw: string | undefined, nodeEnv: string): Buffer {
+  const value = raw?.trim() || (nodeEnv === "production" ? "" : "dev-only-message-key-change-me-32b");
+  if (!value) throw new Error("MESSAGE_ENCRYPTION_KEY é obrigatória");
+  const buf = /^[0-9a-fA-F]{64}$/.test(value) ? Buffer.from(value, "hex") : Buffer.from(value, "utf8");
+  if (buf.length !== 32) {
+    throw new Error("MESSAGE_ENCRYPTION_KEY deve ter 32 bytes (texto) ou 64 caracteres hex");
+  }
+  return buf;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const nodeEnv = env.NODE_ENV ?? "development";
+  const publicBaseUrl = (env.PUBLIC_BASE_URL ?? "http://localhost:3000").replace(/\/$/, "");
+  const retention = Number(env.RETENTION_DEFAULT_HOURS ?? "24");
+  const retentionDefaultHours: RetentionHours = retention === 1 ? 1 : retention === 6 ? 6 : 24;
+  const cap = Number(env.MESSAGE_CACHE_PER_CHAT_CAP ?? "200");
+  const messageCachePerChatCap = Number.isFinite(cap) && cap >= 1 ? Math.floor(cap) : 200;
+  const provider = (env.TRANSCRIBE_PROVIDER ?? "none") as TranscribeProvider;
+  if (!["deepgram", "openai", "none"].includes(provider)) {
+    throw new Error("TRANSCRIBE_PROVIDER deve ser deepgram, openai ou none");
+  }
+  return {
+    nodeEnv,
+    port: Number(env.PORT ?? "3000"),
+    publicBaseUrl,
+    legacyPublicBaseUrls: (env.LEGACY_PUBLIC_BASE_URLS ?? "")
+      .split(",")
+      .map((value) => value.trim().replace(/\/$/, ""))
+      .filter((value) => value.length > 0 && value !== publicBaseUrl),
+    databaseUrl: env.DATABASE_URL?.trim() || null,
+    redisUrl: env.REDIS_URL?.trim() || null,
+    messageEncryptionKey: parseKey(env.MESSAGE_ENCRYPTION_KEY, nodeEnv),
+    clerkPublishableKey: env.CLERK_PUBLISHABLE_KEY?.trim() || (nodeEnv === "production" ? requiredInProd("CLERK_PUBLISHABLE_KEY", env.CLERK_PUBLISHABLE_KEY, nodeEnv) : null),
+    clerkSecretKey: env.CLERK_SECRET_KEY?.trim() || (nodeEnv === "production" ? requiredInProd("CLERK_SECRET_KEY", env.CLERK_SECRET_KEY, nodeEnv) : null),
+    wuzapiBaseUrl: (env.WUZAPI_BASE_URL ?? "http://localhost:8080").replace(/\/$/, ""),
+    wuzapiAdminToken: env.WUZAPI_ADMIN_TOKEN?.trim() || (nodeEnv === "production" ? requiredInProd("WUZAPI_ADMIN_TOKEN", env.WUZAPI_ADMIN_TOKEN, nodeEnv) : "dev-admin-token"),
+    wuzapiHmacKey: env.WUZAPI_HMAC_KEY?.trim() || null,
+    webhookPublicUrl: (env.WEBHOOK_PUBLIC_URL ?? `${publicBaseUrl}/webhooks/wuzapi`).replace(/\/$/, ""),
+    transcribeProvider: provider,
+    deepgramApiKey: env.DEEPGRAM_API_KEY?.trim() || null,
+    openaiApiKey: env.OPENAI_API_KEY?.trim() || null,
+    openaiTranscribeModel: env.OPENAI_TRANSCRIBE_MODEL?.trim() || "whisper-1",
+    retentionDefaultHours,
+    messageCachePerChatCap,
+    sendWindowHours: Number(env.SEND_WINDOW_HOURS ?? "24"),
+    maxRecipientsPerContent: 5,
+    controllerName: env.CONTROLLER_NAME?.trim() || "Zapiro (self-hosted)",
+    privacyContactEmail: env.PRIVACY_CONTACT_EMAIL?.trim() || "privacy@example.com",
+  };
+}
+
+export function mcpResourceUrl(config: AppConfig): string {
+  return `${config.publicBaseUrl}/mcp`;
+}
+
+function hostnameOfUrl(value: string): string | null {
+  try {
+    return new URL(value).hostname.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** URL pública (atual ou legada) correspondente ao host da requisição; padrão: a URL pública atual. */
+export function publicBaseUrlForHost(config: AppConfig, hostname: string | undefined | null): string {
+  const host = (hostname ?? "").replace(/^\[|\]$/g, "").toLowerCase();
+  for (const base of config.legacyPublicBaseUrls ?? []) {
+    if (host && hostnameOfUrl(base) === host) return base;
+  }
+  return config.publicBaseUrl;
+}
+
+/** Todas as URLs públicas aceitas (atual + legadas). */
+export function allPublicBaseUrls(config: AppConfig): string[] {
+  return [config.publicBaseUrl, ...(config.legacyPublicBaseUrls ?? [])];
+}
