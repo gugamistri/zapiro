@@ -42,8 +42,8 @@ Zapiro is not end-to-end encrypted with respect to the server operator or the AI
 ## Self-hosting security checklist
 
 - [ ] Serve the app over **HTTPS** using a reverse proxy such as Caddy or Nginx, and set `PUBLIC_BASE_URL` to your HTTPS origin.
-- [ ] **Block `/webhooks/wuzapi` from the public internet** at the reverse proxy. WuzAPI calls this endpoint over the internal Docker network, and the webhook URL carries a secret in its query string. Make sure proxy logs do not record that query string.
-- [ ] Set `WUZAPI_HMAC_KEY` so webhook requests must also carry a valid signature.
+- [ ] **Block `/webhooks/wuzapi` from the public internet** at the reverse proxy. WuzAPI calls this endpoint over the internal Docker network. The URL contains only a non-secret account identifier.
+- [ ] Set `WUZAPI_GLOBAL_ENCRYPTION_KEY` to exactly 32 characters. The app automatically configures a separate HMAC-SHA256 key for each account and requires a valid signature on every webhook.
 - [ ] Generate unique random secrets of **at least 32 bytes** for passwords, tokens, and keys, following the formats in [`.env.example`](.env.example). Restrict access to `.env` and never commit it.
 - [ ] Keep **PostgreSQL, Redis, and WuzAPI internal**. Do not publish their ports to the host or the internet.
 - [ ] Keep Redis persistence disabled (`--save "" --appendonly no`). Consider disabling or encrypting host swap and core dumps.

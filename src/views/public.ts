@@ -443,7 +443,7 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
 
         <section class="doc-section">
           <h2>5. Segurança técnica</h2>
-          <p>Utilizamos criptografia autenticada <strong>AES-256-GCM</strong> com vetor aleatório por mensagem, hashes <strong>SHA-256</strong> para segredos, cookies <code>HttpOnly</code> + <code>SameSite=Lax</code> (e <code>Secure</code> em HTTPS), OAuth 2.1 com PKCE <strong>S256</strong> e validação de assinatura HMAC nos webhooks (quando configurada). Mais detalhes estão em <a href="/seguranca">Segurança &amp; Arquitetura</a>.</p>
+          <p>Utilizamos criptografia autenticada <strong>AES-256-GCM</strong> com vetor aleatório por mensagem, hashes <strong>SHA-256</strong> para segredos, cookies <code>HttpOnly</code> + <code>SameSite=Lax</code> (e <code>Secure</code> em HTTPS), OAuth 2.1 com PKCE <strong>S256</strong> e validação de assinatura HMAC nos webhooks. Mais detalhes estão em <a href="/seguranca">Segurança &amp; Arquitetura</a>.</p>
         </section>
 
         <section class="doc-section">
@@ -607,7 +607,7 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               </tr>
               <tr>
                 <td><strong>Webhooks internos</strong></td>
-                <td>Cada conta possui um segredo próprio validado por hash SHA-256 e suporte opcional a assinatura HMAC-SHA256 em tempo constante (<code>timingSafeEqual</code>).</td>
+                <td>Cada conta possui uma chave própria, e cada webhook é autenticado por assinatura HMAC-SHA256 em tempo constante (<code>timingSafeEqual</code>), sem segredo na URL.</td>
               </tr>
               <tr>
                 <td><strong>Privacidade no navegador</strong></td>

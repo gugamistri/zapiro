@@ -1,5 +1,6 @@
 import type { AppConfig } from "./config.js";
-import { encryptText, keyedHash, randomToken, sha256Hex } from "./crypto.js";
+import { encryptText, keyedHash, randomToken } from "./crypto.js";
+import { newWebhookId, SIGNED_WEBHOOK_PREFIX, signedWebhookUrl, webhookHmacKey, withWebhookLock } from "./webhook-auth.js";
 import { normalizePhone, phoneFromJid } from "./phone.js";
 import type { Store } from "./store.js";
 import { formatPairingCode, WuzapiError } from "./wuzapi.js";
@@ -98,19 +99,20 @@ async function waitForQr(store: Store, token: string, timing: PairingTiming): Pr
   }
 }
 
-export async function ensureWuzapiUser(store: Store, config: AppConfig, userId: string): Promise<{ token: string; secret: string }> {
+export async function ensureWuzapiUser(store: Store, config: AppConfig, userId: string): Promise<{ token: string }> {
   const existing = await store.getAccount(userId);
   if (existing) {
-    return { token: store.accountToken(existing), secret: "" };
+    return { token: store.accountToken(existing) };
   }
   const token = randomToken(24);
-  const secret = randomToken(24);
-  const webhook = `${config.webhookPublicUrl}?secret=${encodeURIComponent(secret)}`;
+  const webhookId = newWebhookId();
+  const webhook = signedWebhookUrl(config.webhookPublicUrl, webhookId);
   const created = await store.wuzapi.createUser({
     name: `wa-${userId.slice(0, 12)}`,
     token,
     webhook,
     events: "Message,Connected,Disconnected,LoggedOut,PushName,HistorySync",
+    hmacKey: webhookHmacKey(config.messageEncryptionKey, userId, webhookId),
   });
   await store.wuzapi.setWebhook(token, webhook);
   // history=0: o WuzAPI não grava mensagens em message_history.
@@ -118,9 +120,9 @@ export async function ensureWuzapiUser(store: Store, config: AppConfig, userId: 
   await store.db.query(
     `INSERT INTO wa_accounts (user_id, wuzapi_user_id, wuzapi_token_enc, webhook_secret_hash, status)
      VALUES ($1,$2,$3,$4,'pairing')`,
-    [userId, created.id || null, encryptText(config.messageEncryptionKey, token), sha256Hex(secret)],
+    [userId, created.id || null, encryptText(config.messageEncryptionKey, token), SIGNED_WEBHOOK_PREFIX + webhookId],
   );
-  return { token, secret };
+  return { token };
 }
 
 export async function startQrPairing(
@@ -180,7 +182,7 @@ export async function refreshConnection(
     // Contas pareadas antes desta versão não assinam HistorySync e, se já estão conectadas,
     // o connect() responde 409 sem atualizar os eventos. Atualiza a assinatura sem derrubar a sessão,
     // para que um novo pareamento (após desconectar) já entregue o histórico recente.
-    await store.wuzapi.ensureHistorySyncSubscription(token);
+    await withWebhookLock(store, userId, () => store.wuzapi.ensureHistorySyncSubscription(token));
     historyDisabled.add(userId);
   }
   try {

@@ -84,8 +84,7 @@ Requirements:
    openssl rand -hex 32   # WUZAPI_DB_PASSWORD
    openssl rand -hex 32   # MESSAGE_ENCRYPTION_KEY
    openssl rand -hex 32   # WUZAPI_ADMIN_TOKEN
-   openssl rand -hex 32   # WUZAPI_HMAC_KEY (recommended)
-   openssl rand -hex 16   # WUZAPI_GLOBAL_ENCRYPTION_KEY (must be exactly 32 characters)
+      openssl rand -hex 16   # WUZAPI_GLOBAL_ENCRYPTION_KEY (must be exactly 32 characters)
    ```
 
 3. Edit `.env` and fill in those secrets plus `CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY`. Set `CONTROLLER_NAME` and `PRIVACY_CONTACT_EMAIL` to the operator name and contact shown on your privacy and terms pages. Every variable is documented in [`.env.example`](.env.example). Docker Compose refuses to start if a required secret is missing.
@@ -119,7 +118,7 @@ your-domain.example {
 }
 ```
 
-WuzAPI continues to deliver webhooks over the internal Docker network. Read the [security checklist](SECURITY.md#self-hosting-security-checklist) before exposing your instance to the internet.
+WuzAPI continues to deliver webhooks over the internal Docker network. Each webhook is signed with a per-account HMAC-SHA256 key in the `x-hmac-signature` header, and its URL carries only a non-secret identifier. On startup, the app automatically migrates existing accounts from the old URL-based secret. Read the [security checklist](SECURITY.md#self-hosting-security-checklist) before exposing your instance to the internet.
 
 ## Local development
 

@@ -3,9 +3,12 @@ import { normalizeChatJid } from "./phone.js";
 export interface WuzapiClient {
   /** Valida apenas conectividade do WuzAPI, sem exigir admin nem expor dados. */
   healthCheck(timeoutMs?: number): Promise<void>;
-  createUser(input: { name: string; token: string; webhook: string; events: string }): Promise<{ id: string }>;
+  createUser(input: { name: string; token: string; webhook: string; events: string; hmacKey?: string }): Promise<{ id: string }>;
   deleteUserFull(id: string): Promise<void>;
   setWebhook(token: string, webhookUrl: string): Promise<void>;
+  /** Define a chave HMAC por usuário usada pelo WuzAPI para assinar os webhooks. */
+  setWebhookHmac(token: string, hmacKey: string): Promise<void>;
+  getWebhookSecurity(token: string): Promise<{ webhook: string; hmacConfigured: boolean }>;
   /** Desliga a gravação de histórico de mensagens do usuário no WuzAPI (history=0). */
   disableHistory(token: string): Promise<void>;
   /**
@@ -431,6 +434,7 @@ export function createWuzapiClient(baseUrl: string, adminToken: string, fetchImp
             token: input.token,
             webhook: input.webhook,
             events: input.events,
+            ...(input.hmacKey ? { hmacKey: input.hmacKey } : {}),
             // history=0 desliga message_history; days_to_sync_history fica no padrão (0).
             history: 0,
           }),
@@ -444,7 +448,18 @@ export function createWuzapiClient(baseUrl: string, adminToken: string, fetchImp
       await call(`/admin/users/${encodeURIComponent(id)}/full`, { method: "DELETE" }, undefined, true);
     },
     async setWebhook(token, webhookUrl) {
-      await call("/webhook", { method: "POST", body: JSON.stringify({ webhookurl: webhookUrl, webhookURL: webhookUrl }) }, token);
+      await call("/webhook", { method: "POST", body: JSON.stringify({ webhookurl: webhookUrl, webhookURL: webhookUrl }) }, token, false, { timeoutMs: 10_000 });
+    },
+    async setWebhookHmac(token, hmacKey) {
+      await call("/session/hmac/config", { method: "POST", body: JSON.stringify({ hmac_key: hmacKey }) }, token, false, { timeoutMs: 10_000 });
+    },
+    async getWebhookSecurity(token) {
+      const current = await call<{ webhook?: string }>("/webhook", { method: "GET" }, token, false, { timeoutMs: 10_000 });
+      const hmac = await call<{ hmac_key?: string }>("/session/hmac/config", { method: "GET" }, token, false, { timeoutMs: 10_000 });
+      return {
+        webhook: typeof current?.webhook === "string" ? current.webhook : "",
+        hmacConfigured: typeof hmac?.hmac_key === "string" && hmac.hmac_key.length > 0,
+      };
     },
     async disableHistory(token) {
       try {
