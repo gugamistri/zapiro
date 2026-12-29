@@ -27,6 +27,7 @@ Prefer not to run your own server? Use the hosted version at **[zapiro.app](http
 | `sync_chat_history` | Requests earlier messages for a specific allowed chat from your phone and stores them temporarily in memory. | Read |
 | `get_media` | Downloads and analyzes media (image, video, audio, document, sticker) from an allowed chat, on demand. Audio can be transcribed locally. | Read |
 | `send_message` | Sends a message or a reply to a chat where sending is enabled. | Send |
+| `send_feedback` | Sends short feedback (up to 1,000 characters) about Zapiro itself, when something works well or badly. Stores the account email and the text, with per-user anti-spam limits. | Read |
 
 No MCP tool can change permissions. Permissions can only be changed by the signed-in user in the dashboard.
 

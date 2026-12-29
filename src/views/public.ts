@@ -394,6 +394,11 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
                   <td>Zero armazenamento do arquivo. Só metadados criptografados (endereço e chave para baixar, sem o arquivo) no cache temporário. O assistente baixa a mídia só quando pede, e só de conversas liberadas. O arquivo é processado em memória temporária e descartado em seguida.</td>
                 </tr>
                 <tr>
+                  <td>Feedback sobre o Zapiro</td>
+                  <td>Banco Postgres interno: seu e-mail, o texto enviado (até 1.000 caracteres), a origem (painel ou assistente), o nome do assistente quando enviado por ele e a data</td>
+                  <td>Entender o que funciona bem ou não no Zapiro e melhorar o produto. Só é gravado quando você envia um feedback pelo painel ou quando um assistente conectado envia um pela tool de feedback.</td>
+                </tr>
+                <tr>
                   <td>Registro de envio (<code>send_log</code>)</td>
                   <td>Hash SHA-256 do conteúdo + hash HMAC-SHA256 do chat (sem telefone)</td>
                   <td>Aplicar a trava anti-spam (máximo de 5 destinatários para a mesma mensagem em 24h).</td>
@@ -447,7 +452,7 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
           <ul>
             <li><strong>Revogar agente:</strong> na aba <em>Agentes</em> do painel, encerre imediatamente os tokens OAuth de qualquer cliente conectado.</li>
             <li><strong>Limpar cache:</strong> na aba <em>Privacidade &amp; Dados</em>, apague todas as mensagens em cache mantendo o aparelho conectado.</li>
-            <li><strong>Desconectar e apagar tudo agora:</strong> faz logout no WhatsApp, remove a integração não oficial e apaga o cache de mensagens em memória e exclui do banco local suas conversas, histórico de envio, tokens OAuth e vínculo de aparelho.</li>
+            <li><strong>Desconectar e apagar tudo agora:</strong> faz logout no WhatsApp, remove a integração não oficial e apaga o cache de mensagens em memória e exclui do banco local suas conversas, histórico de envio, feedbacks enviados, tokens OAuth e vínculo de aparelho.</li>
           </ul>
         </section>
 
@@ -590,7 +595,7 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               </tr>
               <tr>
                 <td><strong>Isolamento das ferramentas do agente</strong></td>
-                <td>Apenas 6 tools: <code>list_chats</code>, <code>get_messages</code>, <code>search_messages</code>, <code>send_message</code>, <code>sync_chat_history</code> e <code>get_media</code>. Nenhuma tool consegue alterar permissões ou modo da conta.</td>
+                <td>São 7 tools: <code>list_chats</code>, <code>get_messages</code>, <code>search_messages</code>, <code>send_message</code>, <code>sync_chat_history</code>, <code>get_media</code> e <code>send_feedback</code>. Nenhuma tool consegue alterar permissões ou modo da conta.</td>
               </tr>
               <tr>
                 <td><strong>Travas fixas de envio</strong></td>

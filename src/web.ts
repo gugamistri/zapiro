@@ -1,4 +1,5 @@
 import type { AppConfig, ChatPermission, PermissionMode } from "./config.js";
+import { FEEDBACK_ERRORS, FEEDBACK_MAX_CHARS } from "./feedback.js";
 import { localTranscriptionEnabled, mcpResourceUrl } from "./config.js";
 import { canRead } from "./permissions.js";
 import { COUNTRY_OPTIONS, findCountry, inferCountryCode, isLidJid, nationalPhonePart } from "./phone.js";
@@ -372,6 +373,27 @@ export function clerkLogoutPage(input: { publishableKey: string; frontendApi: st
     </script>`, "login-body");
 }
 
+/**
+ * Formulário curto de feedback (painel e tela de conexão). POST /feedback com a
+ * proteção CSRF padrão (mesma origem). `from` diz para onde voltar depois do envio.
+ */
+function feedbackForm(from: "panel" | "pairing", variant: "settings" | "card"): string {
+  const id = `feedback-text-${from}`;
+  return `<section class="feedback-box feedback-box-${variant}" aria-labelledby="feedback-title-${from}">
+      <h3 id="feedback-title-${from}">Enviar feedback</h3>
+      <p class="feedback-desc">Conte se algo no Zapiro está funcionando bem ou não. Guardamos seu e-mail e o texto para melhorar o produto.</p>
+      <form method="post" action="/feedback" class="feedback-form">
+        <input type="hidden" name="from" value="${from}">
+        <label class="sr-only" for="${id}">Seu feedback sobre o Zapiro</label>
+        <textarea id="${id}" name="text" rows="3" maxlength="${FEEDBACK_MAX_CHARS}" required placeholder="Ex.: a busca funcionou bem, mas a transcrição de áudio falhou..."></textarea>
+        <div class="feedback-actions">
+          <span class="feedback-hint">Até ${FEEDBACK_MAX_CHARS} caracteres. Não inclua conteúdo de conversas.</span>
+          <button class="btn btn-secondary btn-sm" type="submit">Enviar feedback</button>
+        </div>
+      </form>
+    </section>`;
+}
+
 function appFooterMini(config?: Pick<AppConfig, "controllerName" | "privacyContactEmail">): string {
   const email = config?.privacyContactEmail ?? "privacy@example.com";
   return `<footer class="app-footer-mini">
@@ -424,9 +446,29 @@ function noticeMessage(code?: string): { kind: "ok" | "warn" | "info"; text: str
       return { kind: "ok", text: "Permissões em lote aplicadas com sucesso." };
     case "wiped":
       return { kind: "info", text: "WhatsApp desconectado e todos os dados locais foram apagados." };
+    case "feedback_sent":
+      return { kind: "ok", text: "Feedback enviado. Obrigado por ajudar a melhorar o Zapiro!" };
+    case "feedback_empty":
+      return { kind: "warn", text: FEEDBACK_ERRORS.empty };
+    case "feedback_too_long":
+      return { kind: "warn", text: FEEDBACK_ERRORS.too_long };
+    case "feedback_rate_limited_hour":
+      return { kind: "warn", text: FEEDBACK_ERRORS.rate_limited_hour };
+    case "feedback_rate_limited_day":
+      return { kind: "warn", text: FEEDBACK_ERRORS.rate_limited_day };
+    case "feedback_duplicate":
+      return { kind: "warn", text: FEEDBACK_ERRORS.duplicate };
+    case "feedback_failed":
+      return { kind: "warn", text: "Não foi possível enviar o feedback agora. Tente novamente em instantes." };
     default:
       return null;
   }
+}
+
+function pairingNoticeHtml(code?: string): string {
+  const notice = code?.startsWith("feedback_") ? noticeMessage(code) : null;
+  if (!notice) return "";
+  return `<div class="callout callout-${notice.kind === "ok" ? "ok" : notice.kind === "warn" ? "warn" : "info"} notice-banner" role="status">${notice.kind === "ok" ? ICONS.check : ICONS.info}<div>${esc(notice.text)}</div></div>`;
 }
 
 const GENERIC_PAIRING_ERROR = "Não foi possível iniciar a conexão agora. Tente novamente em instantes.";
@@ -456,6 +498,8 @@ export function pairingPage(input: {
   error?: string;
   activeMethod?: "phone" | "qr";
   config?: AppConfig;
+  /** Código de aviso (ex.: resultado do envio de feedback). */
+  noticeCode?: string;
 }): string {
   // A rota decide o método padrão (mobile: código; desktop: QR); o fallback é o código.
   const activeMethod = input.activeMethod === "qr" ? "qr" : "phone";
@@ -600,6 +644,8 @@ export function pairingPage(input: {
       </div>
 
       <p class="pair-footnote">Conversas e grupos novos abrem em só leitura; você pode bloquear ou liberar o envio quando quiser.</p>
+      ${pairingNoticeHtml(input.noticeCode)}
+      ${feedbackForm("pairing", "card")}
     </main>
     ${appFooterMini(input.config)}
     <div class="toast-root" id="toast-root" aria-live="polite"></div>`;
@@ -712,6 +758,7 @@ function renderGeneralSettings(input: { mode: PermissionMode; summary: PrivacySu
       <li><strong id="stat-blocked">${input.summary.blockedChats}</strong><span>bloqueadas</span></li>
       <li><strong>${input.summary.groupChats}</strong><span>grupos</span></li>
     </ul>
+    ${feedbackForm("panel", "settings")}
     <section class="settings-account-danger" aria-labelledby="settings-account-title">
       <p class="settings-account-kicker">Zona de risco</p>
       <h3 id="settings-account-title">Conta e conexão</h3>

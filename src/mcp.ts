@@ -5,8 +5,9 @@ import { normalizeRetentionHours, type McpCallLogEntry, type Store } from "./sto
 import { SendBlockedError } from "./send-guard.js";
 import { isGroupJid } from "./phone.js";
 import { WHATSAPP_READ_SCOPE, WHATSAPP_SEND_SCOPE } from "./oauth.js";
+import { FEEDBACK_MAX_CHARS, FEEDBACK_SENTIMENTS } from "./feedback.js";
 
-export const MCP_TOOL_NAMES = ["list_chats", "get_messages", "search_messages", "send_message", "sync_chat_history", "get_media"] as const;
+export const MCP_TOOL_NAMES = ["list_chats", "get_messages", "search_messages", "send_message", "sync_chat_history", "get_media", "send_feedback"] as const;
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
 
 /** Caminhos dos ícones servidos por public/, do mais compatível (PNG) para o SVG. */
@@ -74,6 +75,8 @@ Conversas individuais e grupos novos começam em só leitura por padrão; o envi
 
 Respeite as permissões definidas pelo usuário e nunca tente acessar conversas bloqueadas.
 
+Feedback: quando o usuário quiser dizer se algo no Zapiro está funcionando bem ou não, ou quando você perceber um problema ou algo que funcionou bem ao usar estas ferramentas, use send_feedback com um texto curto. Nunca inclua conteúdo de mensagens nem dados pessoais das conversas no feedback.
+
 Remetentes e menções: em get_messages, search_messages e sync_chat_history, o campo from é um nome legível (nome da agenda, push name ou telefone formatado), nunca um identificador @lid cru. from_id, quando vier, é o identificador original do remetente; não mostre isso ao usuário como se fosse um telefone. mentions lista os nomes ou rótulos mencionados na mensagem. mentions_me=true indica marcação direta do dono da conta; mentions_all=true indica menção geral (@all, @todos, @everyone ou equivalente). Quando mentions_all é true, mentions_me vem false mesmo que o dono esteja incluído na menção geral: não trate isso como marcação direta. mention_ids traz os JIDs originais das menções, quando houver; também não exiba esses identificadores ao usuário.
 
 Se o texto da mensagem disser "use get_media", a mídia pode ser lida: chame get_media com chat_id e message_id (campo id) quando o usuário pedir para ver, ouvir, ler ou transcrever, ou quando isso for necessário para responder. Não diga que o Zapiro não consegue ler essa mídia e não invente o conteúdo antes da chamada. Se o texto disser "o Zapiro não consegue ler", aí sim não há como baixar (sem metadados, álbum, tipo desconhecido ou falha de descriptografia): diga isso ao usuário. readable=false significa que o conteúdo ainda não foi lido, não que seja impossível. Legendas e transcrições já presentes podem ser usadas. Áudio em get_messages é transcrito quando possível; se o texto disser que a transcrição falhou, está indisponível ou não foi solicitada, informe isso.
@@ -119,6 +122,9 @@ const KNOWN_ERRORS: Array<{ match: RegExp; outcome: McpCallOutcome; code: string
   { match: /^O servidor está ocupado processando outra mídia/, outcome: "error", code: "media_busy" },
   { match: /^Não foi possível (baixar|processar|transcrever|extrair)/, outcome: "error", code: "media_process_failed" },
   { match: /^Idioma inválido/, outcome: "error", code: "invalid_language" },
+  { match: /^Você já enviou muitos feedbacks/, outcome: "rate_limited", code: "feedback_rate_limited" },
+  { match: /^Você já enviou este mesmo feedback/, outcome: "error", code: "feedback_duplicate" },
+  { match: /^(Escreva seu feedback|O feedback pode ter|Sentimento inválido)/, outcome: "error", code: "feedback_invalid" },
 ];
 
 function classifyErrorText(text: string): Classification {
@@ -165,7 +171,7 @@ export function classifyMcpResult(tool: McpToolName, result: ToolResult): Classi
     if (raw === "no_anchor" || raw === "request_failed") return { outcome: "error", errorCode: raw, resultCount: imported, syncStatus: raw };
     return { outcome: "error", errorCode: "unknown_status", resultCount: null, syncStatus: "error" };
   }
-  if (tool === "send_message") return { outcome: "ok", errorCode: null, resultCount: null, syncStatus: null };
+  if (tool === "send_message" || tool === "send_feedback") return { outcome: "ok", errorCode: null, resultCount: null, syncStatus: null };
   const key = tool === "list_chats" ? "chats" : tool === "search_messages" ? "hits" : "messages";
   const value = body?.[key];
   const count = Array.isArray(value) ? value.length : null;
@@ -525,6 +531,37 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
         }
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : "Não foi possível ler a mídia.");
+      }
+    }),
+  );
+
+  server.registerTool(
+    "send_feedback",
+    {
+      title: "Enviar feedback sobre o Zapiro",
+      description: `Envia ao time do Zapiro um feedback curto (até ${FEEDBACK_MAX_CHARS} caracteres) sobre o próprio Zapiro: algo que funcionou bem, que falhou, ficou confuso ou poderia melhorar. Use quando o usuário quiser opinar sobre o Zapiro, ou quando você (assistente) perceber um problema ou algo que funcionou bem ao usar estas ferramentas. Não use para enviar mensagens de WhatsApp. Nunca inclua conteúdo de mensagens, nomes, telefones ou outros dados pessoais das conversas: descreva apenas o que aconteceu com o Zapiro. Há limite de envios por usuário; não reenvie o mesmo feedback.`,
+      inputSchema: z.object({
+        text: z.string().describe(`O feedback sobre o Zapiro, em texto curto (1 a ${FEEDBACK_MAX_CHARS} caracteres). Sem conteúdo de conversas nem dados pessoais.`),
+        sentiment: z.enum(FEEDBACK_SENTIMENTS).optional().describe("Opcional: positive (funcionou bem), negative (problema) ou neutral."),
+      }),
+      annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ text, sentiment }) => tracked("send_feedback", undefined, async () => {
+      // Feedback não lê nem envia mensagens: basta o escopo de leitura (ou o "mcp" legado).
+      const denied = requireScope(WHATSAPP_READ_SCOPE);
+      if (denied) return denied;
+      try {
+        const result = await store.submitFeedback({
+          userId,
+          text,
+          sentiment,
+          source: "mcp",
+          clientName: await resolveClientName(store, clientId),
+        });
+        if (!result.ok) return errorResult(result.message);
+        return textResult({ ok: true, message: "Feedback registrado. Obrigado por ajudar a melhorar o Zapiro!" });
+      } catch {
+        return errorResult("Não foi possível registrar o feedback agora. Tente novamente em instantes.");
       }
     }),
   );
