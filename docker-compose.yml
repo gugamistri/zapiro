@@ -35,11 +35,11 @@ services:
       TRANSCRIBE_LANGUAGE: ${TRANSCRIBE_LANGUAGE:-pt}
       RETENTION_DEFAULT_HOURS: ${RETENTION_DEFAULT_HOURS:-24}
       MESSAGE_CACHE_PER_CHAT_CAP: ${MESSAGE_CACHE_PER_CHAT_CAP:-200}
-    tmpfs:
-      - /tmp/zapiro-media:size=64m,mode=1777
       SEND_WINDOW_HOURS: ${SEND_WINDOW_HOURS:-24}
       CONTROLLER_NAME: ${CONTROLLER_NAME:-}
       PRIVACY_CONTACT_EMAIL: ${PRIVACY_CONTACT_EMAIL:-}
+    tmpfs:
+      - /tmp/zapiro-media:size=64m,mode=1777
     cap_drop:
       - ALL
     security_opt:
