@@ -10,7 +10,7 @@ export interface AppConfig {
   /** URLs públicas antigas aceitas em paralelo durante a transição de domínio (ex.: https://legacy.example.com). */
   legacyPublicBaseUrls: string[];
   databaseUrl: string | null;
-  /** Redis só em RAM para o cache efêmero de mensagens. Sem REDIS_URL usa memória do processo (dev/testes). */
+  /** Redis só em memória para o cache efêmero de mensagens. Sem REDIS_URL usa memória do processo (dev/testes). */
   redisUrl: string | null;
   messageEncryptionKey: Buffer;
   clerkPublishableKey: string | null;
@@ -23,6 +23,12 @@ export interface AppConfig {
   deepgramApiKey: string | null;
   openaiApiKey: string | null;
   openaiTranscribeModel: string;
+  /** Base do Speaches, sem barra final. null se TRANSCRIBE_URL vazio. */
+  transcribeUrl: string | null;
+  /** Padrão Systran/faster-whisper-small. */
+  transcribeModel: string;
+  /** Padrão "pt". "auto" = não enviar language. */
+  transcribeLanguage: string;
   retentionDefaultHours: RetentionHours;
   messageCachePerChatCap: number;
   sendWindowHours: number;
@@ -47,6 +53,11 @@ function parseKey(raw: string | undefined, nodeEnv: string): Buffer {
     throw new Error("MESSAGE_ENCRYPTION_KEY deve ter 32 bytes (texto) ou 64 caracteres hex");
   }
   return buf;
+}
+
+function optionalUrl(raw: string | undefined): string | null {
+  const value = raw?.trim().replace(/\/$/, "") ?? "";
+  return value.length > 0 ? value : null;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -81,6 +92,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     deepgramApiKey: env.DEEPGRAM_API_KEY?.trim() || null,
     openaiApiKey: env.OPENAI_API_KEY?.trim() || null,
     openaiTranscribeModel: env.OPENAI_TRANSCRIBE_MODEL?.trim() || "whisper-1",
+    transcribeUrl: optionalUrl(env.TRANSCRIBE_URL),
+    transcribeModel: env.TRANSCRIBE_MODEL?.trim() || "Systran/faster-whisper-small",
+    transcribeLanguage: env.TRANSCRIBE_LANGUAGE?.trim() || "pt",
     retentionDefaultHours,
     messageCachePerChatCap,
     sendWindowHours: Number(env.SEND_WINDOW_HOURS ?? "24"),
@@ -88,6 +102,35 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     controllerName: env.CONTROLLER_NAME?.trim() || "Zapiro (self-hosted)",
     privacyContactEmail: env.PRIVACY_CONTACT_EMAIL?.trim() || "privacy@example.com",
   };
+}
+
+function transcriptionHostname(url: string): string | null {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "") || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Só considera local host interno conhecido (ou nome simples sem ponto). */
+export function isLocalTranscriptionUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  const host = transcriptionHostname(url);
+  if (!host) return false;
+  if (host === "transcribe" || host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+  return !host.includes(".");
+}
+
+export function localTranscriptionEnabled(config: AppConfig): boolean {
+  return isLocalTranscriptionUrl(config.transcribeUrl);
+}
+
+/** Transcrição efetivamente externa: URL configurada não interna ou provedor externo sem URL local. */
+export function externalTranscriptionEnabled(config: AppConfig): boolean {
+  if (localTranscriptionEnabled(config)) return false;
+  return Boolean(config.transcribeUrl)
+    || config.transcribeProvider === "deepgram"
+    || config.transcribeProvider === "openai";
 }
 
 export function mcpResourceUrl(config: AppConfig): string {

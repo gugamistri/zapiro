@@ -4,7 +4,7 @@ import { createClient } from "redis";
  * Cache efêmero de mensagens. Guarda apenas payloads já criptografados
  * (AES-256-GCM) pelo Store, com expiração por mensagem (PXAT) e limite de
  * itens por conversa. Nada aqui é gravado em disco: em produção roda num
- * Redis só em RAM (--save "" --appendonly no); em testes/dev usa memória.
+ * Redis só em memória (--save "" --appendonly no); em testes/dev usa memória.
  */
 
 export interface CacheWrite {
@@ -43,6 +43,8 @@ export interface MessageCache {
   getAnchor(userId: string, chatHash: string): Promise<TechnicalAnchor | null>;
   /** Grava se ainda não existir (dedupe por waId na conversa). Retorna true se gravou. */
   put(entry: CacheWrite, perChatCap: number): Promise<boolean>;
+  /** Substitui o payload de uma entrada existente, preservando sentAtMs e a expiração restante. */
+  replace(userId: string, chatHash: string, waId: string, payload: string): Promise<boolean>;
   /** Mensagens vivas da conversa, das mais recentes para as mais antigas. */
   listChat(userId: string, chatHash: string, limit: number): Promise<CachedEntry[]>;
   /** Mensagens vivas da conta, das mais recentes para as mais antigas. */
@@ -180,6 +182,17 @@ export class MemoryMessageCache implements MessageCache {
     return this.sorted((r) => r.userId === userId).slice(0, limit);
   }
 
+  async replace(userId: string, chatHash: string, waId: string, payload: string): Promise<boolean> {
+    const key = messageKey(userId, chatHash, waId);
+    const record = this.records.get(key);
+    if (!record || !this.alive(record)) {
+      if (record) this.records.delete(key);
+      return false;
+    }
+    record.payload = payload;
+    return true;
+  }
+
   async get(userId: string, chatHash: string, waId: string): Promise<CachedEntry | null> {
     const record = this.records.get(messageKey(userId, chatHash, waId));
     if (!record || !this.alive(record)) return null;
@@ -236,7 +249,7 @@ export class MemoryMessageCache implements MessageCache {
 }
 
 // ---------------------------------------------------------------------------
-// Redis (produção) — somente RAM
+// Redis (produção) — somente memória
 // ---------------------------------------------------------------------------
 
 type RedisConn = import("redis").RedisClientType;
@@ -362,6 +375,21 @@ export class RedisMessageCache implements MessageCache {
     const keys = await this.client.sMembers(userKeysKey(userId));
     const entries = await this.loadKeys(userId, keys);
     return entries.slice(0, limit);
+  }
+
+  async replace(userId: string, chatHash: string, waId: string, payload: string): Promise<boolean> {
+    const key = messageKey(userId, chatHash, waId);
+    const current = await this.client.get(key);
+    if (!current) return false;
+    try {
+      const meta = JSON.parse(current) as { p: string; s: number; e: number };
+      // KEEPTTL preserva exatamente o tempo restante da entrada original.
+      const updated = JSON.stringify({ p: payload, s: meta.s, e: meta.e });
+      const result = await this.client.set(key, updated, { XX: true, KEEPTTL: true });
+      return result === "OK";
+    } catch {
+      return false;
+    }
   }
 
   async get(userId: string, chatHash: string, waId: string): Promise<CachedEntry | null> {

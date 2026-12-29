@@ -1,15 +1,43 @@
+import { createHash } from "node:crypto";
 import type { AppConfig, ChatPermission, PermissionMode, RetentionHours } from "./config.js";
 import { decryptText, encryptText, keyedHash, opaqueId, randomId, sha256Hex } from "./crypto.js";
 import type { Db } from "./db.js";
-import { parseHistorySyncEvent, parseMessageEvent, parsePushNameEvent, type ParsedMessage } from "./events.js";
+import {
+  parseHistorySyncEvent,
+  parseMessageEvent,
+  parsePushNameEvent,
+  parseUndecryptableEvent,
+  type ParsedMessage,
+} from "./events.js";
+import {
+  IdentityCache,
+  LID_NEGATIVE_TTL_MS,
+  NAME_RANK_AGENDA,
+  NAME_RANK_PUSH_AGENDA,
+  NAME_RANK_PUSH_MESSAGE,
+  presentLegacy,
+  sanitizeIdentityName,
+  stripSelfSuffix,
+} from "./identity.js";
 import { MemoryMessageCache, type CachedEntry, type MessageCache, type TechnicalAnchor } from "./message-cache.js";
 import { canRead, initialPermission } from "./permissions.js";
 import { isBroadcastJid, isGroupJid, isLidJid, normalizeChatJid, phoneFromJid } from "./phone.js";
 import { assertCanSend, contentHash, SendBlockedError } from "./send-guard.js";
+import {
+  analyzeMedia,
+  LANGUAGE_RE,
+  MEDIA_BUSY_MESSAGE,
+  MEDIA_KINDS,
+  MEDIA_LIMITS,
+  MediaAccessError,
+  tryAcquireMediaSlot,
+  type MediaAnalysis,
+} from "./media.js";
 import { transcribeAndDiscard, type Transcriber } from "./transcribe.js";
 import { chatDisplayLabel, obfuscatePhone } from "./views/layout.js";
-import type { MediaDescriptor, WuzapiClient } from "./wuzapi.js";
+import { isDownloadableMedia, type MediaDescriptor, type WuzapiClient } from "./wuzapi.js";
 
+export { LID_NEGATIVE_TTL_MS };
 export const RETENTION_HOUR_OPTIONS: readonly RetentionHours[] = [1, 6, 24];
 
 export function normalizeRetentionHours(value: unknown): RetentionHours {
@@ -34,7 +62,7 @@ export interface McpCallLogEntry {
 
 /** Resumo de uso do MCP exibido no popover do status do número (somente metadados). */
 export interface McpUsageSummary {
-  /** Consultas de leitura/sincronização (list_chats, get_messages, search_messages, sync_chat_history) na janela. */
+  /** Consultas de leitura/sincronização (list_chats, get_messages, search_messages, sync_chat_history, get_media) na janela. */
   queries7d: number;
   /** Envios bem-sucedidos pelo assistente (send_message com outcome ok) na janela. */
   sentMessages7d: number;
@@ -176,6 +204,19 @@ interface CachedMessage {
   media: MediaDescriptor | null;
   sentAt: string;
   expiresAt: string;
+  /** Entrada criada a partir de uma edição sem a original no cache; não deve virar âncora. */
+  edited?: boolean;
+  senderAltJid?: string | null;
+  mentionJids?: string[];
+  mentionAllHint?: boolean;
+  groupMentionLabels?: string[];
+  pollOptions?: string[];
+  pollVotes?: Record<string, string[]>;
+  contentType?: string;
+  readable?: boolean;
+  unsupported?: boolean;
+  undecryptable?: boolean;
+  groupMentioned?: boolean;
 }
 
 const USER_COLUMNS = "id, email, clerk_user_id, permission_mode, retention_hours";
@@ -183,7 +224,7 @@ const CHAT_COLUMNS = "user_id, jid_hash, jid_enc, name, is_group, permission, la
 const HOUR_MS = 60 * 60 * 1000;
 /** Validade de um pedido de HistorySync sob demanda aguardando o webhook. */
 export const ON_DEMAND_REQUEST_TTL_MS = 60_000;
-/** Mensagens além da retenção trazidas por sync_chat_history ficam 1h em RAM. */
+/** Mensagens além da retenção trazidas por sync_chat_history ficam 1h em memória. */
 export const ON_DEMAND_OLDER_TTL_MS = HOUR_MS;
 /** Espera máxima da tool sync_chat_history pelo webhook HistorySync. */
 export const ON_DEMAND_WAIT_MS = 10_000;
@@ -192,6 +233,20 @@ export const SYNC_BUTTON_MAX_CHATS = 20;
 const SYNC_BUTTON_SPACING_MS = 250;
 /** Margem no limite por conversa para acomodar mensagens antigas pedidas sob demanda. */
 export const ON_DEMAND_EXTRA_CAP = 200;
+/**
+ * Se o lote de HistorySync voltar com a mensagem mais nova mais de 6h antes
+ * da âncora usada, tratamos como possível lacuna: avisamos o agente e mantemos
+ * a âncora original em memória temporária para a próxima chamada não pular o intervalo.
+ */
+export const SYNC_GAP_THRESHOLD_MS = 6 * HOUR_MS;
+const SYNC_GAP_STATE_TTL_MS = 24 * HOUR_MS;
+const SYNC_GAP_NOTE =
+  "Atenção: o lote retornado é bem mais antigo que a mensagem de referência e pode haver uma lacuna (buraco) no histórico entre eles. " +
+  "A referência original foi mantida em memória temporária para a próxima sincronização não pular esse intervalo. " +
+  "Se quiser ancorar em uma mensagem específica, informe before_message_id.";
+const SYNC_GAP_REUSED_NOTE =
+  "Atenção: ainda pode haver uma lacuna (buraco) no histórico desta conversa; a sincronização reutilizou a referência anterior para não pular o intervalo. " +
+  "Se quiser ancorar em uma mensagem específica, informe before_message_id.";
 
 interface OnDemandRequest {
   chatJid: string;
@@ -202,6 +257,20 @@ interface OnDemandRequest {
   imported: number;
   importedOlder: number;
   waiters: Array<() => void>;
+  anchor: TechnicalAnchor;
+  anchorSource: SyncAnchor["source"];
+  gapDetected: boolean;
+  gapNote: string | null;
+}
+
+interface GapAnchorState {
+  anchor: TechnicalAnchor;
+  source: SyncAnchor["source"];
+  /** Horário da mensagem mais nova do lote antigo que abriu a lacuna. */
+  oldBoundaryMs: number;
+  expiresAtMs: number;
+  /** Hashes da conversa (JID do pedido e alias @lid/telefone) onde este estado foi gravado. */
+  chatHashes: string[];
 }
 
 export interface SyncAnchor extends TechnicalAnchor {
@@ -225,6 +294,10 @@ export type ChatHistorySyncResult =
       anchorSource: SyncAnchor["source"];
       messages: Array<Record<string, unknown>>;
       retentionHours: number;
+      /** true quando foi detectada possível lacuna no lote retornado. */
+      gapDetected?: boolean;
+      /** Nota em PT-BR para o agente quando há possível lacuna. */
+      note?: string;
     };
 
 /**
@@ -261,8 +334,22 @@ export class Store {
    * Um HistorySync atrasado ou reenviado pelo WuzAPI não pode trazê-las de volta. Só em memória.
    */
   private readonly erasedMessages = new Map<string, Map<string, number>>();
-  /** Pedidos de HistorySync sob demanda ativos, por conta. Só em memória. */
+  /** Pedidos de HistorySync sob demanda ativos, por conta. Só em memória temporária. */
   private readonly onDemandRequests = new Map<string, OnDemandRequest[]>();
+  /**
+   * Âncoras de lotes antigos que abriram uma possível lacuna, por conta e hash de conversa.
+   * Fica só em memória temporária do processo: enquanto não houver mensagem real no cache
+   * entre o lote antigo e a âncora salva, a próxima chamada reutiliza essa âncora em vez
+   * da mensagem antiga recém-importada (que faria a busca pular a lacuna).
+   */
+  private readonly gapAnchors = new Map<string, Map<string, GapAnchorState>>();
+  /** Diretório LID <-> telefone e nomes em memória temporária do processo. */
+  private readonly identity = new IdentityCache();
+  private readonly identityInFlight = new Map<string, Promise<void>>();
+  private readonly identityContactsSyncedAt = new Map<string, number>();
+  private readonly identityContactsRetryAt = new Map<string, number>();
+  private readonly identityGroupInfoTimes = new Map<string, number[]>();
+  private readonly identityGroupInfoFailedAt = new Map<string, number>();
 
   async withUserQueue<T>(userId: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.userQueues.get(userId) ?? Promise.resolve();
@@ -542,6 +629,7 @@ export class Store {
     return this.withUserQueue(userId, async () => {
       await this.db.query("UPDATE users SET retention_hours = $2 WHERE id = $1", [userId, normalized]);
       this.onDemandRequests.delete(userId);
+      this.gapAnchors.delete(userId);
       const before = await this.messages.listUser(userId, 1_000_000);
       const removed = await this.messages.retimeUser(userId, normalized * HOUR_MS, Date.now());
       if (removed > 0) {
@@ -558,6 +646,8 @@ export class Store {
       const removed = await this.messages.clearUser(userId);
       this.onDemandRequests.delete(userId);
       this.onDemandChats.delete(userId);
+      this.gapAnchors.delete(userId);
+      this.clearIdentityState(userId);
       this.rememberErased(userId, before, Date.now());
       return removed;
     });
@@ -797,9 +887,282 @@ export class Store {
     }
   }
 
+  private isActionMessage(message: ParsedMessage): boolean {
+    return Boolean(message.editTargetId || message.revokeTargetId || message.pollVoteTargetId);
+  }
+
+  /** Entrada que pode servir como âncora: ignora placeholders antigos de reação/edição, apagadas e cópias editadas. */
+  private isAnchorableMessage(message: CachedMessage): boolean {
+    if (message.edited) return false;
+    if (message.text === "[mensagem apagada]") return false;
+    if (message.kind === "other" && message.text === "[mensagem]") return false;
+    if (message.undecryptable === true) return false;
+    if (message.text.startsWith("[mensagem não descriptografada")) return false;
+    return true;
+  }
+
+  /** Último recurso de âncora: apenas o placeholder legado de reação/edição, nunca apagadas ou cópias editadas. */
+  private isFallbackAnchorMessage(message: CachedMessage): boolean {
+    if (message.edited) return false;
+    return message.kind === "other" && message.text === "[mensagem]";
+  }
+
+  private actionChatHashes(chatJid: string, altChatJid: string | null | undefined): string[] {
+    const hashes = [this.jidHash(chatJid)];
+    if (altChatJid && altChatJid !== chatJid) hashes.push(this.jidHash(altChatJid));
+    return Array.from(new Set(hashes));
+  }
+
+  private async isBlockedChat(userId: string, user: UserRow, jid: string | null | undefined): Promise<boolean> {
+    if (!jid) return false;
+    const chat = await this.getChat(userId, jid);
+    if (!chat) return false;
+    return !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission });
+  }
+
+  private async replaceCachedPayload(
+    userId: string,
+    chatHash: string,
+    waId: string,
+    message: CachedMessage,
+  ): Promise<boolean> {
+    return this.messages.replace(userId, chatHash, waId, encryptText(this.key, JSON.stringify(message)));
+  }
+
+  private buildPayload(
+    parsed: ParsedMessage,
+    chatJid: string,
+    sentAt: string,
+    expiresAt: string,
+  ): CachedMessage {
+    const payload: CachedMessage = {
+      chatJid,
+      waId: parsed.waId,
+      senderJid: parsed.senderJid,
+      senderName: parsed.senderName,
+      fromMe: parsed.fromMe,
+      kind: parsed.kind,
+      text: parsed.text,
+      media: parsed.media,
+      sentAt,
+      expiresAt,
+    };
+    if (parsed.senderAltJid) payload.senderAltJid = parsed.senderAltJid;
+    if (parsed.mentionJids && parsed.mentionJids.length > 0) payload.mentionJids = parsed.mentionJids;
+    if (parsed.mentionAllHint) payload.mentionAllHint = true;
+    if (parsed.groupMentionLabels && parsed.groupMentionLabels.length > 0) {
+      payload.groupMentionLabels = parsed.groupMentionLabels;
+    }
+    if (parsed.pollOptions && parsed.pollOptions.length > 0) payload.pollOptions = parsed.pollOptions;
+    if (parsed.contentType) payload.contentType = parsed.contentType;
+    if (parsed.readable !== undefined) payload.readable = parsed.readable;
+    if (parsed.unsupported !== undefined) payload.unsupported = parsed.unsupported;
+    if (parsed.undecryptable) payload.undecryptable = true;
+    if (parsed.groupMentioned) payload.groupMentioned = true;
+    return payload;
+  }
+
+  private isPlaceholderPayload(message: CachedMessage): boolean {
+    // Mensagem apagada nunca volta a ser substituída por um decrypt posterior.
+    if (message.text === "[mensagem apagada]") return false;
+    return (
+      message.undecryptable === true ||
+      message.kind === "unsupported" ||
+      message.text.startsWith("[mensagem não descriptografada") ||
+      (message.kind === "other" && message.text === "[mensagem]")
+    );
+  }
+
+  private payloadWithUpdatedContent(decoded: CachedMessage, parsed: ParsedMessage): CachedMessage {
+    const next: CachedMessage = {
+      ...decoded,
+      kind: parsed.kind,
+      text: parsed.text,
+      media: parsed.media,
+      undecryptable: false,
+    };
+    delete next.undecryptable;
+    if (parsed.senderAltJid) next.senderAltJid = parsed.senderAltJid;
+    if (parsed.mentionJids) next.mentionJids = parsed.mentionJids;
+    else delete next.mentionJids;
+    if (parsed.mentionAllHint) next.mentionAllHint = true;
+    else delete next.mentionAllHint;
+    if (parsed.groupMentionLabels && parsed.groupMentionLabels.length > 0) {
+      next.groupMentionLabels = parsed.groupMentionLabels;
+    } else {
+      delete next.groupMentionLabels;
+    }
+    if (parsed.pollOptions) next.pollOptions = parsed.pollOptions;
+    if (parsed.contentType) next.contentType = parsed.contentType;
+    else delete next.contentType;
+    if (parsed.readable !== undefined) next.readable = parsed.readable;
+    if (parsed.unsupported !== undefined) next.unsupported = parsed.unsupported;
+    if (parsed.groupMentioned) next.groupMentioned = true;
+    else delete next.groupMentioned;
+    return next;
+  }
+
+  /** Revoga a original no cache, se existir; nunca cria conversa, âncora ou entrada nova. */
+  private async revokeCachedMessage(
+    userId: string,
+    user: UserRow,
+    parsed: ParsedMessage,
+    targetId: string,
+  ): Promise<void> {
+    if (!targetId) return;
+    const altChatJid = parsed.altChatJid ?? null;
+    // Em conversas 1:1 o bloqueio pode estar no telefone ou no @lid da mesma pessoa.
+    if (await this.isBlockedChat(userId, user, parsed.chatJid) || await this.isBlockedChat(userId, user, altChatJid)) {
+      return;
+    }
+    const nowMs = Date.now();
+    if (this.wasErased(userId, parsed.chatJid, altChatJid, targetId, nowMs)) return;
+    for (const chatHash of this.actionChatHashes(parsed.chatJid, altChatJid)) {
+      const entry = await this.messages.get(userId, chatHash, targetId);
+      if (!entry) continue;
+      const decoded = this.decode(entry);
+      if (!decoded) continue;
+      const revoked: CachedMessage = {
+        ...decoded,
+        kind: "other",
+        text: "[mensagem apagada]",
+        media: null,
+        readable: true,
+        unsupported: false,
+      };
+      delete revoked.undecryptable;
+      await this.replaceCachedPayload(userId, chatHash, targetId, revoked);
+    }
+  }
+
+  /**
+   * Aplica uma edição: se a original está no cache, substitui o texto preservando
+   * sentAt/expiração; senão guarda a versão "(editada)" com o ID da original como
+   * waId (dedupe), respeitando permissão/retenção e sem upsertChat/âncora.
+   */
+  private async applyEdit(userId: string, parsed: ParsedMessage, targetId: string): Promise<void> {
+    const user = await this.getUser(userId);
+    if (!user) return;
+    const altChatJid = parsed.altChatJid ?? null;
+    // Em conversas 1:1 o bloqueio pode estar no telefone ou no @lid da mesma pessoa.
+    if (await this.isBlockedChat(userId, user, parsed.chatJid) || await this.isBlockedChat(userId, user, altChatJid)) {
+      return;
+    }
+    const nowMs = Date.now();
+    if (this.wasErased(userId, parsed.chatJid, altChatJid, targetId, nowMs)) return;
+    const chatHashes = this.actionChatHashes(parsed.chatJid, altChatJid);
+    let found = false;
+    for (const chatHash of chatHashes) {
+      const existing = await this.messages.get(userId, chatHash, targetId);
+      if (!existing) continue;
+      const decoded = this.decode(existing);
+      if (!decoded) continue;
+      found = true;
+      const text = decoded.edited && !parsed.text.endsWith(" (editada)")
+        ? `${parsed.text} (editada)`
+        : parsed.text;
+      await this.replaceCachedPayload(
+        userId,
+        chatHash,
+        targetId,
+        {
+          ...this.payloadWithUpdatedContent(decoded, parsed),
+          text,
+        },
+      );
+    }
+    if (found) return;
+    const chat = await this.getChat(userId, parsed.chatJid);
+    if (!chat) return;
+    if (!canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
+      return;
+    }
+    const hours = normalizeRetentionHours(user.retention_hours);
+    const sentAtMs = parsed.sentAt.getTime();
+    const expiresAtMs = sentAtMs + hours * HOUR_MS;
+    if (expiresAtMs <= nowMs) return;
+    const payload: CachedMessage = {
+      ...this.buildPayload(parsed, parsed.chatJid, parsed.sentAt.toISOString(), new Date(expiresAtMs).toISOString()),
+      waId: targetId,
+      text: parsed.text.endsWith(" (editada)") ? parsed.text : `${parsed.text} (editada)`,
+      edited: true,
+    };
+    const chatHash = this.jidHash(parsed.chatJid);
+    await this.messages.put(
+      {
+        userId,
+        chatHash,
+        waId: targetId,
+        payload: encryptText(this.key, JSON.stringify(payload)),
+        sentAtMs,
+        expiresAtMs,
+      },
+      this.perChatCap(userId, chatHash),
+    );
+  }
+
+  private async applyPollVote(userId: string, parsed: ParsedMessage, targetId: string): Promise<void> {
+    if (!targetId) return;
+    const user = await this.getUser(userId);
+    if (!user) return;
+    const altChatJid = parsed.altChatJid ?? null;
+    if (await this.isBlockedChat(userId, user, parsed.chatJid) || await this.isBlockedChat(userId, user, altChatJid)) {
+      return;
+    }
+    const nowMs = Date.now();
+    if (this.wasErased(userId, parsed.chatJid, altChatJid, targetId, nowMs)) return;
+    const chatHashes = this.actionChatHashes(parsed.chatJid, altChatJid);
+    let applied = false;
+    for (const chatHash of chatHashes) {
+      const existing = await this.messages.get(userId, chatHash, targetId);
+      if (!existing) continue;
+      const decoded = this.decode(existing);
+      if (!decoded || decoded.kind !== "poll") continue;
+      let selected = (parsed.pollVoteOptions ?? []).map((option) => option.trim()).filter(Boolean);
+      if (selected.length === 0 && parsed.pollVoteHashes && parsed.pollVoteHashes.length > 0 && decoded.pollOptions) {
+        const byHash = new Map<string, string>();
+        for (const option of decoded.pollOptions) {
+          const hash = createHash("sha256").update(option, "utf8").digest("base64");
+          byHash.set(hash, option);
+        }
+        selected = parsed.pollVoteHashes
+          .map((hash) => byHash.get(hash))
+          .filter((option): option is string => Boolean(option));
+      }
+      if (selected.length === 0) continue;
+      if (!applied) {
+        await this.learnFromParsed(userId, parsed);
+        applied = true;
+      }
+      const voterJid = normalizeChatJid(parsed.senderJid || "") || "desconhecido";
+      const pollVotes: Record<string, string[]> = { ...(decoded.pollVotes ?? {}) };
+      pollVotes[voterJid] = selected;
+      await this.replaceCachedPayload(userId, chatHash, targetId, {
+        ...decoded,
+        pollVotes,
+      });
+    }
+  }
+
   async ingestParsed(userId: string, parsed: ParsedMessage): Promise<void> {
     // Status/listas de transmissão/canais não são conversas: nada é gravado (nem âncora).
     if (isBroadcastJid(parsed.chatJid)) return;
+    // Ações (edição/revogação/voto) são tratadas antes de upsertChat/rememberAnchor:
+    // não criam conversa, não viram âncora e não atualizam preview/last_message_at.
+    if (parsed.revokeTargetId) {
+      const user = await this.getUser(userId);
+      if (!user) return;
+      await this.revokeCachedMessage(userId, user, parsed, parsed.revokeTargetId);
+      return;
+    }
+    if (parsed.pollVoteTargetId) {
+      await this.applyPollVote(userId, parsed, parsed.pollVoteTargetId);
+      return;
+    }
+    if (parsed.editTargetId) {
+      await this.applyEdit(userId, parsed, parsed.editTargetId);
+      return;
+    }
     const user = await this.getUser(userId);
     if (!user) return;
     const sameChatAsSender =
@@ -821,47 +1184,86 @@ export class Store {
       isGroup: parsed.isGroup,
       at: parsed.sentAt,
     });
-    // Âncora técnica (ID + direção + horário, sem conteúdo) mesmo para conversas bloqueadas,
-    // para permitir sincronizar o histórico na hora em que a conversa for liberada.
-    await this.rememberAnchor(userId, user, parsed.chatJid, {
-      waId: parsed.waId,
-      fromMe: parsed.fromMe,
-      sentAtMs: parsed.sentAt.getTime(),
-    });
-    // Mensagens de conversas bloqueadas não entram no cache (economia de RAM e privacidade).
+    const altChatJid = parsed.altChatJid ?? null;
+    const chatHash = this.jidHash(parsed.chatJid);
+    // Dedupe por waId também no hash do alias 1:1 (@lid <-> telefone). Se o
+    // placeholder estiver no alias, substitui lá mesmo para não duplicar.
+    let existingHash: string | null = null;
+    let existingEntry: CachedEntry | null = null;
+    for (const candidateHash of this.actionChatHashes(parsed.chatJid, altChatJid)) {
+      const entry = await this.messages.get(userId, candidateHash, parsed.waId);
+      if (entry) {
+        existingHash = candidateHash;
+        existingEntry = entry;
+        break;
+      }
+    }
+    const existingDecodedForAnchor = existingEntry ? this.decode(existingEntry) : null;
+    if (!parsed.undecryptable && existingDecodedForAnchor?.text !== "[mensagem apagada]") {
+      // Âncora técnica (ID + direção + horário, sem conteúdo) mesmo para conversas bloqueadas,
+      // para permitir sincronizar o histórico na hora em que a conversa for liberada.
+      // Undecryptable e mensagem apagada não viram âncora.
+      await this.rememberAnchor(userId, user, parsed.chatJid, {
+        waId: parsed.waId,
+        fromMe: parsed.fromMe,
+        sentAtMs: parsed.sentAt.getTime(),
+      });
+    }
+    // Mensagens de conversas bloqueadas não entram no cache (economia de memória temporária e privacidade).
     const chat = await this.getChat(userId, parsed.chatJid);
     if (!chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
       return;
     }
+    // Em conversas 1:1 o bloqueio pode estar no telefone ou no @lid da mesma pessoa.
+    if (await this.isBlockedChat(userId, user, altChatJid)) return;
+    await this.learnFromParsed(userId, parsed);
     const hours = normalizeRetentionHours(user.retention_hours);
     const expiresAtMs = parsed.sentAt.getTime() + hours * HOUR_MS;
-    const payload: CachedMessage = {
-      chatJid: parsed.chatJid,
-      waId: parsed.waId,
-      senderJid: parsed.senderJid,
-      senderName: parsed.senderName,
-      fromMe: parsed.fromMe,
-      kind: parsed.kind,
-      text: parsed.text,
-      media: parsed.media,
-      sentAt: parsed.sentAt.toISOString(),
-      expiresAt: new Date(expiresAtMs).toISOString(),
-    };
+    if (existingEntry && existingHash) {
+      // Undecryptable tardio nunca sobrescreve conteúdo real já gravado.
+      if (parsed.undecryptable) return;
+      const decoded = this.decode(existingEntry);
+      if (!decoded) return;
+      if (this.isPlaceholderPayload(decoded) && !parsed.unsupported && parsed.kind !== "unsupported") {
+        const payload = this.buildPayload(
+          parsed,
+          decoded.chatJid || parsed.chatJid,
+          new Date(existingEntry.sentAtMs).toISOString(),
+          new Date(existingEntry.expiresAtMs).toISOString(),
+        );
+        await this.replaceCachedPayload(userId, existingHash, parsed.waId, payload);
+      }
+      return;
+    }
+    if (expiresAtMs <= Date.now()) return;
+    const payload = this.buildPayload(
+      parsed,
+      parsed.chatJid,
+      parsed.sentAt.toISOString(),
+      new Date(expiresAtMs).toISOString(),
+    );
     await this.messages.put(
       {
         userId,
-        chatHash: this.jidHash(parsed.chatJid),
+        chatHash,
         waId: parsed.waId,
         payload: encryptText(this.key, JSON.stringify(payload)),
         sentAtMs: parsed.sentAt.getTime(),
         expiresAtMs,
       },
-      this.perChatCap(userId, this.jidHash(parsed.chatJid)),
+      this.perChatCap(userId, chatHash),
     );
   }
 
   async ingestWebhookEvent(userId: string, event: Record<string, unknown>): Promise<void> {
     const parsed = parseMessageEvent(event);
+    if (!parsed) return;
+    await this.ingestParsed(userId, parsed);
+  }
+
+  /** Webhook UndecryptableMessage: grava placeholder transparente, sem âncora, respeitando bloqueio e retenção. */
+  async ingestUndecryptableEvent(userId: string, event: Record<string, unknown>): Promise<void> {
+    const parsed = parseUndecryptableEvent(event);
     if (!parsed) return;
     await this.ingestParsed(userId, parsed);
   }
@@ -872,7 +1274,7 @@ export class Store {
    * com expiração = envio + retenção (uma mensagem de 20h atrás expira em 4h, não ganha 24h novas).
    * As mesmas regras de privacidade da ingestão ao vivo valem aqui (ingestParsed): conversas
    * bloqueadas ou não liberadas são registradas, mas suas mensagens não entram no cache.
-   * O conteúdo das mensagens vai apenas para o cache efêmero em RAM, criptografado; no banco
+   * O conteúdo das mensagens vai apenas para o cache efêmero em memória, criptografado; no banco
    * ficam só os metadados de conversa (JID criptografado, nome, última atividade), como no ao vivo.
    */
   async ingestHistorySyncEvent(userId: string, event: Record<string, unknown>, nowMs = Date.now()): Promise<HistorySyncResult> {
@@ -885,10 +1287,18 @@ export class Store {
     if (!user) return result;
     const hours = normalizeRetentionHours(user.retention_hours);
     const oldestAllowedMs = nowMs - hours * HOUR_MS;
-    const { messages, lidToPhone, syncType } = parseHistorySyncEvent(event, nowMs);
+    const { messages, lidToPhone, pushNames, syncType } = parseHistorySyncEvent(event, nowMs);
+    // Aprendizado em memória temporária do lote, sem API e sem persistir no banco.
+    for (const [lid, phone] of lidToPhone) this.identity.rememberPair(userId, lid, phone);
+    for (const [jid, name] of pushNames) {
+      this.identity.rememberName(userId, jid, name, NAME_RANK_PUSH_AGENDA);
+    }
     // Só lotes ON_DEMAND (resposta a um pedido nosso) podem trazer mensagens além da retenção.
     const isOnDemandBatch = syncType != null && (/ON_DEMAND/i.test(syncType) || syncType === "6");
     result.parsed = messages.length;
+    // Edições/revogações são ações: não entram nas âncoras nem no upsert de conversa.
+    const actionMessages = messages.filter((m) => this.isActionMessage(m));
+    const contentMessages = messages.filter((m) => !this.isActionMessage(m));
     // Conversas 1:1 podem estar salvas pelo telefone ou pelo @lid. Um bloqueio em qualquer um
     // dos dois identificadores vale para a mesma pessoa.
     const phoneToLid = new Map<string, string>();
@@ -901,9 +1311,9 @@ export class Store {
           ?? (isLidJid(chatJid) ? lidToPhone.get(chatJid) ?? null : phoneToLid.get(chatJid) ?? null);
 
     // Âncoras técnicas para todas as conversas do lote (inclusive bloqueadas e mensagens antigas):
-    // só ID + direção + horário, nunca conteúdo.
+    // só ID + direção + horário, nunca conteúdo. Ações não viram âncora.
     const allByChat = new Map<string, typeof messages>();
-    for (const message of messages) {
+    for (const message of contentMessages) {
       const list = allByChat.get(message.chatJid);
       if (list) list.push(message);
       else allByChat.set(message.chatJid, [message]);
@@ -921,7 +1331,7 @@ export class Store {
 
     // Agrupa por conversa para registrar cada conversa uma única vez (evita consultas repetidas).
     const byChat = new Map<string, Array<{ message: (typeof messages)[number]; older: boolean }>>();
-    for (const message of messages) {
+    for (const message of contentMessages) {
       let older = false;
       if (message.sentAt.getTime() < oldestAllowedMs) {
         // Além da retenção: só entra se houver pedido explícito de sync_chat_history para esta conversa.
@@ -957,6 +1367,34 @@ export class Store {
           || canRead(user.permission_mode, { jid: altChat.jid, isGroup: altChat.is_group, permission: altChat.permission });
         const chatRequests = requests.filter((r) => this.requestMatchesChat(r, chatJid, altChatJid));
         for (const r of chatRequests) touched.add(r);
+        // Detecção de lacuna: se o lote todo veio bem mais antigo que a âncora usada e não há
+        // mensagem real no cache entre o lote e a âncora, avisa o agente e guarda a âncora
+        // original em memória temporária para a próxima chamada não pular o intervalo.
+        if (isOnDemandBatch && chatMessages.length > 0) {
+          const batchNewestMs = latest.sentAt.getTime();
+          const chatHash = this.jidHash(chatJid);
+          const gapHashes = new Set<string>(this.actionChatHashes(chatJid, altChatJid));
+          for (const r of chatRequests) {
+            gapHashes.add(this.jidHash(r.chatJid));
+            if (r.altChatJid) gapHashes.add(this.jidHash(r.altChatJid));
+          }
+          for (const r of chatRequests) {
+            if (!r.anchor || r.anchor.sentAtMs <= 0) continue;
+            if (batchNewestMs >= r.anchor.sentAtMs - SYNC_GAP_THRESHOLD_MS) continue;
+            const hasBetween = await this.hasRealContentBetween(
+              userId,
+              [chatHash, ...gapHashes],
+              batchNewestMs,
+              r.anchor.sentAtMs,
+            );
+            if (hasBetween) continue;
+            r.gapDetected = true;
+            r.gapNote = SYNC_GAP_NOTE;
+            // Grava pelo JID do lote e pelo alias @lid/telefone (e pelo JID do pedido) para
+            // reutilizar a âncora mesmo quando o próximo lote/pedido usar o outro identificador.
+            this.rememberGapAnchor(userId, [...gapHashes], r.anchor, r.anchorSource, batchNewestMs, nowMs);
+          }
+        }
         const seen = new Set<string>();
         for (const { message, older } of items) {
           if (seen.has(message.waId)) continue;
@@ -1000,6 +1438,15 @@ export class Store {
         // Uma conversa com erro não interrompe o restante do lote.
       }
     }
+    // Ações (edição/revogação) do lote são aplicadas depois das mensagens normais, sem
+    // upsertChat, sem âncora e sem alterar preview/last_message_at.
+    for (const action of actionMessages) {
+      try {
+        await this.ingestParsed(userId, action);
+      } catch {
+        // Uma ação com erro não interrompe o restante do lote.
+      }
+    }
     // Só um lote ON_DEMAND encerra a espera (um HistorySync de pareamento concorrente não conta).
     if (isOnDemandBatch) {
       for (const [chatJid, list] of allByChat) {
@@ -1035,17 +1482,57 @@ export class Store {
     return base + ON_DEMAND_EXTRA_CAP;
   }
 
-  /** Esquece pedidos sob demanda e marcas de conversas sincronizadas (usado ao desconectar e apagar tudo). */
+  /** Esquece pedidos sob demanda, marcas de sincronização e o diretório de identidade em memória. */
   clearOnDemandState(userId: string): void {
     this.onDemandRequests.delete(userId);
     this.onDemandChats.delete(userId);
+    this.gapAnchors.delete(userId);
+    this.clearIdentityState(userId);
+  }
+
+  private clearIdentityState(userId: string): void {
+    this.identity.forgetUser(userId);
+    this.identityContactsSyncedAt.delete(userId);
+    this.identityContactsRetryAt.delete(userId);
+    this.identityGroupInfoTimes.delete(userId);
+    for (const key of [...this.identityGroupInfoFailedAt.keys()]) {
+      if (key.startsWith(`${userId}|`)) this.identityGroupInfoFailedAt.delete(key);
+    }
+    for (const key of [...this.identityInFlight.keys()]) {
+      if (
+        key === `identity:contacts:${userId}` ||
+        key === `identity:owner:${userId}` ||
+        key === `identity:lids:${userId}` ||
+        key.startsWith(`identity:group:${userId}:`)
+      ) {
+        this.identityInFlight.delete(key);
+      }
+    }
+  }
+
+  private async learnFromParsed(userId: string, parsed: ParsedMessage): Promise<void> {
+    if (parsed.senderAltJid) this.identity.rememberPair(userId, parsed.senderJid, parsed.senderAltJid);
+    if (!parsed.isGroup && parsed.altChatJid) {
+      this.identity.rememberPair(userId, parsed.chatJid, parsed.altChatJid);
+    }
+    this.identity.rememberPhone(userId, parsed.senderJid);
+    this.identity.rememberPhone(userId, parsed.senderAltJid);
+    this.identity.rememberPhone(userId, parsed.chatJid);
+    this.identity.rememberPhone(userId, parsed.altChatJid);
+    for (const mentionJid of parsed.mentionJids ?? []) this.identity.rememberPhone(userId, mentionJid);
+    if (!parsed.fromMe && parsed.senderName) {
+      this.identity.rememberName(userId, parsed.senderJid, parsed.senderName, NAME_RANK_PUSH_MESSAGE);
+      if (parsed.senderAltJid) {
+        this.identity.rememberName(userId, parsed.senderAltJid, parsed.senderName, NAME_RANK_PUSH_MESSAGE);
+      }
+    }
   }
 
   private anchorTtlMs(user: UserRow): number {
     return Math.min(normalizeRetentionHours(user.retention_hours), 24) * HOUR_MS;
   }
 
-  /** Guarda só { waId, fromMe, sentAtMs } em RAM, com validade = retenção do usuário (máx. 24h) a partir de agora. */
+  /** Guarda só { waId, fromMe, sentAtMs } em memória, com validade = retenção do usuário (máx. 24h) a partir de agora. */
   private async rememberAnchor(userId: string, user: UserRow, chatJid: string, anchor: TechnicalAnchor): Promise<void> {
     if (!anchor.waId || !Number.isFinite(anchor.sentAtMs)) return;
     try {
@@ -1053,6 +1540,77 @@ export class Store {
     } catch {
       // Âncora é auxiliar: uma falha nunca interrompe a ingestão.
     }
+  }
+
+  private rememberGapAnchor(
+    userId: string,
+    chatHashes: string[],
+    anchor: TechnicalAnchor,
+    source: SyncAnchor["source"],
+    oldBoundaryMs: number,
+    nowMs: number,
+  ): void {
+    if (!anchor.waId || !Number.isFinite(anchor.sentAtMs)) return;
+    const hashes = Array.from(new Set(chatHashes.filter((hash) => Boolean(hash))));
+    if (hashes.length === 0) return;
+    let chats = this.gapAnchors.get(userId);
+    if (!chats) {
+      chats = new Map();
+      this.gapAnchors.set(userId, chats);
+    }
+    const state: GapAnchorState = {
+      anchor: { waId: anchor.waId, fromMe: anchor.fromMe, sentAtMs: anchor.sentAtMs },
+      source,
+      oldBoundaryMs,
+      expiresAtMs: nowMs + SYNC_GAP_STATE_TTL_MS,
+      chatHashes: hashes,
+    };
+    for (const hash of hashes) chats.set(hash, state);
+  }
+
+  private getGapAnchor(userId: string, chatHashes: string[], nowMs = Date.now()): GapAnchorState | null {
+    const chats = this.gapAnchors.get(userId);
+    if (!chats) return null;
+    for (const [hash, state] of chats) {
+      if (state.expiresAtMs <= nowMs) chats.delete(hash);
+    }
+    if (chats.size === 0) {
+      this.gapAnchors.delete(userId);
+      return null;
+    }
+    for (const hash of chatHashes) {
+      const state = chats.get(hash);
+      if (state) return state;
+    }
+    return null;
+  }
+
+  private clearGapAnchor(userId: string, state: GapAnchorState): void {
+    const chats = this.gapAnchors.get(userId);
+    if (!chats) return;
+    for (const [hash, current] of chats) {
+      if (current === state) chats.delete(hash);
+    }
+    if (chats.size === 0) this.gapAnchors.delete(userId);
+  }
+
+  /** Existe mensagem real (âncora válida) no cache estritamente entre os dois horários? */
+  private async hasRealContentBetween(
+    userId: string,
+    chatHashes: string[],
+    afterMs: number,
+    beforeMs: number,
+  ): Promise<boolean> {
+    if (beforeMs <= afterMs) return false;
+    for (const chatHash of Array.from(new Set(chatHashes))) {
+      const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(userId, chatHash));
+      for (const entry of entries) {
+        if (entry.sentAtMs <= afterMs || entry.sentAtMs >= beforeMs) continue;
+        const decoded = this.decode(entry);
+        if (decoded && this.isAnchorableMessage(decoded)) return true;
+      }
+    }
+    return false;
   }
 
   private activeOnDemandRequests(userId: string, nowMs: number): OnDemandRequest[] {
@@ -1080,6 +1638,7 @@ export class Store {
     chatJid: string,
     altChatJid: string | null,
     allowOlderThanRetention: boolean,
+    anchor: SyncAnchor,
   ): OnDemandRequest {
     const request: OnDemandRequest = {
       chatJid,
@@ -1090,6 +1649,10 @@ export class Store {
       imported: 0,
       importedOlder: 0,
       waiters: [],
+      anchor: { waId: anchor.waId, fromMe: anchor.fromMe, sentAtMs: anchor.sentAtMs },
+      anchorSource: anchor.source,
+      gapDetected: false,
+      gapNote: null,
     };
     const list = this.activeOnDemandRequests(userId, Date.now());
     list.push(request);
@@ -1118,7 +1681,7 @@ export class Store {
 
   /**
    * Mensagem além da retenção trazida por sync_chat_history: só para conversa liberada,
-   * criptografada, em RAM, expirando 1h após a importação.
+   * criptografada, em memória, expirando 1h após a importação.
    */
   private async storeOlderOnDemand(
     userId: string,
@@ -1130,23 +1693,18 @@ export class Store {
     if (!chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
       return false;
     }
+    await this.learnFromParsed(userId, message);
     const expiresAtMs = nowMs + ON_DEMAND_OLDER_TTL_MS;
     const chatHashForCap = this.jidHash(message.chatJid);
     const marked = this.onDemandChats.get(userId) ?? new Map<string, number>();
     marked.set(chatHashForCap, Math.max(marked.get(chatHashForCap) ?? 0, expiresAtMs));
     this.onDemandChats.set(userId, marked);
-    const payload: CachedMessage = {
-      chatJid: message.chatJid,
-      waId: message.waId,
-      senderJid: message.senderJid,
-      senderName: message.senderName,
-      fromMe: message.fromMe,
-      kind: message.kind,
-      text: message.text,
-      media: message.media,
-      sentAt: message.sentAt.toISOString(),
-      expiresAt: new Date(expiresAtMs).toISOString(),
-    };
+    const payload = this.buildPayload(
+      message,
+      message.chatJid,
+      message.sentAt.toISOString(),
+      new Date(expiresAtMs).toISOString(),
+    );
     return this.messages.put(
       {
         userId,
@@ -1165,17 +1723,42 @@ export class Store {
   /**
    * Âncora para pedir histórico: a mensagem mais antiga viva no cache da conversa
    * (para paginar para trás) ou, se o cache estiver vazio (ex.: conversa recém-liberada),
-   * a âncora técnica guardada em RAM.
+   * a âncora técnica guardada em memória.
    */
   async findSyncAnchor(userId: string, chatJid: string): Promise<SyncAnchor | null> {
-    const entries = await this.messages.listChat(userId, this.jidHash(chatJid), this.perChatCap(userId, this.jidHash(chatJid)));
-    const oldest = entries[entries.length - 1];
-    if (oldest) {
-      const decoded = this.decode(oldest);
-      if (decoded) return { waId: decoded.waId, fromMe: decoded.fromMe, sentAtMs: oldest.sentAtMs, source: "cache" };
+    const chatHash = this.jidHash(chatJid);
+    const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(userId, chatHash));
+    // listChat devolve do mais novo para o mais antigo: percorre de trás para frente
+    // procurando a mensagem real de conteúdo mais antiga. Entradas antigas gravadas como
+    // kind "other"/"[mensagem]" (reações/edições antigas) só são usadas se não houver alternativa.
+    let fallback: SyncAnchor | null = null;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      const decoded = this.decode(entry);
+      if (!decoded) continue;
+      const candidate: SyncAnchor = {
+        waId: decoded.waId,
+        fromMe: decoded.fromMe,
+        sentAtMs: entry.sentAtMs,
+        source: "cache",
+      };
+      if (this.isAnchorableMessage(decoded)) return candidate;
+      // Cópias criadas por edição sem original e mensagens apagadas nunca viram âncora;
+      // apenas o placeholder legado de reação/edição serve de último recurso.
+      if (this.isFallbackAnchorMessage(decoded) && !fallback) fallback = candidate;
     }
-    const anchor = await this.messages.getAnchor(userId, this.jidHash(chatJid));
-    return anchor ? { ...anchor, source: "anchor" } : null;
+    if (fallback) return fallback;
+    const anchor = await this.messages.getAnchor(userId, chatHash);
+    if (!anchor) return null;
+    // Âncora técnica apontando para entrada que não pode ser âncora no cache
+    // (apagada, undecryptable, cópia editada ou placeholder legado) é ignorada.
+    for (const entry of entries) {
+      if (entry.waId !== anchor.waId) continue;
+      const decoded = this.decode(entry);
+      if (decoded && !this.isAnchorableMessage(decoded)) return null;
+      break;
+    }
+    return { ...anchor, source: "anchor" };
   }
 
   /**
@@ -1185,11 +1768,33 @@ export class Store {
   async findRecentSyncAnchor(userId: string, chatJid: string): Promise<SyncAnchor | null> {
     const chatHash = this.jidHash(chatJid);
     const technical = await this.messages.getAnchor(userId, chatHash);
-    const newest = (await this.messages.listChat(userId, chatHash, 1))[0];
-    const decoded = newest ? this.decode(newest) : null;
-    if (decoded && newest && (!technical || newest.sentAtMs >= technical.sentAtMs)) {
-      return { waId: decoded.waId, fromMe: decoded.fromMe, sentAtMs: newest.sentAtMs, source: "cache" };
+    const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(userId, chatHash));
+    // listChat devolve do mais novo para o mais antigo. Ignora placeholders de reação/edição
+    // antigos e mensagens apagadas quando há uma mensagem real alternativa, como findSyncAnchor.
+    let candidate: SyncAnchor | null = null;
+    let fallback: SyncAnchor | null = null;
+    let technicalIsPlaceholder = false;
+    for (const entry of entries) {
+      const decoded = this.decode(entry);
+      if (!decoded) continue;
+      const current: SyncAnchor = {
+        waId: decoded.waId,
+        fromMe: decoded.fromMe,
+        sentAtMs: entry.sentAtMs,
+        source: "cache",
+      };
+      if (technical && entry.waId === technical.waId && !this.isAnchorableMessage(decoded)) {
+        technicalIsPlaceholder = true;
+      }
+      if (!candidate && this.isAnchorableMessage(decoded)) candidate = current;
+      if (!fallback && this.isFallbackAnchorMessage(decoded)) fallback = current;
     }
+    const chosen = candidate ?? fallback;
+    if (chosen) {
+      if (!technical || technicalIsPlaceholder || chosen.sentAtMs >= technical.sentAtMs) return chosen;
+      return { ...technical, source: "anchor" };
+    }
+    if (technicalIsPlaceholder) return null;
     return technical ? { ...technical, source: "anchor" } : null;
   }
 
@@ -1235,7 +1840,7 @@ export class Store {
     let requested = 0;
     let failed = 0;
     for (const [i, target] of targets.entries()) {
-      this.registerOnDemandRequest(userId, target.jid, null, false);
+      this.registerOnDemandRequest(userId, target.jid, null, false, target.anchor);
       try {
         await this.wuzapi.requestHistorySync(token, this.requestFor(target.jid, target.anchor, 50));
         requested += 1;
@@ -1250,13 +1855,17 @@ export class Store {
   /**
    * Tool sync_chat_history: pede ao celular mensagens anteriores à âncora mais antiga da
    * conversa liberada e espera até ON_DEMAND_WAIT_MS pelo webhook HistorySync.
-   * Mensagens além da retenção entram só em RAM por 1h.
+   * Mensagens além da retenção entram só em memória temporária por 1h.
+   * Aceita beforeMessageId (id presente no cache da conversa) para ancorar explicitamente;
+   * sem ele, reutiliza a âncora salva quando uma lacuna foi detectada e ainda não há
+   * mensagem real no cache entre o lote antigo e essa âncora.
    */
   async syncChatHistory(
     userId: string,
     chatJid: string,
     count: number,
     waitMs = ON_DEMAND_WAIT_MS,
+    beforeMessageId?: string,
   ): Promise<ChatHistorySyncResult> {
     const user = await this.getUser(userId);
     const chat = user ? await this.getChat(userId, chatJid) : null;
@@ -1265,10 +1874,45 @@ export class Store {
     }
     const token = await this.connectedToken(userId);
     if (!token) return { status: "disconnected" };
-    const anchor = await this.findSyncAnchor(userId, chat.jid);
+    const chatHash = this.jidHash(chat.jid);
+    let anchor: SyncAnchor | null = null;
+    let missingBeforeNote: string | null = null;
+    const explicitId = beforeMessageId?.trim();
+    if (explicitId) {
+      const entry = await this.messages.get(userId, chatHash, explicitId);
+      const decoded = entry ? this.decode(entry) : null;
+      if (entry && decoded) {
+        anchor = { waId: decoded.waId, fromMe: decoded.fromMe, sentAtMs: entry.sentAtMs, source: "cache" };
+      } else {
+        missingBeforeNote =
+          "O id informado em before_message_id não foi encontrado no cache da conversa; foi usada a âncora padrão.";
+      }
+    }
+    let reusedGapAnchor = false;
+    if (!anchor) {
+      const normalAnchor = await this.findSyncAnchor(userId, chat.jid);
+      const gap = this.getGapAnchor(userId, [chatHash]);
+      if (gap) {
+        const hasBetween = await this.hasRealContentBetween(
+          userId,
+          [chatHash, ...gap.chatHashes],
+          gap.oldBoundaryMs,
+          gap.anchor.sentAtMs,
+        );
+        if (hasBetween) {
+          this.clearGapAnchor(userId, gap);
+          anchor = normalAnchor;
+        } else {
+          anchor = { ...gap.anchor, source: gap.source };
+          reusedGapAnchor = true;
+        }
+      } else {
+        anchor = normalAnchor;
+      }
+    }
     if (!anchor) return { status: "no_anchor" };
     const safeCount = Math.min(200, Math.max(1, Math.trunc(count) || 50));
-    const request = this.registerOnDemandRequest(userId, chat.jid, null, true);
+    const request = this.registerOnDemandRequest(userId, chat.jid, null, true, anchor);
     try {
       await this.wuzapi.requestHistorySync(token, this.requestFor(chat.jid, anchor, safeCount));
     } catch {
@@ -1280,6 +1924,12 @@ export class Store {
     if (arrived) await this.withUserQueue(userId, async () => undefined);
     // Devolve tudo o que está vivo na conversa (inclusive o que foi trazido além da retenção).
     const messages = await this.listMessages(userId, chat.jid, this.config.messageCachePerChatCap + ON_DEMAND_EXTRA_CAP, false);
+    const gapDetected = request.gapDetected || reusedGapAnchor;
+    const notes: string[] = [];
+    if (missingBeforeNote) notes.push(missingBeforeNote);
+    const gapNote = request.gapNote ?? (reusedGapAnchor ? SYNC_GAP_REUSED_NOTE : undefined);
+    if (gapNote) notes.push(gapNote);
+    const note = notes.length > 0 ? notes.join(" ") : undefined;
     const result: ChatHistorySyncResult = {
       status: arrived ? "synced" : "pending",
       imported: request.imported,
@@ -1287,6 +1937,8 @@ export class Store {
       anchorSource: anchor.source,
       messages,
       retentionHours: normalizeRetentionHours(user.retention_hours),
+      ...(gapDetected ? { gapDetected: true } : {}),
+      ...(note ? { note } : {}),
     };
     // O pedido segue ativo até expirar (60s), para lotes ON_DEMAND que cheguem logo depois.
     return result;
@@ -1296,6 +1948,7 @@ export class Store {
     const parsed = parsePushNameEvent(event);
     if (!parsed) return;
     for (const jid of parsed.jids) {
+      this.identity.rememberName(userId, jid, parsed.name, NAME_RANK_PUSH_AGENDA);
       const existing = await this.getChat(userId, jid);
       if (!existing || existing.is_group) continue;
       await this.upsertChat(userId, { jid, isGroup: false, name: parsed.name });
@@ -1319,7 +1972,288 @@ export class Store {
   async cachedPreview(userId: string, jid: string): Promise<string | null> {
     const entries = await this.messages.listChat(userId, this.jidHash(jid), 1);
     const message = entries[0] ? this.decode(entries[0]) : null;
-    return message?.text ?? null;
+    if (!message) return null;
+    return presentLegacy(message).text || null;
+  }
+
+  private connectedTokenFor(account: AccountRow | null): string | null {
+    if (!account || account.status !== "connected") return null;
+    try {
+      return this.accountToken(account);
+    } catch {
+      return null;
+    }
+  }
+
+  private async ensureIdentityContacts(userId: string, token: string): Promise<void> {
+    const key = `identity:contacts:${userId}`;
+    const inFlight = this.identityInFlight.get(key);
+    if (inFlight) return inFlight;
+    const now = Date.now();
+    const last = this.identityContactsSyncedAt.get(userId);
+    if (last !== undefined && now - last < CONTACT_NAMES_TTL_MS) return;
+    const retry = this.identityContactsRetryAt.get(userId);
+    if (retry !== undefined && now < retry) return;
+    const promise = (async () => {
+      try {
+        const contacts = await this.wuzapi.listContacts(token);
+        if (contacts.length === 0) {
+          this.identityContactsRetryAt.set(userId, Date.now() + IDENTITY_RETRY_MS);
+          return;
+        }
+        for (const contact of contacts) {
+          const jid = normalizeChatJid(contact.jid);
+          if (!jid) continue;
+          const rank = contact.source === "push" ? NAME_RANK_PUSH_AGENDA : NAME_RANK_AGENDA;
+          this.identity.rememberName(userId, jid, contact.name, rank);
+        }
+        this.identityContactsSyncedAt.set(userId, Date.now());
+        this.identityContactsRetryAt.delete(userId);
+      } catch {
+        this.identityContactsRetryAt.set(userId, Date.now() + IDENTITY_RETRY_MS);
+      } finally {
+        this.identityInFlight.delete(key);
+      }
+    })();
+    this.identityInFlight.set(key, promise);
+    return promise;
+  }
+
+  private async ensureOwnerLid(userId: string, token: string, phone: string): Promise<void> {
+    const key = `identity:owner:${userId}`;
+    const inFlight = this.identityInFlight.get(key);
+    if (inFlight) return inFlight;
+    if (!this.identity.shouldFetchOwnerLid(userId, Date.now())) return;
+    const promise = (async () => {
+      try {
+        const lid = await this.wuzapi.getLidForPhone(token, phone);
+        if (lid) this.identity.rememberOwnerLid(userId, phone, lid, Date.now());
+        else this.identity.markOwnerLidNegative(userId, Date.now());
+      } catch {
+        this.identity.markOwnerLidNegative(userId, Date.now());
+      } finally {
+        this.identityInFlight.delete(key);
+      }
+    })();
+    this.identityInFlight.set(key, promise);
+    return promise;
+  }
+
+  private async ensureGroupIdentity(userId: string, token: string, groupJid: string): Promise<void> {
+    const key = `identity:group:${userId}:${groupJid}`;
+    const inFlight = this.identityInFlight.get(key);
+    if (inFlight) return inFlight;
+    const now = Date.now();
+    if (this.identity.isGroupFresh(userId, groupJid, now, GROUP_PARTICIPANT_TTL_MS)) return;
+    const failKey = `${userId}|${groupJid}`;
+    const failedAt = this.identityGroupInfoFailedAt.get(failKey);
+    if (failedAt !== undefined && now - failedAt < IDENTITY_RETRY_MS) return;
+    const recent = (this.identityGroupInfoTimes.get(userId) ?? []).filter((t) => now - t < 60_000);
+    if (recent.length >= GROUP_INFO_IDENTITY_MAX_PER_MINUTE) {
+      this.identityGroupInfoTimes.set(userId, recent);
+      return;
+    }
+    recent.push(now);
+    this.identityGroupInfoTimes.set(userId, recent);
+    const promise = (async () => {
+      try {
+        const info = await this.wuzapi.getGroupInfo(token, groupJid);
+        if (!info) {
+          this.identityGroupInfoFailedAt.set(failKey, Date.now());
+          return;
+        }
+        this.identity.rememberGroup(userId, groupJid, info.participants, Date.now());
+        this.identityGroupInfoFailedAt.delete(failKey);
+      } catch {
+        this.identityGroupInfoFailedAt.set(failKey, Date.now());
+      } finally {
+        this.identityInFlight.delete(key);
+      }
+    })();
+    this.identityInFlight.set(key, promise);
+    return promise;
+  }
+
+  /**
+   * Busca GET /user/lid/<telefone> para telefones já conhecidos sem LID
+   * (dono primeiro, depois contatos/participantes/menções), no máximo
+   * IDENTITY_LID_MAX_PER_PASS por passagem, com cache negativo por telefone.
+   */
+  private async ensureKnownLids(userId: string, token: string, ownPhone: string | null): Promise<void> {
+    const key = `identity:lids:${userId}`;
+    const inFlight = this.identityInFlight.get(key);
+    if (inFlight) return inFlight;
+    const promise = (async () => {
+      try {
+        const now = Date.now();
+        let remaining = IDENTITY_LID_MAX_PER_PASS;
+        const ownerDigits = ownPhone ? ownPhone.replace(/\D/g, "") : null;
+        if (ownerDigits && remaining > 0 && this.identity.shouldFetchOwnerLid(userId, now)) {
+          remaining -= 1;
+          await this.ensureOwnerLid(userId, token, ownerDigits);
+        }
+        if (remaining <= 0) return;
+        const phones = this.identity.phonesNeedingLid(userId, now, LID_NEGATIVE_TTL_MS);
+        for (const phone of phones) {
+          if (remaining <= 0) break;
+          if (ownerDigits && phone === ownerDigits) continue;
+          if (!this.identity.shouldFetchKnownLid(userId, phone, now, LID_NEGATIVE_TTL_MS)) continue;
+          remaining -= 1;
+          try {
+            const lid = await this.wuzapi.getLidForPhone(token, phone);
+            if (lid) this.identity.rememberKnownLid(userId, phone, lid, Date.now());
+            else this.identity.markKnownLidNegative(userId, phone, Date.now());
+          } catch {
+            this.identity.markKnownLidNegative(userId, phone, Date.now());
+          }
+        }
+      } finally {
+        this.identityInFlight.delete(key);
+      }
+    })();
+    this.identityInFlight.set(key, promise);
+    return promise;
+  }
+
+  /**
+   * Resolve diretório de identidade sob demanda, com TTL e limites por conta.
+   * Contatos e /group/info compartilham os timestamps de throttling; falha de
+   * API é engolida e a apresentação cai no fallback, sem logar JIDs/nomes.
+   */
+  private async ensureIdentity(
+    userId: string,
+    token: string,
+    groupJid: string | null,
+    account?: AccountRow | null,
+  ): Promise<void> {
+    this.identity.pruneInactive(Date.now(), IDENTITY_TTL_MS);
+    const ownPhone = (account ? this.accountPhone(account) : null) ?? this.identity.ownerPhone(userId);
+    if (ownPhone) this.identity.rememberOwnerPhone(userId, ownPhone);
+    await this.ensureIdentityContacts(userId, token);
+    if (groupJid && isGroupJid(groupJid)) await this.ensureGroupIdentity(userId, token, groupJid);
+    await this.ensureKnownLids(userId, token, ownPhone);
+  }
+
+  private async identityChatNames(userId: string): Promise<Map<string, string>> {
+    const names = new Map<string, string>();
+    for (const chat of await this.listIndividualChats(userId)) {
+      const name = sanitizeIdentityName(stripSelfSuffix(chat.name));
+      if (!name) continue;
+      const jid = normalizeChatJid(chat.jid);
+      names.set(jid, name);
+      const phone = phoneFromJid(jid);
+      if (phone) names.set(phone, name);
+    }
+    return names;
+  }
+
+  private async presentationContext(userId: string, account: AccountRow | null): Promise<{
+    chatNames: Map<string, string>;
+    ownerPhone: string | null;
+    ownerLid: string | null;
+  }> {
+    this.identity.pruneInactive(Date.now(), IDENTITY_TTL_MS);
+    const ownerPhone = (account ? this.accountPhone(account) : null) ?? this.identity.ownerPhone(userId);
+    if (ownerPhone) this.identity.rememberOwnerPhone(userId, ownerPhone);
+    return {
+      chatNames: await this.identityChatNames(userId),
+      ownerPhone,
+      ownerLid: this.identity.ownerLid(userId),
+    };
+  }
+
+  private presentMessage(
+    userId: string,
+    chat: ChatRow,
+    message: CachedMessage,
+    ctx: { chatNames: Map<string, string>; ownerPhone: string | null; ownerLid: string | null },
+    audioOutcome?: { text: string; readable: boolean } | null,
+  ): Record<string, unknown> {
+    const legacy = presentLegacy(message);
+    const kind = legacy.kind;
+    let text = legacy.text;
+    let readable = legacy.readable;
+    let unsupported = legacy.unsupported;
+
+    if (kind === "audio" && audioOutcome) {
+      text = audioOutcome.text;
+      readable = audioOutcome.readable;
+      unsupported = false;
+    }
+
+    if (kind === "poll" && message.pollVotes) {
+      const entries = Object.entries(message.pollVotes);
+      if (entries.length > 0 && !text.includes(" — votos: ")) {
+        const rendered = entries.map(([voterJid, options]) => {
+          const voter = this.identity.labelFor(userId, voterJid, null, null, ctx.chatNames);
+          return `${voter}: ${options.join(", ")}`;
+        });
+        text += ` — votos: ${rendered.join("; ")}`;
+      }
+    }
+
+    const mentionResult = this.identity.applyMentions(userId, {
+      text,
+      mentionJids: message.mentionJids ?? [],
+      groupMentionLabels: message.groupMentionLabels ?? [],
+      mentionAllHint: message.mentionAllHint === true,
+      groupJid: chat.is_group ? chat.jid : null,
+      ownerPhone: ctx.ownerPhone,
+      ownerLid: ctx.ownerLid,
+      chatNames: ctx.chatNames,
+    });
+    text = mentionResult.text;
+
+    const meSender = (message.senderJid ?? "").trim() === "me";
+    let senderJid = meSender ? "" : normalizeChatJid(message.senderJid || "");
+    if (!senderJid && !message.fromMe) senderJid = chat.jid;
+    const from = message.fromMe
+      ? "Você"
+      : this.identity.labelFor(
+          userId,
+          senderJid || message.senderJid,
+          message.senderAltJid ?? null,
+          message.senderName,
+          ctx.chatNames,
+        );
+    const includeFromId =
+      !meSender &&
+      Boolean(senderJid) &&
+      (chat.is_group || from !== senderJid);
+    const includeMentions = chat.is_group || mentionResult.mentions.length > 0;
+
+    const out: Record<string, unknown> = {
+      id: message.waId,
+      chat_id: chat.jid,
+      from,
+      ...(includeFromId ? { from_id: senderJid } : {}),
+      from_me: message.fromMe,
+      kind,
+      text,
+      sent_at: message.sentAt,
+      ...(includeMentions ? { mentions: mentionResult.mentions } : {}),
+      ...(mentionResult.mentionIds.length > 0 ? { mention_ids: mentionResult.mentionIds } : {}),
+      mentions_me: mentionResult.mentionsMe,
+      mentions_all: mentionResult.mentionsAll,
+      readable,
+      unsupported,
+    };
+    if (MEDIA_KINDS.has(kind) && text !== "[mensagem apagada]") {
+      out.media_available = isDownloadableMedia(message.media);
+      out.media_hint = "use get_media com chat_id e message_id para ver/transcrever";
+    }
+    return out;
+  }
+
+  private messageNeedsPresentation(message: CachedMessage): boolean {
+    if (message.text.includes("@")) return true;
+    if (message.mentionJids && message.mentionJids.length > 0) return true;
+    if (message.groupMentionLabels && message.groupMentionLabels.length > 0) return true;
+    if (message.pollVotes && Object.keys(message.pollVotes).length > 0) return true;
+    if (message.kind === "unsupported" || message.kind === "other") return true;
+    if (["image", "video", "document", "sticker", "audio"].includes(message.kind)) return true;
+    if (message.text.startsWith("[")) return true;
+    return false;
   }
 
   async listMessages(userId: string, chatJid: string, limit: number, transcribeAudio: boolean): Promise<Array<Record<string, unknown>>> {
@@ -1328,61 +2262,167 @@ export class Store {
     if (!user || !chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
       throw new Error("Chat bloqueado ou inexistente.");
     }
-    const entries = await this.messages.listChat(userId, this.jidHash(chatJid), limit);
     const account = await this.getAccount(userId);
+    const token = this.connectedTokenFor(account);
+    if (token) await this.ensureIdentity(userId, token, chat.is_group ? chat.jid : null, account);
+    const ctx = await this.presentationContext(userId, account);
+    const entries = await this.messages.listChat(userId, this.jidHash(chatJid), limit);
     const out: Array<Record<string, unknown>> = [];
     for (const entry of entries.reverse()) {
       const message = this.decode(entry);
       if (!message) continue;
-      let text = message.text;
-      if (transcribeAudio && message.kind === "audio" && message.media && account) {
-        text = await this.transcribeMessage(account, message.media);
+      let audioOutcome: { text: string; readable: boolean } | null = null;
+      if (
+        transcribeAudio &&
+        message.kind === "audio" &&
+        message.media &&
+        account &&
+        message.text !== "[mensagem apagada]"
+      ) {
+        audioOutcome = await this.transcribeMessage(account, message.media);
       }
-      out.push({
-        id: message.waId,
-        chat_id: chatJid,
-        from: message.senderName || message.senderJid,
-        from_me: message.fromMe,
-        kind: message.kind,
-        text,
-        sent_at: message.sentAt,
-      });
+      out.push(this.presentMessage(userId, chat, message, ctx, audioOutcome));
     }
     return out;
   }
 
-  private async transcribeMessage(account: AccountRow, media: MediaDescriptor): Promise<string> {
+  private async transcribeMessage(
+    account: AccountRow,
+    media: MediaDescriptor,
+  ): Promise<{ text: string; readable: boolean }> {
+    if (
+      (media.seconds !== undefined && media.seconds > MEDIA_LIMITS.audioSeconds) ||
+      (media.fileLength !== undefined && media.fileLength > MEDIA_LIMITS.audioBytes)
+    ) {
+      return { text: "[áudio — passa do limite de transcrição]", readable: false };
+    }
+    const release = tryAcquireMediaSlot();
+    if (!release) {
+      return { text: "[áudio — o servidor está ocupado para transcrever]", readable: false };
+    }
     let audio: Buffer | null = null;
     try {
-      audio = await this.wuzapi.downloadAudio(this.accountToken(account), media);
-      const transcript = await transcribeAndDiscard(audio, media.mimetype || "audio/ogg", this.transcriber);
-      audio = null;
-      return transcript ? `[áudio] ${transcript}` : "[áudio sem transcrição]";
-    } catch {
-      if (audio) audio.fill(0);
-      return "[áudio indisponível]";
+      try {
+        audio = await this.wuzapi.downloadAudio(this.accountToken(account), media);
+      } catch {
+        return { text: "[áudio — transcrição indisponível]", readable: false };
+      }
+      if (audio.length > MEDIA_LIMITS.audioBytes) {
+        return { text: "[áudio — passa do limite de transcrição]", readable: false };
+      }
+      try {
+        const transcript = await transcribeAndDiscard(audio, media.mimetype || "audio/ogg", this.transcriber);
+        if (transcript) return { text: `[áudio] ${transcript}`, readable: true };
+        return { text: "[áudio — o Zapiro não conseguiu transcrever]", readable: false };
+      } catch {
+        return { text: "[áudio — o Zapiro não conseguiu transcrever]", readable: false };
+      }
+    } finally {
+      audio?.fill(0);
+      release();
+    }
+  }
+
+  async loadMediaMessage(
+    userId: string,
+    chatJid: string,
+    messageId: string,
+  ): Promise<{ account: AccountRow; chat: ChatRow; message: CachedMessage }> {
+    const user = await this.getUser(userId);
+    const chat = user ? await this.getChat(userId, chatJid) : null;
+    if (
+      !user ||
+      !chat ||
+      !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })
+    ) {
+      throw new MediaAccessError("Chat bloqueado ou inexistente.", "chat_blocked_or_missing");
+    }
+    const entry = await this.messages.get(userId, this.jidHash(chat.jid), messageId);
+    const message = entry ? this.decode(entry) : null;
+    if (!entry || !message) {
+      throw new MediaAccessError(
+        "Esta mensagem não está mais no cache. Ela pode ter expirado pela retenção ou ainda não ter sido sincronizada.",
+        "message_not_cached",
+      );
+    }
+    const presented = presentLegacy(message);
+    if (message.text === "[mensagem apagada]" || presented.text === "[mensagem apagada]") {
+      throw new MediaAccessError("Esta mensagem foi apagada e a mídia não pode mais ser baixada.", "message_revoked");
+    }
+    if (!MEDIA_KINDS.has(presented.kind)) {
+      throw new MediaAccessError(
+        "Esta mensagem não é uma mídia (imagem, vídeo, áudio, documento ou figurinha).",
+        "not_media",
+      );
+    }
+    if (!isDownloadableMedia(message.media)) {
+      throw new MediaAccessError(
+        "Esta mídia foi recebida antes da atualização e não pode ser baixada; peça para reenviar ou sincronize novamente.",
+        "media_metadata_missing",
+      );
+    }
+    const account = await this.getAccount(userId);
+    if (!account || account.status !== "connected") {
+      throw new MediaAccessError("WhatsApp desconectado.", "whatsapp_disconnected");
+    }
+    return { account, chat, message };
+  }
+
+  async analyzeChatMedia(
+    userId: string,
+    chatJid: string,
+    messageId: string,
+    options: { language?: string } = {},
+  ): Promise<MediaAnalysis> {
+    const language = options.language?.trim();
+    if (language && !LANGUAGE_RE.test(language)) {
+      throw new Error("Idioma inválido. Use um código como pt ou auto.");
+    }
+    const { account, chat, message } = await this.loadMediaMessage(userId, chatJid, messageId);
+    const release = tryAcquireMediaSlot();
+    if (!release) throw new Error(MEDIA_BUSY_MESSAGE);
+    try {
+      return await analyzeMedia({
+        config: this.config,
+        wuzapi: this.wuzapi,
+        transcriber: this.transcriber,
+        token: this.accountToken(account),
+        chatJid: chat.jid,
+        message,
+        language: language || undefined,
+      });
+    } finally {
+      release();
     }
   }
 
   async searchMessages(userId: string, query: string, limit: number): Promise<Array<Record<string, unknown>>> {
+    const account = await this.getAccount(userId);
+    const token = this.connectedTokenFor(account);
+    if (token) await this.ensureIdentity(userId, token, null, account);
     const chats = await this.readableChats(userId);
-    const allowed = new Map(chats.map((chat) => [this.jidHash(chat.jid), chat.jid]));
+    const allowed = new Map(chats.map((chat) => [this.jidHash(chat.jid), chat]));
+    const ctx = await this.presentationContext(userId, account);
     // Varre todo o cache vivo da conta: após o HistorySync, 24h de várias conversas passam de 500 mensagens.
-    const entries = await this.messages.listUser(userId, 100_000);
+    const entries = await this.messages.listUser(userId, limit > 100_000 ? limit : 100_000);
     const needle = query.trim().toLowerCase();
     const hits: Array<Record<string, unknown>> = [];
     for (const entry of entries) {
-      const chatJid = allowed.get(entry.chatHash);
-      if (!chatJid) continue;
+      const chat = allowed.get(entry.chatHash);
+      if (!chat) continue;
       const message = this.decode(entry);
-      if (!message || !message.text.toLowerCase().includes(needle)) continue;
-      hits.push({
-        chat_id: chatJid,
-        id: message.waId,
-        from: message.senderName,
-        text: message.text,
-        sent_at: message.sentAt,
-      });
+      if (!message) continue;
+      const rawMatch = message.text.toLowerCase().includes(needle);
+      if (!rawMatch && !this.messageNeedsPresentation(message)) continue;
+      const presented = this.presentMessage(userId, chat, message, ctx, null);
+      const presentedText = String(presented.text ?? "").toLowerCase();
+      const mentions = Array.isArray(presented.mentions)
+        ? presented.mentions.map((value) => String(value).toLowerCase())
+        : [];
+      const presentedMatch =
+        presentedText.includes(needle) || mentions.some((mention) => mention.includes(needle));
+      if (!rawMatch && !presentedMatch) continue;
+      hits.push({ ...presented, chat_id: chat.jid });
       if (hits.length >= limit) break;
     }
     return hits;
@@ -1489,7 +2529,7 @@ export class Store {
     try {
       const counts = await this.db.query<{ queries: string | number; sent: string | number; total: string | number }>(
         `SELECT
-           COUNT(*) FILTER (WHERE created_at >= $2 AND tool_name IN ('list_chats', 'get_messages', 'search_messages', 'sync_chat_history')) AS queries,
+           COUNT(*) FILTER (WHERE created_at >= $2 AND tool_name IN ('list_chats', 'get_messages', 'search_messages', 'sync_chat_history', 'get_media')) AS queries,
            COUNT(*) FILTER (WHERE created_at >= $2 AND tool_name = 'send_message' AND outcome = 'ok') AS sent,
            COUNT(*) FILTER (WHERE created_at >= $2) AS total
          FROM mcp_call_log
@@ -1653,6 +2693,7 @@ export class Store {
       this.groupInfoAttemptedAt.set(userId + "|" + chat.jid, now);
       const info = await this.wuzapi.getGroupInfo(token, chat.jid);
       if (!info) continue;
+      this.identity.rememberGroup(userId, chat.jid, info.participants, Date.now());
       let name = sanitizeChatName(info.name);
       if (!name) {
         // Grupo sem assunto: o WhatsApp mostra os nomes dos participantes. Faz o mesmo,
@@ -1699,7 +2740,7 @@ export class Store {
       if (age < CONTACT_NAMES_RETRY_MS) return;
       if (age < CONTACT_NAMES_TTL_MS && !(await this.hasUnnamedIndividuals(userId))) return;
     }
-    let contacts: Array<{ jid: string; name: string }>;
+    let contacts: Array<{ jid: string; name: string; source?: "agenda" | "push" }>;
     try {
       contacts = await this.wuzapi.listContacts(token);
     } catch {
@@ -1709,6 +2750,7 @@ export class Store {
 
     const chats = await this.listIndividualChats(userId);
     const ownPhone = this.accountPhone(account);
+    if (ownPhone) this.identity.rememberOwnerPhone(userId, ownPhone);
     const ownerPhoneJid = ownPhone ? normalizeChatJid(`${ownPhone}@s.whatsapp.net`) : null;
     const byJid = new Map<string, string>();
 
@@ -1718,6 +2760,12 @@ export class Store {
         const name = sanitizeChatName(contact.name);
         if (normalized && name) {
           byJid.set(normalized, name);
+          this.identity.rememberName(
+            userId,
+            normalized,
+            name,
+            contact.source === "push" ? NAME_RANK_PUSH_AGENDA : NAME_RANK_AGENDA,
+          );
         }
       }
 
@@ -1752,6 +2800,7 @@ export class Store {
     if (!ownPhone) return;
     const ownLid = await this.wuzapi.getLidForPhone(token, ownPhone);
     if (!ownLid) return;
+    this.identity.rememberOwnerLid(userId, ownPhone, ownLid, Date.now());
     const normalizedOwnLid = normalizeChatJid(ownLid);
     const lidChat = chats.find((chat) => isLidJid(chat.jid) && normalizeChatJid(chat.jid) === normalizedOwnLid);
     if (!lidChat) return;
@@ -1940,6 +2989,16 @@ export const GROUP_INFO_RETRY_MS = 6 * 60 * 60 * 1000;
 export const GROUP_INFO_MAX_PER_SYNC = 5;
 export const CONTACT_NAMES_TTL_MS = 10 * 60 * 1000;
 export const CONTACT_NAMES_RETRY_MS = 60 * 1000;
+/** TTL do diretório de identidade em memória temporária do processo. */
+export const IDENTITY_TTL_MS = 15 * 60 * 1000;
+/** Espera após falha de rede na resolução de identidade antes de tentar de novo. */
+export const IDENTITY_RETRY_MS = 60 * 1000;
+/** TTL dos participantes de grupo aprendidos via /group/info. */
+export const GROUP_PARTICIPANT_TTL_MS = 20 * 60 * 1000;
+/** Máximo de GET /group/info por usuário por minuto para identidade. */
+export const GROUP_INFO_IDENTITY_MAX_PER_MINUTE = 6;
+/** Máximo de GET /user/lid por passagem de resolução (dono primeiro). */
+export const IDENTITY_LID_MAX_PER_PASS = 5;
 
 /**
  * Rótulo de grupo sem assunto a partir dos participantes, como o WhatsApp faz:

@@ -1,4 +1,4 @@
-import type { HistorySyncRequest, MediaDescriptor, WuzapiClient, WuzContact, WuzConversation, WuzGroup, WuzGroupInfo } from "../src/wuzapi.js";
+import type { HistorySyncRequest, MediaDescriptor, MediaKind, WuzapiClient, WuzContact, WuzConversation, WuzGroup, WuzGroupInfo } from "../src/wuzapi.js";
 
 export class FakeWuzapi implements WuzapiClient {
   users = new Map<string, { id: string; token: string }>();
@@ -9,6 +9,8 @@ export class FakeWuzapi implements WuzapiClient {
   sent: Array<{ phone: string; body: string }> = [];
   downloads = 0;
   lastAudio: Buffer | null = null;
+  mediaByKind = new Map<MediaKind, Buffer>();
+  lastDownload: { kind: MediaKind; media: MediaDescriptor } | null = null;
   loggedOut = false;
   deleted: string[] = [];
   conversationsList: WuzConversation[] = [];
@@ -93,9 +95,14 @@ export class FakeWuzapi implements WuzapiClient {
     this.sent.push({ phone: input.phone, body: input.body });
     return { id: `out-${this.sent.length}` };
   }
-  async downloadAudio(_token: string, _media: MediaDescriptor): Promise<Buffer> {
+  async downloadMedia(_token: string, kind: MediaKind, media: MediaDescriptor): Promise<Buffer> {
     this.downloads += 1;
-    this.lastAudio = Buffer.from(this.audioBytes);
-    return this.lastAudio;
+    this.lastDownload = { kind, media };
+    const bytes = this.mediaByKind.get(kind) ?? (kind === "audio" ? this.audioBytes : Buffer.from("fake-media"));
+    this.lastAudio = Buffer.from(bytes);
+    return kind === "audio" ? this.lastAudio : Buffer.from(bytes);
+  }
+  async downloadAudio(token: string, media: MediaDescriptor): Promise<Buffer> {
+    return this.downloadMedia(token, "audio", media);
   }
 }

@@ -146,8 +146,8 @@ describe("grupo sem assunto", () => {
       jid: UNNAMED_GROUP,
       name: "",
       participants: [
-        { phoneJid: "5511900000002@s.whatsapp.net", displayName: null },
-        { phoneJid: "5511900000001@s.whatsapp.net", displayName: null },
+        { phoneJid: "5511900000002@s.whatsapp.net", lidJid: "200000000000001@lid", displayName: null },
+        { phoneJid: "5511900000001@s.whatsapp.net", lidJid: "200000000000002@lid", displayName: null },
       ],
     });
     expect(parseGroupInfo(null)).toBeNull();

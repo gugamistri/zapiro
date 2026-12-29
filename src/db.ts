@@ -52,7 +52,7 @@ export interface MigrateOptions {
 
 /**
  * Migração idempotente. Além do schema, converte bancos antigos:
- * - apaga a tabela `messages` e `chats.preview_enc`/`message_count` (mensagens agora só no cache em RAM);
+ * - apaga a tabela `messages` e `chats.preview_enc`/`message_count` (mensagens agora só no cache em memória);
  * - troca `wa_accounts.phone`/`jid` por `phone_hash` + `phone_enc`;
  * - troca `chats.jid` por `jid_hash` + `jid_enc` (preservando permissões);
  * - troca `send_log.chat_jid` por `jid_hash`;
@@ -71,7 +71,7 @@ export async function migrate(db: Db, options: MigrateOptions = {}): Promise<voi
   await db.exec("ALTER TABLE users ALTER COLUMN permission_mode SET DEFAULT 'except_blocked'");
   await db.exec("ALTER TABLE chats ALTER COLUMN permission SET DEFAULT 'read'");
 
-  // Mensagens deixam de existir no Postgres (passam para o cache efêmero em RAM).
+  // Mensagens deixam de existir no Postgres (passam para o cache efêmero em memória).
   await db.exec("DROP TABLE IF EXISTS messages");
   await db.exec("ALTER TABLE chats DROP COLUMN IF EXISTS preview_enc");
   await db.exec("ALTER TABLE chats DROP COLUMN IF EXISTS message_count");
