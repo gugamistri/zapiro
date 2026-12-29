@@ -29,6 +29,8 @@ export interface AppConfig {
   transcribeModel: string;
   /** Padrão "pt". "auto" = não enviar language. */
   transcribeLanguage: string;
+  /** Máximo de segundos de áudio enviados ao Whisper numa chamada. Padrão 75. */
+  transcribeMaxSeconds?: number;
   retentionDefaultHours: RetentionHours;
   messageCachePerChatCap: number;
   sendWindowHours: number;
@@ -58,6 +60,12 @@ function parseKey(raw: string | undefined, nodeEnv: string): Buffer {
 function optionalUrl(raw: string | undefined): string | null {
   const value = raw?.trim().replace(/\/$/, "") ?? "";
   return value.length > 0 ? value : null;
+}
+
+function parseTranscribeMaxSeconds(raw: string | undefined): number {
+  const parsed = Number(raw ?? "75");
+  if (!Number.isFinite(parsed) || parsed < 15) return 75;
+  return Math.min(600, Math.floor(parsed));
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -95,6 +103,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     transcribeUrl: optionalUrl(env.TRANSCRIBE_URL),
     transcribeModel: env.TRANSCRIBE_MODEL?.trim() || "Systran/faster-whisper-small",
     transcribeLanguage: env.TRANSCRIBE_LANGUAGE?.trim() || "pt",
+    transcribeMaxSeconds: parseTranscribeMaxSeconds(env.TRANSCRIBE_MAX_SECONDS),
     retentionDefaultHours,
     messageCachePerChatCap,
     sendWindowHours: Number(env.SEND_WINDOW_HOURS ?? "24"),

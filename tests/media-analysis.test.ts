@@ -1154,6 +1154,7 @@ describe("get_media: erros, limites, concorrência e permissão", () => {
     const user = await seedConnected(store);
     wuz.mediaByKind.set("image", TINY_JPEG);
     await ingestLiveImage(store, user.id, "img-slot");
+    process.env.MEDIA_QUEUE_WAIT_MS = "150";
     const release1 = tryAcquireMediaSlot();
     const release2 = tryAcquireMediaSlot();
     expect(release1).toBeTruthy();
@@ -1162,6 +1163,7 @@ describe("get_media: erros, limites, concorrência e permissão", () => {
       "O servidor está ocupado processando outra mídia. Tente de novo em instantes.",
     );
     expect(wuz.downloads).toBe(0);
+    delete process.env.MEDIA_QUEUE_WAIT_MS;
     release1!();
     release2!();
     const analysis = await store.analyzeChatMedia(user.id, LIA, "img-slot", {});

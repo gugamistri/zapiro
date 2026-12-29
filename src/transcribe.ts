@@ -3,6 +3,8 @@ import type { AppConfig } from "./config.js";
 export interface TranscribeOptions {
   /** Sobrescreve config.transcribeLanguage nesta chamada. "auto" omite o campo. */
   language?: string;
+  /** Timeout da requisição. Padrão 120 s. */
+  timeoutMs?: number;
 }
 
 export type Transcriber = (
@@ -42,7 +44,7 @@ export async function transcribeLocal(
   const response = await fetch(`${config.transcribeUrl}/v1/audio/transcriptions`, {
     method: "POST",
     body: form,
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(options.timeoutMs ?? 120_000),
   });
   if (!response.ok) throw new Error(`Transcrição local falhou: ${response.status}`);
   const json = (await response.json()) as { text?: string };
@@ -64,7 +66,7 @@ export function createTranscriber(config: AppConfig, override?: Transcriber): Tr
           "Content-Type": mimeType || "audio/ogg",
         },
         body: new Uint8Array(audio),
-        signal: AbortSignal.timeout(120_000),
+        signal: AbortSignal.timeout(options?.timeoutMs ?? 120_000),
       });
       if (!response.ok) throw new Error(`Deepgram falhou: ${response.status}`);
       const json = (await response.json()) as {
@@ -83,7 +85,7 @@ export function createTranscriber(config: AppConfig, override?: Transcriber): Tr
         method: "POST",
         headers: { Authorization: `Bearer ${config.openaiApiKey}` },
         body: form,
-        signal: AbortSignal.timeout(120_000),
+        signal: AbortSignal.timeout(options?.timeoutMs ?? 120_000),
       });
       if (!response.ok) throw new Error(`OpenAI falhou: ${response.status}`);
       const json = (await response.json()) as { text?: string };
