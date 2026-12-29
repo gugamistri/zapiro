@@ -3,6 +3,16 @@ import type { AppConfig, ChatPermission, PermissionMode, RetentionHours } from "
 import { decryptText, encryptText, keyedHash, opaqueId, randomId, sha256Hex } from "./crypto.js";
 import type { Db } from "./db.js";
 import {
+  FEEDBACK_MAX_PER_DAY,
+  FEEDBACK_MAX_PER_HOUR,
+  feedbackError,
+  parseFeedbackSentiment,
+  sanitizeFeedbackText,
+  validateFeedbackText,
+  type FeedbackResult,
+  type FeedbackSource,
+} from "./feedback.js";
+import {
   parseHistorySyncEvent,
   parseMessageEvent,
   parsePushNameEvent,
@@ -315,6 +325,7 @@ export function sanitizeChatName(value: string | null | undefined): string | nul
 }
 
 export class Store {
+  private readonly feedbackLocks = new Map<string, Promise<void>>();
   readonly messages: MessageCache;
 
   constructor(
@@ -2940,6 +2951,74 @@ export class Store {
       [userId],
     );
     return result.rows.length > 0;
+  }
+
+  /**
+   * Grava um feedback com as travas anti-spam por usuário (compartilhadas entre painel e MCP):
+   * no máximo 5 por hora e 20 por dia, e recusa texto idêntico do mesmo usuário nas últimas 24h.
+   * A linha do usuário é travada (FOR UPDATE) para que envios simultâneos não furem os limites.
+   * O e-mail gravado é o da conta no momento do envio.
+   */
+  async submitFeedback(input: {
+    userId: string;
+    text: unknown;
+    sentiment?: unknown;
+    source: FeedbackSource;
+    clientName?: string | null;
+  }): Promise<FeedbackResult> {
+    // Serializa por usuário dentro do processo (o banco de teste em processo único
+    // compartilha uma conexão); entre processos, o FOR UPDATE abaixo serializa.
+    const previous = this.feedbackLocks.get(input.userId) ?? Promise.resolve();
+    let release: () => void = () => undefined;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    const chained = previous.then(() => current);
+    this.feedbackLocks.set(input.userId, chained);
+    await previous;
+    try {
+      return await this.submitFeedbackLocked(input);
+    } finally {
+      release();
+      if (this.feedbackLocks.get(input.userId) === chained) this.feedbackLocks.delete(input.userId);
+    }
+  }
+
+  private async submitFeedbackLocked(input: {
+    userId: string;
+    text: unknown;
+    sentiment?: unknown;
+    source: FeedbackSource;
+    clientName?: string | null;
+  }): Promise<FeedbackResult> {
+    const text = sanitizeFeedbackText(input.text);
+    const invalid = validateFeedbackText(text);
+    if (invalid) return feedbackError(invalid);
+    const sentiment = parseFeedbackSentiment(input.sentiment);
+    if (!sentiment.ok) return feedbackError("invalid_sentiment");
+    const clientName = input.clientName ? input.clientName.trim().slice(0, 120) || null : null;
+    return this.db.transaction(async (tx) => {
+      const user = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1 FOR UPDATE", [input.userId]);
+      const email = user.rows[0]?.email;
+      if (!email) throw new Error("Usuário do feedback não encontrado");
+      const counts = await tx.query<{ last_hour: string | number; last_day: string | number; duplicate: string | number }>(
+        `SELECT
+           COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour') AS last_hour,
+           COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours') AS last_day,
+           COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours' AND text = $2) AS duplicate
+         FROM feedback WHERE user_id = $1`,
+        [input.userId, text],
+      );
+      const row = counts.rows[0];
+      if (Number(row?.last_day ?? 0) >= FEEDBACK_MAX_PER_DAY) return feedbackError("rate_limited_day");
+      if (Number(row?.last_hour ?? 0) >= FEEDBACK_MAX_PER_HOUR) return feedbackError("rate_limited_hour");
+      if (Number(row?.duplicate ?? 0) > 0) return feedbackError("duplicate");
+      const id = randomId();
+      await tx.query(
+        `INSERT INTO feedback (id, user_id, email, text, sentiment, source, client_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [id, input.userId, email, text, sentiment.value, input.source, input.source === "mcp" ? clientName : null],
+      );
+      return { ok: true, id };
+    });
   }
 }
 

@@ -108,3 +108,18 @@ CREATE TABLE IF NOT EXISTS mcp_call_log (
 CREATE INDEX IF NOT EXISTS mcp_call_log_created_idx ON mcp_call_log (created_at DESC);
 CREATE INDEX IF NOT EXISTS mcp_call_log_user_created_idx ON mcp_call_log (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS mcp_call_log_tool_created_idx ON mcp_call_log (tool_name, created_at DESC);
+
+-- Feedback enviado pelo usuário (painel) ou pelo assistente (tool send_feedback):
+-- só e-mail da conta, texto curto e metadados de origem. Nunca conteúdo de conversas.
+CREATE TABLE IF NOT EXISTS feedback (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  text TEXT NOT NULL,
+  sentiment TEXT,
+  source TEXT NOT NULL,
+  client_name TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS feedback_user_created_idx ON feedback (user_id, created_at);

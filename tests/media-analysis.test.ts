@@ -1229,7 +1229,8 @@ describe("privacidade e landing para transcrição local", () => {
     expect(security).toContain("Mídia e áudios");
     expect(security).toContain("tool <code>get_media</code>");
     expect(security).toContain("Whisper local deste servidor");
-    expect(security).toContain("Apenas 6 tools");
+    expect(security).toContain("São 7 tools");
+    expect(security).toContain("<code>send_feedback</code>");
     expect(security).not.toMatch(/\bRAM\b/);
 
     const externalConfig: AppConfig = { ...localConfig, transcribeUrl: null, transcribeProvider: "deepgram" };

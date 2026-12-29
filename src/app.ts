@@ -224,6 +224,7 @@ function isCsrfProtected(req: Request): boolean {
     path.startsWith("/settings/") ||
     path === "/agents/revoke" ||
     path === "/wipe" ||
+    path === "/feedback" ||
     path === "/oauth/authorize" ||
     path === "/api/chats/sync"
   );
@@ -619,6 +620,7 @@ export function createApp(deps: AppDeps): Express {
             : "qr";
       res.type("html").send(pairingPage({
         email: user.email,
+        noticeCode: req.query.notice ? String(req.query.notice) : undefined,
         qr,
         code: account?.pairing_code ?? null,
         phone: accountPhone,
@@ -1071,6 +1073,21 @@ export function createApp(deps: AppDeps): Express {
     const clientId = String(req.body.client_id ?? "");
     if (clientId) await store.revokeAgent(user.id, clientId);
     res.redirect("/?tab=agentes&notice=agent_revoked");
+  });
+
+  app.post("/feedback", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const from = req.body?.from === "pairing" ? "pairing" : "panel";
+    const back = (notice: string) => (from === "pairing" ? `/?notice=${notice}#feedback-text-pairing` : `/?notice=${notice}`);
+    let notice: string;
+    try {
+      const result = await store.submitFeedback({ userId: user.id, text: req.body?.text, source: "panel" });
+      notice = result.ok ? "feedback_sent" : `feedback_${result.code}`;
+    } catch {
+      notice = "feedback_failed";
+    }
+    res.redirect(back(notice));
   });
 
   app.post("/wipe", async (req, res) => {
