@@ -40,7 +40,11 @@ import {
   MEDIA_KINDS,
   MEDIA_LIMITS,
   MediaAccessError,
+  acquireMediaSlot,
   tryAcquireMediaSlot,
+  prepareAudioForTranscription,
+  isTimeoutError,
+  DEFAULT_TRANSCRIBE_MAX_SECONDS,
   type MediaAnalysis,
 } from "./media.js";
 import { transcribeAndDiscard, type Transcriber } from "./transcribe.js";
@@ -2321,12 +2325,33 @@ export class Store {
       if (audio.length > MEDIA_LIMITS.audioBytes) {
         return { text: "[áudio — passa do limite de transcrição]", readable: false };
       }
+      let prepared: Awaited<ReturnType<typeof prepareAudioForTranscription>> | undefined;
       try {
-        const transcript = await transcribeAndDiscard(audio, media.mimetype || "audio/ogg", this.transcriber);
-        if (transcript) return { text: `[áudio] ${transcript}`, readable: true };
-        return { text: "[áudio — o Zapiro não conseguiu transcrever]", readable: false };
+        prepared = await prepareAudioForTranscription(
+          audio,
+          media.mimetype || "audio/ogg",
+          media.seconds,
+          this.config.transcribeMaxSeconds ?? DEFAULT_TRANSCRIBE_MAX_SECONDS,
+        );
       } catch {
         return { text: "[áudio — o Zapiro não conseguiu transcrever]", readable: false };
+      }
+      try {
+        const transcript = await transcribeAndDiscard(prepared.audio, prepared.mimeType, this.transcriber, {
+          timeoutMs: prepared.timeoutMs,
+        });
+        if (transcript) {
+          const note = prepared.note ? ` ${prepared.note}` : "";
+          return { text: `[áudio] ${transcript}${note}`, readable: true };
+        }
+        return { text: "[áudio — o Zapiro não conseguiu transcrever]", readable: false };
+      } catch (error) {
+        if (isTimeoutError(error)) {
+          return { text: "[áudio — a transcrição demorou demais e foi interrompida]", readable: false };
+        }
+        return { text: "[áudio — o Zapiro não conseguiu transcrever]", readable: false };
+      } finally {
+        if (prepared?.owned) prepared.audio.fill(0);
       }
     } finally {
       audio?.fill(0);
@@ -2390,7 +2415,7 @@ export class Store {
       throw new Error("Idioma inválido. Use um código como pt ou auto.");
     }
     const { account, chat, message } = await this.loadMediaMessage(userId, chatJid, messageId);
-    const release = tryAcquireMediaSlot();
+    const release = await acquireMediaSlot(userId);
     if (!release) throw new Error(MEDIA_BUSY_MESSAGE);
     try {
       return await analyzeMedia({

@@ -81,6 +81,48 @@ const VIDEO_AUDIO_LIMIT_MESSAGE =
   "Este vídeo passa do limite de 3 minutos ou 16 MB e o áudio também passa do limite de transcrição.";
 const TRANSCRIPTION_UNAVAILABLE = "Transcrição indisponível neste servidor.";
 const TRANSCRIPTION_FAILED = "Não foi possível transcrever este áudio agora. Tente de novo em instantes.";
+export const TRANSCRIPTION_TIMEOUT_MESSAGE =
+  "A transcrição desta mídia demorou demais e foi interrompida. Tente de novo em instantes.";
+
+/**
+ * Teto padrão de áudio enviado ao Whisper numa chamada. Medido em produção (Speaches
+ * faster-whisper-small, 1,5 CPU): ~0,65x a duração sozinho e ~0,95x com 2 transcrições
+ * juntas, e o modelo pode levar até ~32 s para carregar. 75 s cabe no timeout de 120 s
+ * mesmo nesse pior caso. Áudios de 2 min 13 s estouraram os 120 s quando rodaram juntos.
+ */
+export const DEFAULT_TRANSCRIBE_MAX_SECONDS = 75;
+const TRANSCRIBE_TIMEOUT_CAP_MS = 120_000;
+const TRANSCRIBE_TIMEOUT_FLOOR_MS = 75_000;
+
+export function isTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: string }).name;
+  return name === "TimeoutError" || name === "AbortError";
+}
+
+/** Timeout proporcional à duração, entre 75 s (cobre carga fria do modelo) e 120 s. */
+export function transcriptionTimeoutMs(durationSeconds: number | undefined): number {
+  if (durationSeconds === undefined || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    return TRANSCRIBE_TIMEOUT_CAP_MS;
+  }
+  const proportional = 45_000 + Math.ceil(durationSeconds) * 1_000;
+  return Math.min(TRANSCRIBE_TIMEOUT_CAP_MS, Math.max(TRANSCRIBE_TIMEOUT_FLOOR_MS, proportional));
+}
+
+function minutesLabel(seconds: number): string {
+  const minutes = Math.round((seconds / 60) * 10) / 10;
+  const text = Number.isInteger(minutes) ? String(minutes) : minutes.toFixed(1).replace(".", ",");
+  return `${text} min`;
+}
+
+export function longMediaNote(keptSeconds: number, totalSeconds: number | undefined, video = false): string {
+  const prefix = video ? "Vídeo longo" : "Áudio longo";
+  if (totalSeconds === undefined) {
+    return `${prefix}: transcrevi só os primeiros ${minutesLabel(keptSeconds)} (duração total desconhecida).`;
+  }
+  return `${prefix}: transcrevi os primeiros ${minutesLabel(keptSeconds)} de ${minutesLabel(totalSeconds)}.`;
+}
+
 const MEDIA_BUSY_MESSAGE = "O servidor está ocupado processando outra mídia. Tente de novo em instantes.";
 const MEDIA_EXPIRED_MESSAGE = "Esta mídia expirou nos servidores do WhatsApp e não pode mais ser baixada.";
 const MEDIA_DOWNLOAD_FAILED = "Não foi possível baixar esta mídia agora. Tente de novo em instantes.";
@@ -207,21 +249,94 @@ function extractPdfText(bytes: Buffer): Promise<PdfExtractOutcome> {
 const FRAMES_FILTER = "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease";
 
 const MAX_MEDIA_JOBS = 2;
+/** Espera máxima na fila quando os 2 slots estão ocupados. */
+export const MEDIA_QUEUE_WAIT_MS = 45_000;
+/** Total no sistema: 2 em execução + até 4 esperando. */
+export const MAX_MEDIA_QUEUED = 4;
+/** Um usuário não ocupa mais do que 3 vagas da fila. */
+export const MAX_MEDIA_QUEUED_PER_USER = 3;
+
 let activeMediaJobs = 0;
 
-export function tryAcquireMediaSlot(): (() => void) | null {
-  if (activeMediaJobs >= MAX_MEDIA_JOBS) return null;
-  activeMediaJobs += 1;
+interface MediaWaiter {
+  userId: string;
+  resolve: (release: (() => void) | null) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const mediaQueue: MediaWaiter[] = [];
+
+function makeMediaRelease(): () => void {
   let released = false;
   return () => {
     if (released) return;
     released = true;
     activeMediaJobs -= 1;
+    drainMediaQueue();
   };
+}
+
+function drainMediaQueue(): void {
+  while (activeMediaJobs < MAX_MEDIA_JOBS && mediaQueue.length > 0) {
+    const next = mediaQueue.shift()!;
+    clearTimeout(next.timer);
+    activeMediaJobs += 1;
+    next.resolve(makeMediaRelease());
+  }
+}
+
+/** Ocupa um slot na hora, ou devolve null se os 2 já estão em uso. Usado pela transcrição embutida em get_messages. */
+export function tryAcquireMediaSlot(): (() => void) | null {
+  if (activeMediaJobs >= MAX_MEDIA_JOBS) return null;
+  activeMediaJobs += 1;
+  return makeMediaRelease();
+}
+
+/**
+ * Espera um slot de mídia (FIFO). Devolve null se a espera estourar, se a fila
+ * já tiver 4 pedidos ou se este usuário já tiver 3 esperando.
+ */
+function mediaQueueWaitMs(): number {
+  const raw = process.env.MEDIA_QUEUE_WAIT_MS;
+  if (raw === undefined || raw.trim() === "") return MEDIA_QUEUE_WAIT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return MEDIA_QUEUE_WAIT_MS;
+  return Math.floor(parsed);
+}
+
+export function acquireMediaSlot(
+  userId: string,
+  waitMs: number = mediaQueueWaitMs(),
+): Promise<(() => void) | null> {
+  const immediate = tryAcquireMediaSlot();
+  if (immediate) return Promise.resolve(immediate);
+  if (waitMs <= 0) return Promise.resolve(null);
+  const queuedForUser = mediaQueue.filter((waiter) => waiter.userId === userId).length;
+  if (mediaQueue.length >= MAX_MEDIA_QUEUED || queuedForUser >= MAX_MEDIA_QUEUED_PER_USER) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const waiter: MediaWaiter = {
+      userId,
+      resolve,
+      timer: setTimeout(() => {
+        const index = mediaQueue.indexOf(waiter);
+        if (index < 0) return;
+        mediaQueue.splice(index, 1);
+        resolve(null);
+      }, waitMs),
+    };
+    waiter.timer.unref?.();
+    mediaQueue.push(waiter);
+  });
 }
 
 export function resetMediaSlotsForTests(): void {
   activeMediaJobs = 0;
+  for (const waiter of mediaQueue.splice(0)) {
+    clearTimeout(waiter.timer);
+    waiter.resolve(null);
+  }
 }
 
 export function mediaTmpDir(): string {
@@ -367,6 +482,107 @@ function runFfprobe(args: string[]): Promise<string> {
       else settle(new Error("ffprobe falhou"));
     });
   });
+}
+
+async function probeDurationSeconds(file: string): Promise<number | undefined> {
+  try {
+    const raw = (await runFfprobe(["-show_entries", "format=duration", "-of", "csv=p=0", file])).trim();
+    const parsed = Number(raw.split(/\s+/)[0]);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface PreparedAudio {
+  audio: Buffer;
+  mimeType: string;
+  /** Duração total conhecida (declarada ou medida), se houver. */
+  durationSeconds: number | undefined;
+  trimmed: boolean;
+  note: string | null;
+  timeoutMs: number;
+  /** true quando `audio` é um buffer novo (o chamador deve zerá-lo). */
+  owned: boolean;
+}
+
+/**
+ * Decide o corte pela duração declarada pelo WhatsApp (`media.seconds`) antes de
+ * qualquer ffprobe. Só mede com ffprobe quando a duração não veio nos metadados.
+ * Acima de `maxSeconds`, corta os primeiros `maxSeconds` em WAV 16 kHz mono.
+ */
+export async function prepareAudioForTranscription(
+  bytes: Buffer,
+  mimeType: string,
+  declaredSeconds: number | undefined,
+  maxSeconds: number,
+  video = false,
+): Promise<PreparedAudio> {
+  const declared = declaredSeconds !== undefined && Number.isFinite(declaredSeconds) && declaredSeconds > 0
+    ? declaredSeconds
+    : undefined;
+  const trimTo = async (total: number | undefined): Promise<PreparedAudio> => {
+    const wav = await withTempFile(bytes, video ? "mp4" : "audio", (file) =>
+      runFfmpeg(["-i", file, "-t", String(maxSeconds), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"]),
+    );
+    return {
+      audio: wav,
+      mimeType: "audio/wav",
+      durationSeconds: total,
+      trimmed: true,
+      note: longMediaNote(maxSeconds, total, video),
+      timeoutMs: transcriptionTimeoutMs(maxSeconds),
+      owned: true,
+    };
+  };
+
+  if (declared !== undefined) {
+    if (declared > maxSeconds) return trimTo(declared);
+    return {
+      audio: bytes,
+      mimeType,
+      durationSeconds: declared,
+      trimmed: false,
+      note: null,
+      timeoutMs: transcriptionTimeoutMs(declared),
+      owned: false,
+    };
+  }
+
+  const probed = await withTempFile(bytes, video ? "mp4" : "audio", (file) => probeDurationSeconds(file));
+  if (probed !== undefined) {
+    if (probed > maxSeconds) return trimTo(probed);
+    return {
+      audio: bytes,
+      mimeType,
+      durationSeconds: probed,
+      trimmed: false,
+      note: null,
+      timeoutMs: transcriptionTimeoutMs(probed),
+      owned: false,
+    };
+  }
+
+  // Duração desconhecida: limita mesmo assim, para nunca mandar um áudio sem teto ao Whisper.
+  const wav = await withTempFile(bytes, video ? "mp4" : "audio", (file) =>
+    runFfmpeg(["-i", file, "-t", String(maxSeconds), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"]),
+  );
+  const outSeconds = wav.length > 44 ? (wav.length - 44) / (16_000 * 2) : 0;
+  const truncated = outSeconds >= maxSeconds - 1;
+  return {
+    audio: wav,
+    mimeType: "audio/wav",
+    durationSeconds: truncated ? undefined : outSeconds,
+    trimmed: truncated,
+    note: truncated ? longMediaNote(maxSeconds, undefined, video) : null,
+    timeoutMs: transcriptionTimeoutMs(truncated ? maxSeconds : outSeconds),
+    owned: true,
+  };
+}
+
+function logMediaMeta(fields: Record<string, string | number | boolean | null>): void {
+  // Só metadados operacionais: tipo, mime, tamanho e duração. Nunca conteúdo.
+  console.info("media_meta", JSON.stringify(fields));
 }
 
 async function withTempFile<T>(data: Buffer, extension: string, run: (file: string) => Promise<T>): Promise<T> {
@@ -631,17 +847,38 @@ async function analyzeAudio(
   if (bytes.length > MEDIA_LIMITS.audioBytes) {
     throw new Error(AUDIO_LIMIT_MESSAGE);
   }
+  const maxSeconds = input.config.transcribeMaxSeconds ?? DEFAULT_TRANSCRIBE_MAX_SECONDS;
+  const prepared = await prepareAudioForTranscription(
+    bytes,
+    media.mimetype || "audio/ogg",
+    media.seconds,
+    maxSeconds,
+  );
+  logMediaMeta({
+    kind: "audio",
+    mime: media.mimetype ?? null,
+    bytes: bytes.length,
+    duration_s: prepared.durationSeconds !== undefined ? Math.round(prepared.durationSeconds) : null,
+    declared_seconds: media.seconds !== undefined,
+    trimmed: prepared.trimmed,
+  });
   let transcript: string;
   try {
-    transcript = await transcribeAndDiscard(bytes, media.mimetype || "audio/ogg", input.transcriber, {
+    transcript = await transcribeAndDiscard(prepared.audio, prepared.mimeType, input.transcriber, {
       language: input.language,
+      timeoutMs: prepared.timeoutMs,
     });
-  } catch {
-    throw new Error(TRANSCRIPTION_FAILED);
+  } catch (error) {
+    if (prepared.owned) prepared.audio.fill(0);
+    if (isTimeoutError(error)) throw new Error(TRANSCRIPTION_TIMEOUT_MESSAGE, { cause: error });
+    throw new Error(TRANSCRIPTION_FAILED, { cause: error });
   }
+  if (prepared.owned) prepared.audio.fill(0);
   if (!transcript.trim()) throw new Error(TRANSCRIPTION_FAILED);
   const lines = [transcriptionLine(transcript, language)];
-  if (media.seconds !== undefined) lines.push(`Duração: ${formatDuration(media.seconds)}`);
+  if (prepared.note) lines.push(prepared.note);
+  const shown = media.seconds ?? prepared.durationSeconds;
+  if (shown !== undefined) lines.push(`Duração: ${formatDuration(shown)}`);
   return { text: lines.join("\n"), images: [] };
 }
 
@@ -737,22 +974,60 @@ async function analyzeVideo(
     } else {
       let wav: Buffer | null = null;
       try {
-        wav = await runFfmpeg(["-i", file, "-t", "600", "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"]);
+        const maxSeconds = input.config.transcribeMaxSeconds ?? DEFAULT_TRANSCRIBE_MAX_SECONDS;
+        // Duração declarada pelo WhatsApp decide o corte; o ffprobe só entra se ela não veio.
+        const knownDuration = declared ?? probed;
+        const shouldTrim = knownDuration === undefined || knownDuration > maxSeconds;
+        const extractSeconds = shouldTrim ? maxSeconds : Math.ceil(knownDuration) + 1;
+        wav = await runFfmpeg([
+          "-i",
+          file,
+          "-t",
+          String(extractSeconds),
+          "-vn",
+          "-ac",
+          "1",
+          "-ar",
+          "16000",
+          "-f",
+          "wav",
+          "pipe:1",
+        ]);
         if (wav.length > MEDIA_LIMITS.audioBytes) {
           lines.push("O áudio deste vídeo passa do limite de 16 MB e não foi transcrito.");
         } else {
+          const outSeconds = wav.length > 44 ? (wav.length - 44) / (16_000 * 2) : 0;
+          const trimmed = knownDuration !== undefined
+            ? knownDuration > maxSeconds
+            : outSeconds >= maxSeconds - 1;
+          const timeoutMs = transcriptionTimeoutMs(trimmed ? maxSeconds : (knownDuration ?? outSeconds));
+          logMediaMeta({
+            kind: "video",
+            mime: media.mimetype ?? null,
+            bytes: bytes.length,
+            duration_s: knownDuration !== undefined ? Math.round(knownDuration) : null,
+            declared_seconds: declared !== undefined,
+            trimmed,
+          });
           let transcript = "";
+          let timedOut = false;
           try {
             transcript = await transcribeAndDiscard(wav, "audio/wav", input.transcriber, {
               language: input.language,
+              timeoutMs,
             });
-          } catch {
+          } catch (error) {
+            timedOut = isTimeoutError(error);
             transcript = "";
           } finally {
             wav.fill(0);
           }
-          if (!transcript.trim()) lines.push(TRANSCRIPTION_FAILED);
-          else lines.push(transcriptionLine(transcript, language));
+          if (timedOut) lines.push(TRANSCRIPTION_TIMEOUT_MESSAGE);
+          else if (!transcript.trim()) lines.push(TRANSCRIPTION_FAILED);
+          else {
+            lines.push(transcriptionLine(transcript, language));
+            if (trimmed) lines.push(longMediaNote(maxSeconds, knownDuration, true));
+          }
         }
       } catch {
         lines.push(TRANSCRIPTION_FAILED);

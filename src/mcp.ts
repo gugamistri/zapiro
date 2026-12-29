@@ -120,6 +120,7 @@ const KNOWN_ERRORS: Array<{ match: RegExp; outcome: McpCallOutcome; code: string
   { match: /^Transcrição indisponível neste servidor/, outcome: "error", code: "transcribe_unavailable" },
   { match: /passa do limite/, outcome: "error", code: "media_too_large" },
   { match: /^O servidor está ocupado processando outra mídia/, outcome: "error", code: "media_busy" },
+  { match: /^A transcrição desta mídia demorou demais/, outcome: "error", code: "media_timeout" },
   { match: /^Não foi possível (baixar|processar|transcrever|extrair)/, outcome: "error", code: "media_process_failed" },
   { match: /^Idioma inválido/, outcome: "error", code: "invalid_language" },
   { match: /^Você já enviou muitos feedbacks/, outcome: "rate_limited", code: "feedback_rate_limited" },
