@@ -5,6 +5,7 @@ import { createPgDb, migrate } from "./db.js";
 import { createMessageCache } from "./message-cache.js";
 import { reconnectAll } from "./pairing.js";
 import { Store } from "./store.js";
+import { syncWebhooks } from "./webhook-migration.js";
 import { createTranscriber } from "./transcribe.js";
 import { createWuzapiClient } from "./wuzapi.js";
 
@@ -27,6 +28,11 @@ async function main() {
   // Telemetria MCP: limpeza diária do mcp_call_log (retenção de 90 dias).
   let lastMcpLogPrune = 0;
   const tick = async () => {
+    try {
+      await syncWebhooks(store);
+    } catch {
+      console.error("webhooks: não foi possível sincronizar as contas. Nova tentativa automática.");
+    }
     try {
       await store.purgeExpired();
       if (Date.now() - lastMcpLogPrune >= 24 * 3600_000) {

@@ -28,15 +28,30 @@ export class FakeWuzapi implements WuzapiClient {
     this.healthCheckCalls += 1;
     if (this.healthCheckError) throw this.healthCheckError;
   }
-  async createUser(input: { name: string; token: string }): Promise<{ id: string }> {
+  async createUser(input: { name: string; token: string; webhook?: string; hmacKey?: string }): Promise<{ id: string }> {
     const id = String(this.users.size + 1);
     this.users.set(input.token, { id, token: input.token });
+    if (input.webhook !== undefined) this.webhooks.set(input.token, input.webhook);
+    if (input.hmacKey !== undefined) this.webhookHmacKeys.set(input.token, input.hmacKey);
     return { id };
   }
   async deleteUserFull(id: string): Promise<void> {
     this.deleted.push(id);
   }
-  async setWebhook(): Promise<void> {}
+  webhooks = new Map<string, string>();
+  webhookHmacKeys = new Map<string, string>();
+  webhookWrites = 0;
+  async setWebhook(token?: string, webhookUrl?: string): Promise<void> {
+    this.webhookWrites += 1;
+    if (token !== undefined && webhookUrl !== undefined) this.webhooks.set(token, webhookUrl);
+  }
+  async setWebhookHmac(token: string, hmacKey: string): Promise<void> {
+    this.webhookWrites += 1;
+    this.webhookHmacKeys.set(token, hmacKey);
+  }
+  async getWebhookSecurity(token: string): Promise<{ webhook: string; hmacConfigured: boolean }> {
+    return { webhook: this.webhooks.get(token) ?? "", hmacConfigured: this.webhookHmacKeys.has(token) };
+  }
   historyDisabled: string[] = [];
   async disableHistory(token: string): Promise<void> { this.historyDisabled.push(token); }
   historySyncEnsured: string[] = [];

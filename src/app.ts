@@ -49,6 +49,7 @@ import {
   type PanelTab,
 } from "./web.js";
 import { disconnectAndWipe } from "./wipe.js";
+import { findAccountByWebhookId, validSignatureFormat, validWebhookId, verifyWebhookSignature, webhookHmacKey } from "./webhook-auth.js";
 import { WuzapiError } from "./wuzapi.js";
 
 const require = createRequire(import.meta.url);
@@ -351,13 +352,63 @@ export function createApp(deps: AppDeps): Express {
         reject(429, blocked.retryAfterSeconds);
         return;
       }
-      // 2) Ainda sem consumir: valida o secret somente depois de checar bloqueio.
+      // 2) Ainda sem consumir: valida a autenticação somente depois de checar bloqueio.
       const secret = req.query.secret;
+      const webhookId = req.query.account;
       const fail = () => {
         const decision = webhookFailureLimiter.consume("webhook", ip, WEBHOOK_IP_RULE);
         if (!decision.allowed) reject(429, decision.retryAfterSeconds);
         else reject(401);
       };
+      const authenticated = (account: AccountRow) => {
+        // 3) Só consome o bucket autenticado da conta depois de validar a autenticação.
+        const decision = limiter.consume("webhook", account.user_id);
+        if (!decision.allowed) {
+          res.setHeader("Retry-After", String(decision.retryAfterSeconds));
+          res.status(429).json({ error: "muitas requisições" });
+          return false;
+        }
+        res.locals.webhookAccount = account;
+        return true;
+      };
+
+      if (webhookId !== undefined) {
+        const signature = req.header("x-hmac-signature");
+        if (secret !== undefined || !validWebhookId(webhookId) || !validSignatureFormat(signature)) {
+          fail();
+          return;
+        }
+        void findAccountByWebhookId(store, webhookId).then(
+          (account) => {
+            if (!account) {
+              fail();
+              return;
+            }
+            webhookJson(req, res, (error?: unknown) => {
+              if (error) {
+                next(error);
+                return;
+              }
+              const raw = (req as express.Request & { rawBody?: Buffer }).rawBody;
+              const key = webhookHmacKey(config.messageEncryptionKey, account.user_id, webhookId);
+              if (!raw || !verifyWebhookSignature(key, raw, signature)) {
+                fail();
+                return;
+              }
+              if (authenticated(account)) {
+                res.locals.webhookSigned = true;
+                next();
+              }
+            });
+          },
+          (error: unknown) => {
+            next(error);
+          },
+        );
+        return;
+      }
+
+      // Compatibilidade temporária: somente contas que ainda não migraram para HMAC.
       if (typeof secret !== "string" || secret.length === 0) {
         fail();
         return;
@@ -369,15 +420,7 @@ export function createApp(deps: AppDeps): Express {
             fail();
             return;
           }
-          // 3) Só consome o bucket autenticado da conta depois de validar o secret.
-          const decision = limiter.consume("webhook", account.user_id);
-          if (!decision.allowed) {
-            res.setHeader("Retry-After", String(decision.retryAfterSeconds));
-            res.status(429).json({ error: "muitas requisições" });
-            return;
-          }
-          res.locals.webhookAccount = account;
-          webhookJson(req, res, next);
+          if (authenticated(account)) webhookJson(req, res, next);
         },
         (error: unknown) => {
           next(error);
@@ -1103,7 +1146,15 @@ export function createApp(deps: AppDeps): Express {
       res.status(401).json({ ok: false });
       return;
     }
-    if (config.wuzapiHmacKey) {
+    if (res.locals.webhookSigned !== true) {
+      // Uma requisição legada pode ter começado antes de a migração concluir.
+      const current = await store.getAccount(account.user_id);
+      if (!current || !safeEqual(current.webhook_secret_hash, account.webhook_secret_hash)) {
+        res.status(401).json({ ok: false });
+        return;
+      }
+    }
+    if (res.locals.webhookSigned !== true && config.wuzapiHmacKey) {
       const signature = String(req.header("x-hmac-signature") ?? "");
       const raw = (req as express.Request & { rawBody?: Buffer }).rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}));
       const expected = createHmac("sha256", config.wuzapiHmacKey).update(raw).digest("hex");

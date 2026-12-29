@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS wa_accounts (
   phone_enc TEXT,
   wuzapi_user_id TEXT,
   wuzapi_token_enc TEXT NOT NULL,
+  -- hmac-v1:<identificador opaco>; a chave HMAC é derivada da MESSAGE_ENCRYPTION_KEY.
+  -- Valores antigos são hashes SHA-256 do segredo na URL e migram na inicialização.
   webhook_secret_hash TEXT NOT NULL,
   status TEXT NOT NULL,
   pairing_code TEXT,
