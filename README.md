@@ -14,7 +14,8 @@ Prefer not to run your own server? Use the hosted version at **[zapiro.app](http
 - **Standard MCP authorization:** remote MCP over Streamable HTTP at `/mcp`, protected by OAuth 2.1 with PKCE (S256), Dynamic Client Registration, and discovery metadata.
 - **Short-lived message storage:** messages stay in Redis, in memory only, encrypted with AES-256-GCM, for 1, 6, or 24 hours.
 - **Web dashboard (in Portuguese):** sign in with Clerk, pair WhatsApp with a QR code or pairing code, manage permissions, revoke connected assistants, and delete your data. One WhatsApp number per email address.
-- **Optional audio transcription:** enable Deepgram or OpenAI if you want audio messages transcribed on demand. Disabled by default.
+- **Optional audio transcription:** enable local Whisper (Speaches, included in Docker Compose) or an external provider (Deepgram or OpenAI) if you want audio messages transcribed on demand. Disabled by default.
+- **On-demand media:** the assistant can ask for an image, video, audio, document, or sticker with `get_media`. Media is downloaded only when requested, processed in temporary memory, and discarded right after. PDFs have their text extracted locally.
 
 ## MCP tools
 
@@ -24,6 +25,7 @@ Prefer not to run your own server? Use the hosted version at **[zapiro.app](http
 | `get_messages` | Reads recent messages from an allowed chat. | Read |
 | `search_messages` | Searches recent messages across allowed chats. | Read |
 | `sync_chat_history` | Requests earlier messages for a specific allowed chat from your phone and stores them temporarily in memory. | Read |
+| `get_media` | Downloads and analyzes media (image, video, audio, document, sticker) from an allowed chat, on demand. Audio can be transcribed locally. | Read |
 | `send_message` | Sends a message or a reply to a chat where sending is enabled. | Send |
 
 No MCP tool can change permissions. Permissions can only be changed by the signed-in user in the dashboard.
@@ -41,6 +43,8 @@ Browser ─────── HTTPS dashboard ─────┴──> Zapiro a
           accounts, permissions,      encrypted message cache      │
           OAuth clients and tokens                                 ├──> PostgreSQL (WuzAPI)
                                                                    └──> internal webhook to app
+                                            │
+                                            └──> Speaches (optional local Whisper transcription)
 ```
 
 - **App:** serves the dashboard, the OAuth authorization server, and the MCP endpoint. Database migrations run automatically on startup.

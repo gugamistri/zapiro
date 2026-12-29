@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS chats (
 CREATE INDEX IF NOT EXISTS chats_user_group_recent_idx ON chats (user_id, is_group, last_message_at DESC NULLS LAST);
 CREATE INDEX IF NOT EXISTS chats_user_recent_idx ON chats (user_id, last_message_at DESC NULLS LAST);
 
--- Mensagens NÃO ficam no Postgres: vivem só no cache efêmero em RAM (Redis), ver src/message-cache.ts.
+-- Mensagens NÃO ficam no Postgres: vivem só no cache efêmero em memória (Redis), ver src/message-cache.ts.
 
 CREATE TABLE IF NOT EXISTS send_log (
   id TEXT PRIMARY KEY,

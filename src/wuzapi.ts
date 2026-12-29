@@ -34,6 +34,7 @@ export interface WuzapiClient {
   /** Resolve o @lid de um telefone (GET /user/lid/<phone>), usado para nomear o próprio chat. */
   getLidForPhone(token: string, phone: string): Promise<string | null>;
   sendText(token: string, input: { phone: string; body: string; replyTo?: { stanzaId: string; participant: string } }): Promise<{ id: string }>;
+  downloadMedia(token: string, kind: MediaKind, media: MediaDescriptor): Promise<Buffer>;
   downloadAudio(token: string, media: MediaDescriptor): Promise<Buffer>;
   /**
    * Pede ao celular o histórico anterior a uma mensagem-âncora de uma conversa
@@ -69,6 +70,8 @@ export interface WuzGroup {
 export interface WuzGroupParticipant {
   /** Telefone do participante (@s.whatsapp.net), quando informado. */
   phoneJid: string | null;
+  /** LID do participante (@lid), quando informado. */
+  lidJid?: string | null;
   /** Nome exibido informado pelo WhatsApp, quando houver. */
   displayName: string | null;
 }
@@ -82,6 +85,8 @@ export interface WuzGroupInfo {
 export interface WuzContact {
   jid: string;
   name: string;
+  /** Origem do nome na agenda: nome completo/primeiro/empresa vs. apenas PushName. */
+  source?: "agenda" | "push";
 }
 
 function jidString(value: unknown): string {
@@ -165,14 +170,21 @@ export function parseGroupInfo(data: unknown): WuzGroupInfo | null {
       const p = item as Record<string, unknown>;
       const phone = jidString(p.PhoneNumber ?? p.phoneNumber ?? p.PN ?? p.pn);
       const jidP = jidString(p.JID ?? p.jid ?? p.Jid);
-      const phoneJid = phone.endsWith("@s.whatsapp.net")
-        ? phone
-        : jidP.endsWith("@s.whatsapp.net")
-          ? jidP
+      const rawLid = jidString(p.LID ?? p.lid ?? p.Lid);
+      const normalizedPhone = phone ? normalizeChatJid(phone) : "";
+      const normalizedJid = jidP ? normalizeChatJid(jidP) : "";
+      const phoneJid = normalizedPhone.endsWith("@s.whatsapp.net")
+        ? normalizedPhone
+        : normalizedJid.endsWith("@s.whatsapp.net")
+          ? normalizedJid
           : null;
+      const lidJid =
+        normalizeLid(rawLid) ??
+        (normalizedJid.endsWith("@lid") ? normalizedJid : null) ??
+        (normalizedPhone.endsWith("@lid") ? normalizedPhone : null);
       const rawDisplay = p.DisplayName ?? p.displayName ?? p.display_name;
       const displayName = typeof rawDisplay === "string" && rawDisplay.trim() ? rawDisplay.trim() : null;
-      participants.push({ phoneJid: phoneJid ? normalizeChatJid(phoneJid) : null, displayName });
+      participants.push({ phoneJid, lidJid, displayName });
     }
   }
   return { jid, name, participants };
@@ -182,7 +194,7 @@ export function parseGroupInfo(data: unknown): WuzGroupInfo | null {
  * Extrai JID e nome dos contatos de uma resposta de GET /user/contacts do WuzAPI:
  * { "<jid>": { Found, FirstName, FullName, PushName, BusinessName } }.
  */
-export function parseContactList(data: unknown): WuzContact[] {
+export function parseContactListDetailed(data: unknown): WuzContact[] {
   if (!data || typeof data !== "object" || Array.isArray(data)) return [];
   const rec = data as Record<string, unknown>;
   const map = (rec.contacts && typeof rec.contacts === "object" && !Array.isArray(rec.contacts))
@@ -194,18 +206,34 @@ export function parseContactList(data: unknown): WuzContact[] {
     if (!jid.includes("@") || jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter")) continue;
     if (!value || typeof value !== "object") continue;
     const item = value as Record<string, unknown>;
-    const candidates = [item.FullName, item.fullName, item.FirstName, item.firstName, item.BusinessName, item.businessName, item.PushName, item.pushName];
+    const agendaCandidates = [item.FullName, item.fullName, item.FirstName, item.firstName, item.BusinessName, item.businessName];
+    const pushCandidates = [item.PushName, item.pushName];
     let name = "";
-    for (const candidate of candidates) {
+    let source: "agenda" | "push" = "agenda";
+    for (const candidate of agendaCandidates) {
       if (typeof candidate === "string" && candidate.trim()) {
         name = candidate.trim();
         break;
       }
     }
+    if (!name) {
+      for (const candidate of pushCandidates) {
+        if (typeof candidate === "string" && candidate.trim()) {
+          name = candidate.trim();
+          source = "push";
+          break;
+        }
+      }
+    }
     if (!name) continue;
-    contacts.push({ jid, name });
+    contacts.push({ jid, name, source });
   }
   return contacts;
+}
+
+/** Mantém o contrato { jid, name } usado pela importação e pelos testes existentes. */
+export function parseContactList(data: unknown): WuzContact[] {
+  return parseContactListDetailed(data).map(({ jid, name }) => ({ jid, name }));
 }
 
 export interface MediaDescriptor {
@@ -216,6 +244,86 @@ export interface MediaDescriptor {
   fileEncSha256?: string;
   fileLength?: number;
   mediaKey?: string;
+  /** Duração em segundos (áudio/vídeo/ptv), quando o proto traz `seconds`. */
+  seconds?: number;
+  /** documentMessage.fileName ou title. */
+  fileName?: string;
+  pageCount?: number;
+  width?: number;
+  height?: number;
+}
+
+export type MediaKind = "image" | "video" | "audio" | "document" | "sticker";
+
+/** true só com localizador e chave. Sem isso o WuzAPI 1.1.2 responde 500 "MediaKey is required" / "no URL". */
+export function isDownloadableMedia(media: MediaDescriptor | null | undefined): boolean {
+  if (!media) return false;
+  return Boolean(media.url || media.directPath) && Boolean(media.mediaKey);
+}
+
+const DOWNLOAD_PATHS: Record<MediaKind, string> = {
+  image: "/chat/downloadimage",
+  video: "/chat/downloadvideo",
+  audio: "/chat/downloadaudio",
+  document: "/chat/downloaddocument",
+  sticker: "/chat/downloadsticker",
+};
+
+export const MEDIA_DOWNLOAD_LIMITS: Record<MediaKind, number> = {
+  image: 20 * 1024 * 1024,
+  sticker: 20 * 1024 * 1024,
+  audio: 16 * 1024 * 1024,
+  video: 16 * 1024 * 1024,
+  document: 16 * 1024 * 1024,
+};
+
+export const MEDIA_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+/** Limite duro de download por tipo, independente do fileLength declarado. */
+export class MediaDownloadLimitError extends Error {
+  constructor(
+    readonly kind: MediaKind,
+    readonly limitBytes: number,
+  ) {
+    super("A mídia passa do limite de download");
+    this.name = "MediaDownloadLimitError";
+  }
+}
+
+class ResponseTooLargeError extends Error {
+  constructor() {
+    super("Resposta do download passou do limite");
+    this.name = "ResponseTooLargeError";
+  }
+}
+
+export function decodeDownloadPayload(data: unknown): Buffer {
+  let payload = data;
+  if (typeof payload === "string") {
+    const trimmed = payload.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        payload = JSON.parse(trimmed) as unknown;
+      } catch {
+        // Segue como base64.
+      }
+    }
+  }
+  const rec = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+  const encoded = rec ? String(rec.Data ?? rec.data ?? "") : String(payload ?? "");
+  const base64 = encoded.includes(",") ? encoded.slice(encoded.indexOf(",") + 1) : encoded;
+  const clean = base64.replace(/\s+/g, "");
+  if (!clean) throw new Error("WuzAPI devolveu mídia vazia");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean) || clean.length % 4 !== 0) {
+    throw new Error("WuzAPI devolveu mídia inválida");
+  }
+  const bytes = Buffer.from(clean, "base64");
+  if (bytes.length === 0) throw new Error("WuzAPI devolveu mídia vazia");
+  if (bytes.toString("base64") !== clean) {
+    bytes.fill(0);
+    throw new Error("WuzAPI devolveu mídia inválida");
+  }
+  return bytes;
 }
 
 interface WuzResponse<T> {
@@ -236,14 +344,55 @@ export class WuzapiError extends Error {
   }
 }
 
+async function readTextLimited(response: Response, maxBytes: number): Promise<string> {
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new ResponseTooLargeError();
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw new ResponseTooLargeError();
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      for (const chunk of chunks) chunk.fill(0);
+      throw new ResponseTooLargeError();
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 export function createWuzapiClient(baseUrl: string, adminToken: string, fetchImpl: typeof fetch = fetch): WuzapiClient {
-  async function call<T>(path: string, init: RequestInit, token?: string, admin = false): Promise<T> {
+  async function call<T>(
+    path: string,
+    init: RequestInit,
+    token?: string,
+    admin = false,
+    opts: { timeoutMs?: number; maxResponseBytes?: number } = {},
+  ): Promise<T> {
     const headers = new Headers(init.headers);
     headers.set("Content-Type", "application/json");
     if (admin) headers.set("Authorization", adminToken);
     if (token) headers.set("token", token);
-    const response = await fetchImpl(`${baseUrl}${path}`, { ...init, headers });
-    const text = await response.text();
+    const response = await fetchImpl(`${baseUrl}${path}`, {
+      ...init,
+      headers,
+      ...(opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {}),
+    });
+    const text = opts.maxResponseBytes !== undefined
+      ? await readTextLimited(response, opts.maxResponseBytes)
+      : await response.text();
     let json: WuzResponse<T> | T | null;
     try {
       json = text ? (JSON.parse(text) as WuzResponse<T> | T) : null;
@@ -429,7 +578,7 @@ export function createWuzapiClient(baseUrl: string, adminToken: string, fetchImp
     async listContacts(token) {
       try {
         const data = await call<unknown>("/user/contacts", { method: "GET" }, token);
-        return parseContactList(data);
+        return parseContactListDetailed(data);
       } catch {
         return [];
       }
@@ -450,26 +599,46 @@ export function createWuzapiClient(baseUrl: string, adminToken: string, fetchImp
       const data = await call<{ Id?: string }>("/chat/send/text", { method: "POST", body: JSON.stringify(body) }, token);
       return { id: String(data.Id ?? "") };
     },
+    async downloadMedia(token, kind, media) {
+      const limitBytes = MEDIA_DOWNLOAD_LIMITS[kind];
+      if (media.fileLength !== undefined && media.fileLength > limitBytes) {
+        throw new MediaDownloadLimitError(kind, limitBytes);
+      }
+      const path = DOWNLOAD_PATHS[kind];
+      // A resposta do WuzAPI traz a mídia em base64 dentro de JSON; o teto bruto cobre só a codificação.
+      const maxResponseBytes = Math.ceil(limitBytes / 3) * 4 + 64 * 1024;
+      try {
+        const data = await call<{ Data?: string; data?: string } | string>(
+          path,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              Url: media.url,
+              DirectPath: media.directPath,
+              Mimetype: media.mimetype,
+              FileSHA256: media.fileSha256,
+              FileEncSHA256: media.fileEncSha256,
+              FileLength: media.fileLength,
+              MediaKey: media.mediaKey,
+            }),
+          },
+          token,
+          false,
+          { timeoutMs: MEDIA_DOWNLOAD_TIMEOUT_MS, maxResponseBytes },
+        );
+        const bytes = decodeDownloadPayload(data);
+        if (bytes.length > limitBytes) {
+          bytes.fill(0);
+          throw new MediaDownloadLimitError(kind, limitBytes);
+        }
+        return bytes;
+      } catch (error) {
+        if (error instanceof ResponseTooLargeError) throw new MediaDownloadLimitError(kind, limitBytes);
+        throw error;
+      }
+    },
     async downloadAudio(token, media) {
-      const data = await call<{ Data?: string; data?: string } | string>(
-        "/chat/downloadaudio",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            Url: media.url,
-            DirectPath: media.directPath,
-            Mimetype: media.mimetype,
-            FileSHA256: media.fileSha256,
-            FileEncSHA256: media.fileEncSha256,
-            FileLength: media.fileLength,
-            MediaKey: media.mediaKey,
-          }),
-        },
-        token,
-      );
-      const encoded = typeof data === "string" ? data : String(data.Data ?? data.data ?? "");
-      const base64 = encoded.includes(",") ? encoded.slice(encoded.indexOf(",") + 1) : encoded;
-      return Buffer.from(base64, "base64");
+      return this.downloadMedia(token, "audio", media);
     },
   };
 }

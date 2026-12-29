@@ -242,6 +242,51 @@ export function isBroadcastJid(jid: string | null | undefined): boolean {
   return lower.endsWith("@broadcast") || lower.endsWith("@newsletter");
 }
 
+/**
+ * Formata um telefone conhecido para exibição em PT-BR (ex.: "+55 11 99999-9999").
+ * Retorna null para LID, grupo ou qualquer coisa fora de 10 a 15 dígitos. Nunca lança.
+ */
+export function formatPhoneDisplay(jidOrDigits: string | null | undefined): string | null {
+  if (!jidOrDigits) return null;
+  const raw = String(jidOrDigits).trim();
+  if (!raw) return null;
+  let digits: string | null;
+  if (raw.includes("@")) {
+    digits = phoneFromJid(raw);
+  } else {
+    const onlyDigits = digitsOnly(raw);
+    digits = onlyDigits.length >= 10 && onlyDigits.length <= 15 ? onlyDigits : null;
+  }
+  if (!digits) return null;
+
+  try {
+    const countryCode = inferCountryCode(digits);
+    const country = findCountry(countryCode) ?? findCountry("55")!;
+    let national: string;
+    if (country.code === "55") {
+      if (digits.length === 10 || digits.length === 11) national = digits;
+      else if (digits.startsWith("55") && (digits.length === 12 || digits.length === 13)) {
+        national = digits.slice(2);
+      } else {
+        return `+55 ${digits}`;
+      }
+      if (national.length === 11) {
+        return `+55 ${national.slice(0, 2)} ${national.slice(2, 7)}-${national.slice(7)}`;
+      }
+      if (national.length === 10) {
+        return `+55 ${national.slice(0, 2)} ${national.slice(2, 6)}-${national.slice(6)}`;
+      }
+      return `+55 ${national}`;
+    }
+    if (digits.startsWith(country.code)) {
+      return `+${country.code} ${digits.slice(country.code.length)}`;
+    }
+    return `+${country.code} ${digits}`;
+  } catch {
+    return null;
+  }
+}
+
 /** JID @lid é um identificador interno, não um telefone; não deve ser formatado como número. */
 export function isLidJid(jid: string | null | undefined): boolean {
   return (jid ?? "").trim().toLowerCase().endsWith("@lid");

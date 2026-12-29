@@ -1,7 +1,14 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
 services:
   app:
     build: .
     restart: unless-stopped
+    logging: *default-logging
     ports:
       # Publica apenas em localhost: um proxy reverso local expõe o app para fora.
       - "127.0.0.1:3000:3000"
@@ -23,8 +30,13 @@ services:
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_TRANSCRIBE_MODEL: ${OPENAI_TRANSCRIBE_MODEL:-whisper-1}
+      TRANSCRIBE_URL: ${TRANSCRIBE_URL:-}
+      TRANSCRIBE_MODEL: ${TRANSCRIBE_MODEL:-Systran/faster-whisper-small}
+      TRANSCRIBE_LANGUAGE: ${TRANSCRIBE_LANGUAGE:-pt}
       RETENTION_DEFAULT_HOURS: ${RETENTION_DEFAULT_HOURS:-24}
       MESSAGE_CACHE_PER_CHAT_CAP: ${MESSAGE_CACHE_PER_CHAT_CAP:-200}
+    tmpfs:
+      - /tmp/zapiro-media:size=64m,mode=1777
       SEND_WINDOW_HOURS: ${SEND_WINDOW_HOURS:-24}
       CONTROLLER_NAME: ${CONTROLLER_NAME:-}
       PRIVACY_CONTACT_EMAIL: ${PRIVACY_CONTACT_EMAIL:-}
@@ -43,6 +55,7 @@ services:
   db:
     image: postgres:16
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: wamcp
       POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env (see .env.example)}
@@ -58,7 +71,9 @@ services:
   wuzapi:
     image: asternic/wuzapi:1.1.2
     restart: unless-stopped
+    logging: *default-logging
     environment:
+      LOG_LEVEL: info
       WUZAPI_ADMIN_TOKEN: ${WUZAPI_ADMIN_TOKEN:?Set WUZAPI_ADMIN_TOKEN in .env (see .env.example)}
       WUZAPI_GLOBAL_ENCRYPTION_KEY: ${WUZAPI_GLOBAL_ENCRYPTION_KEY:?Set WUZAPI_GLOBAL_ENCRYPTION_KEY in .env (see .env.example)}
       WUZAPI_GLOBAL_HMAC_KEY: ${WUZAPI_HMAC_KEY:-}
@@ -87,6 +102,7 @@ services:
   wuzapi-db:
     image: postgres:16
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: wuzapi
       POSTGRES_PASSWORD: ${WUZAPI_DB_PASSWORD:?Set WUZAPI_DB_PASSWORD in .env (see .env.example)}
@@ -99,14 +115,43 @@ services:
       timeout: 5s
       retries: 10
 
-  # Cache efêmero de mensagens: somente RAM, sem RDB/AOF, memória limitada (LRU).
+  # Cache efêmero de mensagens: somente memória, sem RDB/AOF, memória limitada (LRU).
   # Sem volume e sem porta publicada; reiniciar o container apaga o cache.
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    logging: *default-logging
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+
+  # Local transcription (Whisper small via Speaches). No published port: internal network only.
+  transcribe:
+    image: ghcr.io/speaches-ai/speaches:0.8.3-cpu
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 2g
+    cpus: "1.5"
+    environment:
+      WHISPER__INFERENCE_DEVICE: cpu
+      WHISPER__COMPUTE_TYPE: int8
+      PRELOAD_MODELS: '["Systran/faster-whisper-small"]'
+      STT_MODEL_TTL: "900"
+      LOG_LEVEL: INFO
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      DO_NOT_TRACK: "1"
+    # A named volume may be created as root:root; Speaches runs as uid 1000 and needs write
+    # access here to download and load the model. If the download fails at boot,
+    # fix the ownership of this volume on the host before starting (without changing the service network).
+    volumes:
+      - transcribe_models:/home/ubuntu/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
 
 volumes:
   app_pg:
   wuzapi_pg:
   wuzapi_dbdata:
+  transcribe_models:

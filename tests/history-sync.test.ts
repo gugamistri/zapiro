@@ -143,10 +143,19 @@ describe("parser do HistorySync", () => {
     const byId = new Map(parsed.messages.map((m) => [m.waId, m]));
     expect([...byId.keys()].sort()).toEqual(["g1", "g2", "t1", "t2", "t3", "t4", "t5", "t6", "t7"]);
     expect(byId.get("t2")).toMatchObject({ fromMe: true, text: "resposta minha", kind: "text" });
-    expect(byId.get("t3")).toMatchObject({ kind: "image", text: "legenda foto" });
-    expect(byId.get("t4")).toMatchObject({ kind: "video", text: "legenda vídeo" });
-    expect(byId.get("t5")).toMatchObject({ kind: "document", text: "contrato.pdf" });
-    expect(byId.get("t6")).toMatchObject({ kind: "audio", text: "[áudio]" });
+    expect(byId.get("t3")).toMatchObject({
+      kind: "image",
+      text: "[imagem — o Zapiro não consegue ler; legenda: legenda foto]",
+    });
+    expect(byId.get("t4")).toMatchObject({
+      kind: "video",
+      text: "[vídeo — o Zapiro não consegue ler; legenda: legenda vídeo]",
+    });
+    expect(byId.get("t5")).toMatchObject({
+      kind: "document",
+      text: "[documento — o Zapiro não consegue ler; arquivo: contrato.pdf]",
+    });
+    expect(byId.get("t6")).toMatchObject({ kind: "audio", text: "[áudio — o Zapiro não consegue ler]" });
     expect(byId.get("t7")?.text).toBe("efêmera");
     expect(byId.get("g1")).toMatchObject({ isGroup: true, chatJid: GROUP, senderJid: BOB, chatName: "Família" });
     expect(byId.get("g2")).toMatchObject({ isGroup: true, chatJid: GROUP, fromMe: true });
@@ -348,11 +357,12 @@ describe("HistorySync: identificadores @lid e telefone da mesma pessoa", () => {
     expect(await cachedIds(user.id, BOB)).toEqual([]);
   });
 
-  it("mantém o nome da conversa do HistorySync e o PushName do remetente na mensagem", async () => {
+  it("mantém o nome da conversa do HistorySync e resolve o remetente pela agenda salva", async () => {
     const user = await seedConnected("names@example.com");
     await ctx.store.ingestHistorySyncEvent(user.id, sync([{ ID: LIA, name: "Lia Agenda", messages: [hmsg("n1", LIA, { pushName: "Li" })] }]));
     expect((await ctx.store.getChat(user.id, LIA))?.name).toBe("Lia Agenda");
-    expect((await ctx.store.listMessages(user.id, LIA, 5, false))[0]?.from).toBe("Li");
+    // O nome salvo da conversa 1:1 tem prioridade de agenda sobre o PushName da mensagem.
+    expect((await ctx.store.listMessages(user.id, LIA, 5, false))[0]?.from).toBe("Lia Agenda");
   });
 
   it("search_messages encontra mensagens além das 500 mais recentes da conta", async () => {
@@ -519,11 +529,16 @@ describe("limite de 24h explícito para o agente", () => {
     const init = await mcp(token, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     expect(init.result.instructions).toMatch(/no máximo, 24 horas/);
     const tools = (await mcp(token, "tools/list")).result.tools as Array<{ name: string; description: string }>;
-    expect(tools).toHaveLength(5);
+    expect(tools).toHaveLength(6);
     for (const name of ["get_messages", "search_messages"]) {
       const tool = tools.find((t) => t.name === name)!;
       expect(tool.description).toMatch(/no máximo 24h/);
       expect(tool.description).toContain("retention_hours");
+    }
+    expect(MCP_INSTRUCTIONS).not.toMatch(/\bRAM\b/);
+    expect(init.result.instructions).not.toMatch(/\bRAM\b/);
+    for (const tool of tools) {
+      expect(tool.description).not.toMatch(/\bRAM\b/);
     }
   });
 

@@ -1,5 +1,5 @@
 import type { AppConfig, ChatPermission, PermissionMode } from "./config.js";
-import { mcpResourceUrl } from "./config.js";
+import { localTranscriptionEnabled, mcpResourceUrl } from "./config.js";
 import { canRead } from "./permissions.js";
 import { COUNTRY_OPTIONS, findCountry, inferCountryCode, isLidJid, nationalPhonePart } from "./phone.js";
 import type { ActiveAgentRow, ChatListCounts, ChatPageResult, ChatRow, McpUsageSummary, PrivacySummary } from "./store.js";
@@ -11,6 +11,7 @@ import {
   formatDateTime,
   formatShortTime,
   ICONS,
+  OPEN_SOURCE_URL,
   initialsFromLabel,
   chatDisplayLabel,
   obfuscatePhone,
@@ -148,7 +149,7 @@ function phoneStatusPopover(connLabel: string, details: PhoneStatusDetails): str
             <section class="conn-popover-section" aria-labelledby="conn-status-usage">
               <h3 id="conn-status-usage" class="conn-popover-kicker">Uso pelo assistente · últimos 7 dias</h3>
               <dl class="conn-popover-stats">
-                <div><dt>Consultas MCP</dt><dd data-stat="queries">${usage.queries7d}</dd></div>
+                <div><dt>Consultas do assistente</dt><dd data-stat="queries">${usage.queries7d}</dd></div>
                 <div><dt>Mensagens enviadas</dt><dd data-stat="sent">${usage.sentMessages7d}</dd></div>
               </dl>
               <p class="conn-popover-last"><span>Última chamada:</span> ${lastCall}</p>
@@ -933,10 +934,28 @@ function renderAgentsTab(input: {
       ${ICONS.lock}
       <div>
         <strong>O assistente não consegue mudar suas permissões</strong>
-        O Zapiro oferece ao assistente exatamente 4 ações: listar conversas, ler, buscar e enviar mensagens. Permissões só podem ser alteradas aqui neste painel autenticado.
+        O Zapiro oferece ao assistente exatamente 6 ações: listar conversas, ler, buscar, sincronizar histórico, ver ou transcrever mídia e enviar mensagens. Permissões só podem ser alteradas aqui neste painel autenticado.
       </div>
     </div>
   </div>`;
+}
+
+function renderMediaPrivacyText(config: AppConfig): string {
+  const base =
+    "Imagens, vídeos, áudios, documentos e figurinhas não ficam guardados. O assistente só baixa quando pede para ver ou transcrever, e apenas de conversas liberadas. O arquivo é processado só em memória temporária e descartado logo depois.";
+  if (localTranscriptionEnabled(config)) {
+    return `${base} A transcrição roda no próprio servidor do Zapiro (Whisper local), sem serviço externo.`;
+  }
+  if (config.transcribeUrl) {
+    return `${base} A transcrição usa um serviço configurado pelo operador (externo): apenas o áudio solicitado pelo assistente é enviado para transcrição e o buffer em memória é zerado imediatamente após o retorno.`;
+  }
+  if (config.transcribeProvider === "deepgram") {
+    return `${base} A transcrição é feita pelo Deepgram (serviço externo): apenas o áudio solicitado pelo assistente é enviado para transcrição em pt-BR e o buffer em memória é zerado imediatamente após o retorno.`;
+  }
+  if (config.transcribeProvider === "openai") {
+    return `${base} A transcrição é feita pela OpenAI / Whisper (serviço externo): apenas o áudio solicitado pelo assistente é enviado para transcrição em português e o buffer em memória é zerado imediatamente após o retorno.`;
+  }
+  return `${base} A transcrição não está ativa neste servidor e nenhum áudio é enviado a terceiros.`;
 }
 
 function renderPrivacyTab(input: {
@@ -964,6 +983,18 @@ function renderPrivacyTab(input: {
     </form>`;
 
   return `<div class="panel-stack">
+    <section class="open-source-card" aria-labelledby="open-source-panel-title">
+      <div class="open-source-card-icon">${ICONS.github}</div>
+      <div class="open-source-card-body">
+        <span class="open-source-card-kicker">Open source · Licença MIT</span>
+        <h2 id="open-source-panel-title">Código aberto para você auditar ou rodar no seu servidor</h2>
+        <p>O Zapiro é um projeto open source sob licença MIT. Você pode auditar todo o código-fonte no GitHub para verificar como o servidor trata suas mensagens ou rodar o Zapiro no próprio servidor (self-hosted).</p>
+        <div class="open-source-card-actions">
+          <a class="btn btn-secondary btn-sm" href="${OPEN_SOURCE_URL}" target="_blank" rel="noopener noreferrer">${ICONS.github} Ver código no GitHub</a>
+        </div>
+      </div>
+    </section>
+
     <section class="panel-card">
       <div class="panel-card-head">
         <div>
@@ -1034,6 +1065,15 @@ function renderPrivacyTab(input: {
       <div class="row-between small muted" style="padding-top:0.25rem;">
         <span>Mais antiga: <strong>${esc(formatDateTime(input.summary.oldestMessageAt))}</strong></span>
         <span>Próxima expiração: <strong>${esc(formatDateTime(input.summary.nextExpiryAt))}</strong></span>
+      </div>
+    </section>
+
+    <section class="panel-card">
+      <div class="panel-card-head">
+        <div>
+          <h2>Mídia e transcrição</h2>
+          <p>${renderMediaPrivacyText(input.config)}</p>
+        </div>
       </div>
     </section>
 

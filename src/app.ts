@@ -1098,8 +1098,11 @@ export function createApp(deps: AppDeps): Express {
       }
     }
     const unwrapped = unwrapWebhook(req.body);
-    if (unwrapped?.type === "Message") {
+    if (unwrapped?.type === "Message" || unwrapped?.type === "PollVote" || unwrapped?.type === "Pollvote") {
       await store.ingestWebhookEvent(account.user_id, unwrapped.event);
+    }
+    if (unwrapped?.type === "UndecryptableMessage") {
+      await store.ingestUndecryptableEvent(account.user_id, unwrapped.event);
     }
     if (unwrapped?.type === "HistorySync") {
       // Responde 200 na hora e importa em segundo plano: lotes grandes podem passar dos 30s de timeout

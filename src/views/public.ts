@@ -1,7 +1,14 @@
 import type { AppConfig } from "../config.js";
-import { esc, ICONS, publicLayout, unofficialApiCallout } from "./layout.js";
+import { localTranscriptionEnabled } from "../config.js";
+import { esc, ICONS, OPEN_SOURCE_URL, publicLayout, unofficialApiCallout } from "./layout.js";
 
 function transcribeDisclosure(config: AppConfig): string {
+  if (localTranscriptionEnabled(config)) {
+    return `Whisper local (ativo neste servidor): a transcrição roda no próprio servidor do Zapiro, sem serviço externo. Só o áudio pedido pelo assistente é processado, em memória temporária, e o buffer é zerado logo depois.`;
+  }
+  if (config.transcribeUrl) {
+    return `A transcrição usa um serviço configurado pelo operador (externo): apenas o áudio solicitado pelo assistente é processado, em memória temporária, e o buffer é zerado logo depois.`;
+  }
   if (config.transcribeProvider === "deepgram") {
     return `Deepgram (ativo neste servidor): apenas o áudio solicitado pelo agente é enviado para transcrição em pt-BR e o buffer em memória é zerado imediatamente após o retorno.`;
   }
@@ -9,6 +16,22 @@ function transcribeDisclosure(config: AppConfig): string {
     return `OpenAI / Whisper (ativo neste servidor): apenas o áudio solicitado pelo agente é enviado para transcrição em português e o buffer em memória é zerado imediatamente após o retorno.`;
   }
   return `Nenhum provedor de transcrição está ativo neste servidor no momento — nenhum áudio é enviado a terceiros.`;
+}
+
+function securityMediaTranscription(config: AppConfig): string {
+  if (localTranscriptionEnabled(config)) {
+    return `A transcrição, quando ligada, roda no Whisper local deste servidor, sem serviço externo.`;
+  }
+  if (config.transcribeUrl) {
+    return `A transcrição, quando ligada, usa um serviço configurado pelo operador (externo): apenas o áudio solicitado pelo assistente é enviado para transcrição e o buffer em memória é zerado imediatamente após o retorno.`;
+  }
+  if (config.transcribeProvider === "deepgram") {
+    return `A transcrição, quando ligada, usa o Deepgram (serviço externo): apenas o áudio solicitado pelo assistente é enviado para transcrição em pt-BR e o buffer em memória é zerado imediatamente após o retorno.`;
+  }
+  if (config.transcribeProvider === "openai") {
+    return `A transcrição, quando ligada, usa a OpenAI / Whisper (serviço externo): apenas o áudio solicitado pelo assistente é enviado para transcrição em português e o buffer em memória é zerado imediatamente após o retorno.`;
+  }
+  return `A transcrição não está ativa neste servidor no momento — nenhum áudio é enviado a terceiros.`;
 }
 
 function mailDisclosure(): string {
@@ -25,7 +48,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
   ] as const;
   const assistantsText = "Grok Bot (SpaceX.ai), Dots (OpenAI), Duet (Anthropic) ou Muse (Meta)";
   const audioUsageCard =
-    config.transcribeProvider !== "none"
+    Boolean(config.transcribeUrl) || config.transcribeProvider !== "none"
       ? `<li class="card usage-item">
           <div class="card-icon">${ICONS.mic}</div>
           <h3>Transcrever e resumir áudios</h3>
@@ -46,7 +69,10 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
     <section class="hero">
       <div class="hero-inner">
         <div>
-          <span class="eyebrow">${ICONS.chat} Seu WhatsApp + seu assistente de IA</span>
+          <div class="hero-topline">
+            <span class="eyebrow">${ICONS.chat} Seu WhatsApp + seu assistente de IA</span>
+            <a class="hero-open-source" href="${OPEN_SOURCE_URL}" target="_blank" rel="noopener noreferrer">${ICONS.github}<span>Código aberto · MIT</span></a>
+          </div>
           <h1>Seu WhatsApp conectado ao seu assistente de IA.</h1>
           <p class="hero-lead">
             Conecte em poucos minutos e peça para o <strong>${assistantsText}</strong> resumir conversas, encontrar recados e preparar respostas. <strong>Você escolhe</strong> o que ele pode ver.
@@ -120,6 +146,18 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
           <p>Seu primeiro número de WhatsApp é 100% gratuito, sem cartão de crédito.</p>
         </article>
       </div>
+
+      <aside class="open-source-panel" aria-labelledby="open-source-title">
+        <div class="open-source-card-icon">${ICONS.github}</div>
+        <div class="open-source-card-body">
+          <span class="open-source-card-kicker">Código aberto · Licença MIT</span>
+          <h3 id="open-source-title">Sem caixa-preta: audite exatamente como o Zapiro trata suas mensagens</h3>
+          <p>O código do Zapiro é 100% aberto no GitHub, sob licença MIT. Qualquer pessoa pode verificar exatamente como o servidor recebe, criptografa e descarta suas mensagens. Se preferir, você pode rodar o Zapiro no próprio servidor (self-hosted) e controlar a infraestrutura.</p>
+          <div class="open-source-card-actions">
+            <a class="btn btn-primary" href="${OPEN_SOURCE_URL}" target="_blank" rel="noopener noreferrer">${ICONS.github} Ver código no GitHub</a>
+          </div>
+        </div>
+      </aside>
     </section>
 
     <section class="section">
@@ -286,7 +324,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
 }
 
 export function privacyPage(config: AppConfig, isLoggedIn = false): string {
-  const updated = "20 de dezembro de 2026";
+  const updated = "29 de dezembro de 2026";
   const body = `
     <div class="doc-wrap">
       <article class="doc-card">
@@ -299,6 +337,18 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
         <p>Esta política explica, em linguagem simples e transparente, quais dados são tratados pelo <strong>Zapiro</strong>, onde ficam armazenados, por quanto tempo são mantidos e como você pode revogar acessos ou apagar tudo imediatamente.</p>
 
         <p class="small muted">Integração não oficial do WhatsApp: <a href="/termos#api-nao-oficial">entenda os riscos</a>.</p>
+
+        <aside class="open-source-card" aria-labelledby="open-source-privacy-title">
+          <div class="open-source-card-icon">${ICONS.github}</div>
+          <div class="open-source-card-body">
+            <span class="open-source-card-kicker">Open source · Licença MIT</span>
+            <h2 id="open-source-privacy-title">Código aberto para você auditar ou rodar no seu servidor</h2>
+            <p>O Zapiro é um projeto open source sob licença MIT. Você pode auditar todo o código-fonte no GitHub para verificar como o servidor trata suas mensagens ou rodar o Zapiro no próprio servidor (self-hosted).</p>
+            <div class="open-source-card-actions">
+              <a class="btn btn-secondary btn-sm" href="${OPEN_SOURCE_URL}" target="_blank" rel="noopener noreferrer">${ICONS.github} Ver código no GitHub</a>
+            </div>
+          </div>
+        </aside>
 
         <section class="doc-section">
           <h2>1. Quais dados tratamos</h2>
@@ -341,7 +391,7 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
                 <tr>
                   <td>Arquivos de áudio, imagem, vídeo e documentos</td>
                   <td><strong>Zero armazenamento no banco do app</strong></td>
-                  <td>Apenas metadados criptografados para baixar o áudio sob demanda, transcrever em memória e descartar (<code>fill(0)</code>).</td>
+                  <td>Zero armazenamento do arquivo. Só metadados criptografados (endereço e chave para baixar, sem o arquivo) no cache temporário. O assistente baixa a mídia só quando pede, e só de conversas liberadas. O arquivo é processado em memória temporária e descartado em seguida.</td>
                 </tr>
                 <tr>
                   <td>Registro de envio (<code>send_log</code>)</td>
@@ -381,6 +431,7 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
           <ul>
             <li><strong>E-mail transacional:</strong> ${mailDisclosure()}</li>
             <li><strong>Transcrição de áudio (opcional):</strong> ${transcribeDisclosure(config)}</li>
+            <li>Mídia sob demanda: imagem, vídeo, áudio, documento e figurinha só são baixados quando o assistente pede para ver ou transcrever, e apenas de conversas que você liberou. O arquivo é processado em memória temporária e descartado logo depois.</li>
             <li><strong>Agentes de IA autorizados por você (OAuth 2.1):</strong> quando você clica em <em>Permitir</em> na tela de autorização OAuth, o agente passa a receber apenas os dados das conversas que você liberou. O tratamento posterior dessas informações pelo agente segue a política de privacidade do próprio provedor do agente que você escolheu.</li>
           </ul>
         </section>
@@ -527,7 +578,7 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               </tr>
               <tr>
                 <td><strong>Mídia e áudios</strong></td>
-                <td>Nenhum arquivo de áudio/imagem/vídeo é persistido no banco do app. Áudios são baixados sob demanda em memória, transcritos (se ativo) e sobrescritos com zeros (<code>audio.fill(0)</code>) em bloco <code>finally</code>.</td>
+                <td>Nenhum arquivo de áudio, imagem, vídeo ou documento é persistido. O download ocorre só quando o assistente pede (tool <code>get_media</code>) e só em conversas liberadas. O processamento fica em memória temporária; vídeo pode usar arquivo temporário que é apagado ao terminar. Os buffers são zerados em seguida. ${securityMediaTranscription(config)}</td>
               </tr>
               <tr>
                 <td><strong>Autenticação do painel</strong></td>
@@ -539,7 +590,7 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               </tr>
               <tr>
                 <td><strong>Isolamento das ferramentas do agente</strong></td>
-                <td>Apenas 5 tools: <code>list_chats</code>, <code>get_messages</code>, <code>search_messages</code>, <code>send_message</code> e <code>sync_chat_history</code>. Nenhuma tool consegue alterar permissões ou modo da conta.</td>
+                <td>Apenas 6 tools: <code>list_chats</code>, <code>get_messages</code>, <code>search_messages</code>, <code>send_message</code>, <code>sync_chat_history</code> e <code>get_media</code>. Nenhuma tool consegue alterar permissões ou modo da conta.</td>
               </tr>
               <tr>
                 <td><strong>Travas fixas de envio</strong></td>

@@ -12,6 +12,8 @@ export default tseslint.config(
     languageOptions: {
       globals: {
         document: "readonly",
+        Element: "readonly",
+        Node: "readonly",
         window: "readonly",
         navigator: "readonly",
         fetch: "readonly",

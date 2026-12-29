@@ -11,6 +11,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
+RUN apk add --no-cache ffmpeg poppler-utils util-linux-misc
 COPY --from=build /app/dist ./dist
 COPY public ./public
 USER node
