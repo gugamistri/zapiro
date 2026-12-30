@@ -40,7 +40,7 @@ const pages = [
     path: "/",
     html: landingPage(config),
     title: "Zapiro — Seu WhatsApp no seu assistente de IA",
-    description: "Resuma conversas, busque recados e responda no WhatsApp com sua IA. Grátis no 1º número.",
+    description: "Resuma conversas, leia imagens e PDFs e responda no WhatsApp com sua IA. Grátis no 1º número.",
   },
   {
     path: "/seguranca",
