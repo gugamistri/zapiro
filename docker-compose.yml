@@ -136,7 +136,10 @@ services:
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
 
   # Local transcription (Whisper small via Speaches). No published port: internal network only.
+  # Off by default (profile "whisper"). To use it: COMPOSE_PROFILES=whisper in .env, or
+  # docker compose --profile whisper up -d transcribe, plus TRANSCRIBE_URL=http://transcribe:8000.
   transcribe:
+    profiles: ["whisper"]
     image: ghcr.io/speaches-ai/speaches:0.8.3-cpu
     restart: unless-stopped
     logging: *default-logging
