@@ -1240,5 +1240,59 @@ describe("privacidade e landing para transcrição local", () => {
     expect(privacyPage(externalConfig)).toContain("Deepgram (ativo neste servidor)");
     expect(securityPage(externalConfig)).toContain("Deepgram");
   });
+
+  it("TinyASR usa textos próprios de privacidade/MCP, sem detecção automática e com atribuição", async () => {
+    const { landingPage, privacyPage, securityPage } = await import("../src/views/public.js");
+    const { isTinyAsrTranscriptionUrl } = await import("../src/config.js");
+    const tinyConfig: AppConfig = loadConfig({
+      NODE_ENV: "test",
+      MESSAGE_ENCRYPTION_KEY: "a".repeat(64),
+      TRANSCRIBE_PROVIDER: "none",
+      TRANSCRIBE_URL: "http://transcribe-tinyasr:8000",
+      TRANSCRIBE_LANGUAGE: "auto",
+    });
+    expect(isTinyAsrTranscriptionUrl(tinyConfig.transcribeUrl)).toBe(true);
+    expect(isTinyAsrTranscriptionUrl("http://transcribe:8000")).toBe(false);
+    expect(tinyConfig.transcribeLanguage).toBe("auto");
+    const landing = landingPage(tinyConfig);
+    expect(landing).not.toMatch(/Whisper/i);
+    const privacy = privacyPage(tinyConfig);
+    expect(privacy).toContain("TinyASR local (ativo neste servidor)");
+    expect(privacy).toContain("sem detecção automática de idioma");
+    expect(privacy).toContain("YODAS v3 (CC BY 3.0)");
+    expect(privacy).toContain("Silero VAD (MIT)");
+    expect(privacy).not.toMatch(/Whisper/i);
+    expect(privacy).not.toMatch(/\bRAM\b/);
+    const security = securityPage(tinyConfig);
+    expect(security).toContain("TinyASR local deste servidor");
+    expect(security).toContain("sem detecção automática de idioma");
+    expect(security).not.toMatch(/Whisper/i);
+    expect(security).not.toMatch(/\bRAM\b/);
+
+    const tinyStore = makeStore({
+      TRANSCRIBE_URL: "http://transcribe-tinyasr:8000",
+      TRANSCRIBE_LANGUAGE: "auto",
+    });
+    const user = await seedConnected(tinyStore);
+    await startApp(tinyStore);
+    const token = await oauthToken(user.email);
+    const response = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const body = await response.text();
+    const dataLine = body.split("\n").find((line) => line.startsWith("data:"));
+    const parsed = JSON.parse(dataLine ? dataLine.slice(5).trim() : body) as {
+      result: { tools: Array<{ name: string; description: string }> };
+    };
+    const getMedia = parsed.result.tools.find((tool) => tool.name === "get_media");
+    expect(getMedia?.description).toContain("o TinyASR não detecta o idioma automaticamente");
+    expect(getMedia?.description).not.toContain('"auto" detecta o idioma');
+  });
 });
 

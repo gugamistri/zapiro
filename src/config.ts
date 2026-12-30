@@ -126,8 +126,14 @@ export function isLocalTranscriptionUrl(url: string | null | undefined): boolean
   if (!url) return false;
   const host = transcriptionHostname(url);
   if (!host) return false;
-  if (host === "transcribe" || host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+  if (host === "transcribe" || host === "transcribe-tinyasr" || host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
   return !host.includes(".");
+}
+
+/** Host do serviço local TinyASR no Compose. */
+export function isTinyAsrTranscriptionUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  return transcriptionHostname(url) === "transcribe-tinyasr";
 }
 
 export function localTranscriptionEnabled(config: AppConfig): boolean {

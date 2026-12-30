@@ -1,0 +1,7 @@
+TinyASR — https://github.com/dkaraush/tinyasr — https://huggingface.co/TelegramMessenger/TinyASR
+Código e modelos: Apache License 2.0 (ver LICENSE-tinyasr).
+
+Os modelos foram treinados principalmente com o YODAS v3 (ESPnet, https://huggingface.co/datasets/espnet/yodas3),
+licenciado sob CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/), um corpus de áudio do YouTube sob licenças
+Creative Commons; veja o cartão do dataset para a atribuição por fonte.
+A detecção de voz usa o Silero VAD (https://github.com/snakers4/silero-vad), licença MIT.
