@@ -1,6 +1,6 @@
 import type { AppConfig, ChatPermission, PermissionMode } from "./config.js";
 import { FEEDBACK_ERRORS, FEEDBACK_MAX_CHARS } from "./feedback.js";
-import { localTranscriptionEnabled, mcpResourceUrl } from "./config.js";
+import { isTinyAsrTranscriptionUrl, localTranscriptionEnabled, mcpResourceUrl } from "./config.js";
 import { canRead } from "./permissions.js";
 import { COUNTRY_OPTIONS, findCountry, inferCountryCode, isLidJid, nationalPhonePart } from "./phone.js";
 import type { ActiveAgentRow, ChatListCounts, ChatPageResult, ChatRow, McpUsageSummary, PrivacySummary } from "./store.js";
@@ -1025,6 +1025,9 @@ function renderMediaPrivacyText(config: AppConfig): string {
   const base =
     "Imagens, vídeos, áudios, documentos e figurinhas não ficam guardados. O assistente só baixa quando pede para ver ou transcrever, e apenas de conversas liberadas. O arquivo é processado só em memória temporária e descartado logo depois.";
   if (localTranscriptionEnabled(config)) {
+    if (isTinyAsrTranscriptionUrl(config.transcribeUrl)) {
+      return `${base} A transcrição roda no próprio servidor do Zapiro (TinyASR local), sem serviço externo e sem detecção automática de idioma. O motor TinyASR e seus modelos são Apache 2.0 (treinados principalmente com YODAS v3, CC BY 3.0; detecção de voz Silero VAD, MIT).`;
+    }
     return `${base} A transcrição roda no próprio servidor do Zapiro (Whisper local), sem serviço externo.`;
   }
   if (config.transcribeUrl) {

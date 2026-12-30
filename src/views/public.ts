@@ -1,9 +1,12 @@
 import type { AppConfig } from "../config.js";
-import { externalTranscriptionEnabled, localTranscriptionEnabled } from "../config.js";
+import { externalTranscriptionEnabled, isTinyAsrTranscriptionUrl, localTranscriptionEnabled } from "../config.js";
 import { esc, ICONS, OPEN_SOURCE_URL, publicLayout, unofficialApiCallout } from "./layout.js";
 
 function transcribeDisclosure(config: AppConfig): string {
   if (localTranscriptionEnabled(config)) {
+    if (isTinyAsrTranscriptionUrl(config.transcribeUrl)) {
+      return `TinyASR local (ativo neste servidor): a transcrição roda no próprio servidor do Zapiro, sem serviço externo e sem detecção automática de idioma — quando nenhum idioma é pedido, usa o padrão configurado (português por padrão). Só o áudio pedido pelo assistente é processado, em memória temporária, e o buffer é zerado logo depois. O motor TinyASR e seus modelos são Apache 2.0; os modelos foram treinados principalmente com o YODAS v3 (CC BY 3.0) e a detecção de voz usa Silero VAD (MIT).`;
+    }
     return `Whisper local (ativo neste servidor): a transcrição roda no próprio servidor do Zapiro, sem serviço externo. Só o áudio pedido pelo assistente é processado, em memória temporária, e o buffer é zerado logo depois.`;
   }
   if (config.transcribeUrl) {
@@ -20,6 +23,9 @@ function transcribeDisclosure(config: AppConfig): string {
 
 function securityMediaTranscription(config: AppConfig): string {
   if (localTranscriptionEnabled(config)) {
+    if (isTinyAsrTranscriptionUrl(config.transcribeUrl)) {
+      return `A transcrição, quando ligada, roda no TinyASR local deste servidor, sem serviço externo e sem detecção automática de idioma.`;
+    }
     return `A transcrição, quando ligada, roda no Whisper local deste servidor, sem serviço externo.`;
   }
   if (config.transcribeUrl) {

@@ -43,6 +43,9 @@ services:
     # O subdiretório uploads é criado pelo app com 0700 e validado (dono/modo).
     tmpfs:
       - /tmp/zapiro-media:size=64m,mode=1777
+    networks:
+      - default
+      - tinyasr-internal
     cap_drop:
       - ALL
     security_opt:
@@ -158,6 +161,44 @@ services:
       timeout: 10s
       retries: 5
       start_period: 120s
+
+  # Transcrição local alternativa com TinyASR (experimental, perfil "tinyasr"). Não sobe por padrão.
+  # Para usar: docker compose --profile tinyasr up -d --build transcribe-tinyasr
+  # e no .env: TRANSCRIBE_URL=http://transcribe-tinyasr:8000 (TRANSCRIBE_MODEL é ignorado pelo TinyASR).
+  # Sem porta publicada e sem autenticação: fica só na rede interna tinyasr-internal, compartilhada apenas com o app.
+  # Ver transcribe-tinyasr/README.md.
+  transcribe-tinyasr:
+    profiles: ["tinyasr"]
+    build: ./transcribe-tinyasr
+    restart: unless-stopped
+    logging: *default-logging
+    init: true
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: "1.5"
+    pids_limit: 128
+    environment:
+      TINYASR_THREADS: "1"
+      TINYASR_DEFAULT_LANGUAGE: ${TRANSCRIBE_LANGUAGE:-pt}
+    read_only: true
+    # 64m comporta dois uploads de 25 MB no fallback de M4A/MP4 com moov no fim.
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    networks:
+      - tinyasr-internal
+
+networks:
+  default:
+  tinyasr-internal:
+    internal: true
 
 volumes:
   app_pg:
