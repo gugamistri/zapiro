@@ -357,6 +357,26 @@ describe("Conexão simplificada e privacidade compacta", () => {
     await seedPairing("erro-upstream@example.com");
     const cookie = login("erro-upstream@example.com");
     const generic = "Não foi possível iniciar a conexão agora. Tente novamente em instantes.";
+    // O formulário de feedback do painel tem esta palavra no placeholder; o erro não pode vazar.
+    const feedbackPlaceholder = 'placeholder="Ex.: a busca funcionou bem, mas a transcrição de áudio falhou..."';
+    const expectGenericError = (html: string) => {
+      const alertMatch = /<div class="callout callout-danger" role="alert">[\s\S]*?<div>([\s\S]*?)<\/div><\/div>/.exec(html);
+      expect(alertMatch, "alerta de erro do pareamento").not.toBeNull();
+      const alert = alertMatch![0];
+      expect(alert).toContain(generic);
+      expect(alert.toLowerCase()).not.toContain("falhou");
+      expect(alert.toLowerCase()).not.toContain("wuzapi");
+      expect(alert).not.toContain("/session/pairphone");
+      expect(alert).not.toContain("500");
+      expect(alert).not.toContain("boom");
+
+      expect(html).toContain(feedbackPlaceholder);
+      const withoutPlaceholder = html.replaceAll(feedbackPlaceholder, "");
+      expect(withoutPlaceholder).not.toContain("falhou");
+      expect(withoutPlaceholder.toLowerCase()).not.toContain("wuzapi");
+      expect(withoutPlaceholder).not.toContain("/session/pairphone");
+      expect(withoutPlaceholder).not.toContain("500 boom");
+    };
 
     for (const message of [
       "WuzAPI /session/pairphone falhou: 500 boom",
@@ -372,11 +392,7 @@ describe("Conexão simplificada e privacidade compacta", () => {
         phone: "11 99999-9999",
       });
       expect(res.status).toBe(400);
-      const html = await res.text();
-      expect(html).toContain(generic);
-      expect(html).not.toContain("falhou");
-      expect(html.toLowerCase()).not.toContain("wuzapi");
-      expect(html).not.toContain("/session/pairphone");
+      expectGenericError(await res.text());
     }
 
     wuz.connect = async () => {
@@ -384,10 +400,7 @@ describe("Conexão simplificada e privacidade compacta", () => {
     };
     const qr = await postForm("/pair/qr", cookie, { accept_risk: "1" });
     expect(qr.status).toBe(400);
-    const qrHtml = await qr.text();
-    expect(qrHtml).toContain(generic);
-    expect(qrHtml).not.toContain("falhou");
-    expect(qrHtml.toLowerCase()).not.toContain("wuzapi");
+    expectGenericError(await qr.text());
   });
 
   it("preserva as mensagens de validação nossas no pareamento", async () => {

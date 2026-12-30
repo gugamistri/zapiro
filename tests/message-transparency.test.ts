@@ -20,6 +20,29 @@ const HOUR = 3600_000;
 const LIA = "5511911111111@s.whatsapp.net";
 const GROUP = "120363000000000001@g.us";
 
+function validAudioWav(seconds = 0.5) {
+  const sampleRate = 8000;
+  const dataSize = Math.floor(seconds * sampleRate) * 2;
+  const wav = Buffer.alloc(44 + dataSize);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(36 + dataSize, 4);
+  wav.write("WAVE", 8);
+  wav.write("fmt ", 12);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(dataSize, 40);
+  const marker = Buffer.from("VALID-AUDIO-UNIQUE");
+  marker.copy(wav, 44);
+  for (let i = 44 + marker.length; i < wav.length; i++) wav[i] = i % 251;
+  return wav;
+}
+
 interface Ctx {
   db: Db;
   store: Store;
@@ -660,6 +683,8 @@ describe("revogação de undecryptable e placeholders", () => {
 
 describe("áudio: transcrição e transparência", () => {
   it("falha de transcrição e download indisponível explicam o problema; sucesso fica [áudio]", async () => {
+    const validAudio = validAudioWav();
+    ctx.wuz.audioBytes = validAudio;
     const user = await seedConnected("audio@example.com");
     await ctx.store.setChatPermission(user.id, LIA, "read");
     await ctx.store.ingestParsed(user.id, {
@@ -683,8 +708,35 @@ describe("áudio: transcrição e transparência", () => {
       unsupported: false,
     });
 
-    const failed = await ctx.store.listMessages(user.id, LIA, 5, true);
+    let failedCalls = 0;
+    const failedCapture: { received: Buffer | null; copy: Buffer | null } = { received: null, copy: null };
+    const failingStore = new Store(
+      ctx.db,
+      ctx.store.config,
+      ctx.wuz,
+      async (audio) => {
+        failedCalls += 1;
+        failedCapture.received = audio;
+        failedCapture.copy = Buffer.from(audio);
+        return "";
+      },
+      ctx.cache,
+    );
+    const failed = await failingStore.listMessages(user.id, LIA, 5, true);
+    expect(failedCalls).toBe(1);
+    expect(failedCapture.copy?.equals(validAudio)).toBe(true);
+    expect(failedCapture.received!.every((byte) => byte === 0)).toBe(true);
+    expect(ctx.wuz.lastAudio?.every((byte) => byte === 0)).toBe(true);
     expect(failed[0]).toMatchObject({
+      kind: "audio",
+      text: "[áudio — o Zapiro não conseguiu transcrever]",
+      readable: false,
+      unsupported: false,
+    });
+
+    // Sem provedor de transcrição configurado, a mensagem é a mesma.
+    const disabled = await ctx.store.listMessages(user.id, LIA, 5, true);
+    expect(disabled[0]).toMatchObject({
       kind: "audio",
       text: "[áudio — o Zapiro não conseguiu transcrever]",
       readable: false,
@@ -704,20 +756,42 @@ describe("áudio: transcrição e transparência", () => {
     });
     ctx.wuz.downloadAudio = originalDownload;
 
+    let successCalls = 0;
+    const successCapture: { received: Buffer | null; copy: Buffer | null } = { received: null, copy: null };
     const successStore = new Store(
       ctx.db,
       ctx.store.config,
       ctx.wuz,
-      async () => "bom dia pessoal",
+      async (audio) => {
+        successCalls += 1;
+        successCapture.received = audio;
+        successCapture.copy = Buffer.from(audio);
+        return "bom dia pessoal";
+      },
       ctx.cache,
     );
     const success = await successStore.listMessages(user.id, LIA, 5, true);
+    expect(successCalls).toBe(1);
+    expect(successCapture.copy?.equals(validAudio)).toBe(true);
+    expect(successCapture.received!.every((byte) => byte === 0)).toBe(true);
+    expect(ctx.wuz.lastAudio?.every((byte) => byte === 0)).toBe(true);
     expect(success[0]).toMatchObject({
       kind: "audio",
       text: "[áudio] bom dia pessoal",
       readable: true,
       unsupported: false,
     });
+
+    const cached = await ctx.cache.get(user.id, ctx.store.jidHash(LIA), "a1");
+    expect(cached).toBeTruthy();
+    expect(cached!.payload.startsWith("v1.")).toBe(true);
+    const decoded = decryptText(ctx.store.config.messageEncryptionKey, cached!.payload);
+    expect(decoded).not.toContain("VALID-AUDIO-UNIQUE");
+    for (const audio of [validAudio, successCapture.copy!]) {
+      const encoded = audio.toString("base64");
+      expect(decoded).not.toContain(encoded.slice(0, 80));
+      expect(decoded).not.toContain(encoded.slice(-80));
+    }
   });
 
   it("busca usa a frase de get_media para áudio baixável e mantém transcrição já existente", async () => {

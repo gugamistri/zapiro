@@ -108,8 +108,25 @@ describe("Melhorias de UX do painel mobile e sincronização de contatos", () =>
     const cookie = await login("topo@example.com");
     const html = await (await fetch(`${base}/`, { headers: { cookie } })).text();
 
-    expect(html).toContain("5511••••0001");
-    expect(html).not.toContain("WhatsApp conectado");
+    // O rótulo visível do topo continua sendo o telefone mascarado (4+4).
+    const topButtonStart = html.indexOf('<button type="button" class="conn-pill conn-pill-btn"');
+    expect(topButtonStart).toBeGreaterThan(-1);
+    const topButtonEnd = html.indexOf("</button>", topButtonStart);
+    const topButton = html.slice(topButtonStart, topButtonEnd);
+    expect(topButton).toContain('<span class="conn-pill-label">5511••••0001</span>');
+    expect(topButton).not.toContain("WhatsApp conectado");
+
+    // "WhatsApp conectado" fica só no popover inicializado oculto.
+    const popoverStart = html.indexOf(
+      '<div class="conn-popover" id="conn-status-popover" role="dialog" aria-labelledby="conn-status-title" hidden>',
+    );
+    expect(popoverStart).toBeGreaterThan(-1);
+    const headerEnd = html.indexOf("</header>", popoverStart);
+    const popoverRegion = html.slice(popoverStart, headerEnd);
+    expect(popoverRegion).toContain("WhatsApp conectado");
+    expect(html.slice(0, popoverStart) + html.slice(headerEnd)).not.toContain("WhatsApp conectado");
+    expect(html.match(/WhatsApp conectado/g)?.length).toBe(1);
+
     expect(html).not.toContain("5511900000001");
     expect(store.accountPhone(await store.getAccount(user.id))).toBe("5511900000001");
   });

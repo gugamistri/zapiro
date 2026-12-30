@@ -263,8 +263,22 @@ describe("Agentes: always-on, guia compacto, rodapé simples e plural correto", 
     expect(html).toContain("Como conectar");
     expect(text).toContain("configurações de conectores do assistente");
     expect(text).not.toMatch(/\bMCP\b/);
-    expect(text).toContain("listar conversas, ler, buscar e enviar mensagens");
-    for (const tool of ["list_chats", "get_messages", "search_messages", "send_message"]) expect(html).not.toContain(tool);
+    expect(text).toContain(
+      "exatamente 9 ações: listar conversas, ler, buscar, sincronizar histórico, ver ou transcrever mídia, enviar mensagens, enviar imagens ou PDF, preparar link para enviar arquivo e enviar feedback",
+    );
+    for (const tool of [
+      "list_chats",
+      "get_messages",
+      "search_messages",
+      "send_message",
+      "send_media",
+      "prepare_media_upload",
+      "sync_chat_history",
+      "get_media",
+      "send_feedback",
+    ]) {
+      expect(html).not.toContain(tool);
+    }
     expect(html).toContain("Nenhum conectado");
     expect(html).not.toContain("ativo(s)");
   });
