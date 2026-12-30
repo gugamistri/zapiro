@@ -14,12 +14,36 @@ import { disconnectAndWipe } from "../src/wipe.js";
 import { FakeWuzapi } from "./fake-wuzapi.js";
 import { createPgliteDb } from "./pglite-db.js";
 
+function validAudioWav(seconds = 0.5) {
+  const sampleRate = 8000;
+  const dataSize = Math.floor(seconds * sampleRate) * 2;
+  const wav = Buffer.alloc(44 + dataSize);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(36 + dataSize, 4);
+  wav.write("WAVE", 8);
+  wav.write("fmt ", 12);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(dataSize, 40);
+  const marker = Buffer.from("VALID-AUDIO-UNIQUE");
+  marker.copy(wav, 44);
+  for (let i = 44 + marker.length; i < wav.length; i++) wav[i] = i % 251;
+  return wav;
+}
+
 interface Ctx {
   db: Db;
   store: Store;
   wuz: FakeWuzapi;
   server: Server;
   base: string;
+  transcriberState: { calls: number; audio: Buffer | null; copy: Buffer | null };
 }
 
 let ctx: Ctx;
@@ -52,11 +76,15 @@ beforeEach(async () => {
     MESSAGE_ENCRYPTION_KEY: "a".repeat(64),
     TRANSCRIBE_PROVIDER: "none",
   });
+  const transcriberState: Ctx["transcriberState"] = { calls: 0, audio: null, copy: null };
   const store = new Store(
     db,
     config,
     wuz,
     createTranscriber(config, async (audio) => {
+      transcriberState.calls += 1;
+      transcriberState.audio = audio;
+      transcriberState.copy = Buffer.from(audio);
       expect(audio.equals(wuz.audioBytes)).toBe(true);
       return "reunião amanhã às dez";
     }),
@@ -67,7 +95,7 @@ beforeEach(async () => {
     auth: createTestAuth(),
   });
   const server = await listen(app, port);
-  ctx = { db, store, wuz, server, base };
+  ctx = { db, store, wuz, server, base, transcriberState };
 });
 
 afterEach(async () => {
@@ -380,6 +408,8 @@ describe("fase 1", () => {
   });
 
   it("transcreve áudio sob demanda e descarta o binário", async () => {
+    const validAudio = validAudioWav();
+    ctx.wuz.audioBytes = validAudio;
     const user = await seedConnected("eva@example.com");
     await ctx.store.ingestParsed(user.id, {
       waId: "a1",
@@ -397,6 +427,9 @@ describe("fase 1", () => {
     const messages = await ctx.store.listMessages(user.id, "5511911111111@s.whatsapp.net", 5, true);
     expect(String(messages[0]?.text)).toContain("reunião amanhã");
     expect(ctx.wuz.downloads).toBe(1);
+    expect(ctx.transcriberState.calls).toBe(1);
+    expect(ctx.transcriberState.copy?.equals(validAudio)).toBe(true);
+    expect(ctx.transcriberState.audio?.every((byte) => byte === 0)).toBe(true);
     expect(ctx.wuz.lastAudio?.every((byte) => byte === 0)).toBe(true);
 
     // Mensagens não ficam no Postgres; o cache efêmero guarda só payload criptografado, sem bytes de áudio.
@@ -405,8 +438,12 @@ describe("fase 1", () => {
     expect(cached).toBeTruthy();
     expect(cached!.payload.startsWith("v1.")).toBe(true);
     const decoded = decryptText(ctx.store.config.messageEncryptionKey, cached!.payload);
-    expect(decoded.includes("ZmFrZS1hdWRpby")).toBe(false);
-    expect(decoded.includes("fake-audio")).toBe(false);
+    expect(decoded).not.toContain("VALID-AUDIO-UNIQUE");
+    for (const audio of [validAudio, ctx.transcriberState.copy!]) {
+      const encoded = audio.toString("base64");
+      expect(decoded).not.toContain(encoded.slice(0, 80));
+      expect(decoded).not.toContain(encoded.slice(-80));
+    }
   });
 
   it("criptografa texto e apaga mensagens expiradas", async () => {
@@ -540,17 +577,31 @@ describe("fase 1", () => {
     const cssRes = await fetch(`${ctx.base}/styles.css`);
     expect(cssRes.status).toBe(200);
     const css = await cssRes.text();
-    const selectors = css
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .split("}")
-      .map((rule) => rule.split("{")[0]?.trim() ?? "")
-      .filter(Boolean)
-      .flatMap((group) => group.split(",").map((s) => s.trim()));
+    // Captura os seletores de todas as regras, inclusive dentro de @media.
+    const selectors = [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{/g)]
+      .flatMap((match) => (match[1] ?? "").split(";").at(-1)!.split(","))
+      .map((sel) => sel.trim())
+      .filter(Boolean);
 
+    // O botão de status do painel usa uma classe própria, ausente nas páginas do Clerk.
+    const panelStatusButton = /^button\.conn-pill-btn(?::hover|:focus-visible|\[aria-expanded="true"\])?$/;
     const bareInteractiveOrText = selectors.filter((sel) =>
-      /^(input|select|button|label|p|h1|a)(\b|:|\.|\[|$)/.test(sel),
+      /^(input|select|button|label|p|h1|a)(\b|:|\.|\[|$)/.test(sel) && !panelStatusButton.test(sel),
     );
     expect(bareInteractiveOrText).toEqual([]);
+
+    // A classe usada para estilizar o botão do painel é exclusiva dele, não dos componentes do Clerk.
+    expect(selectors.some((sel) => panelStatusButton.test(sel))).toBe(true);
+    await seedConnected("css-clerk@example.com");
+    const cookie = await login("css-clerk@example.com");
+    const panelHtml = await (await fetch(`${ctx.base}/?tab=agentes`, { headers: { cookie } })).text();
+    const loginHtml = await (await fetch(`${ctx.base}/login`)).text();
+    const signupHtml = await (await fetch(`${ctx.base}/signup`)).text();
+    for (const className of ["conn-pill-btn"]) {
+      expect(panelHtml).toContain(className);
+      expect(loginHtml).not.toContain(className);
+      expect(signupHtml).not.toContain(className);
+    }
   });
 
   it("vincula usuário Clerk pelo e-mail e preserva conta existente", async () => {
