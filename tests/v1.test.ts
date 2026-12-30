@@ -186,7 +186,7 @@ describe("fase 1", () => {
     expect(denied.headers.get("www-authenticate") ?? "").toContain("resource_metadata");
   });
 
-  it("completa OAuth com PKCE e lista exatamente 7 tools", async () => {
+  it("completa OAuth com PKCE e lista exatamente 9 tools", async () => {
     const cookie = await login("ana@example.com");
     const token = await oauthToken(cookie);
     const listed = await mcp(token, "tools/list");
@@ -247,7 +247,7 @@ describe("fase 1", () => {
     if (tools.length) {
       expect(tools.sort()).toEqual([...MCP_TOOL_NAMES].sort());
     }
-    expect(MCP_TOOL_NAMES).toHaveLength(7);
+    expect(MCP_TOOL_NAMES).toHaveLength(9);
   });
 
   it("grupo novo nasce em só leitura e chat bloqueado explicitamente não vaza", async () => {

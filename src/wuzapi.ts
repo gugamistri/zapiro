@@ -37,6 +37,10 @@ export interface WuzapiClient {
   /** Resolve o @lid de um telefone (GET /user/lid/<phone>), usado para nomear o próprio chat. */
   getLidForPhone(token: string, phone: string): Promise<string | null>;
   sendText(token: string, input: { phone: string; body: string; replyTo?: { stanzaId: string; participant: string } }): Promise<{ id: string }>;
+  /** Envia imagem (data URL data:image/...) pelo WuzAPI 1.1.2 (POST /chat/send/image). */
+  sendImage(token: string, input: { phone: string; image: string; caption?: string }): Promise<{ id: string }>;
+  /** Envia documento (data URL) pelo WuzAPI 1.1.2 (POST /chat/send/document). */
+  sendDocument(token: string, input: { phone: string; document: string; fileName: string; mimeType: string; caption?: string }): Promise<{ id: string }>;
   downloadMedia(token: string, kind: MediaKind, media: MediaDescriptor): Promise<Buffer>;
   downloadAudio(token: string, media: MediaDescriptor): Promise<Buffer>;
   /**
@@ -612,6 +616,32 @@ export function createWuzapiClient(baseUrl: string, adminToken: string, fetchImp
         body.ContextInfo = { StanzaId: input.replyTo.stanzaId, Participant: input.replyTo.participant };
       }
       const data = await call<{ Id?: string }>("/chat/send/text", { method: "POST", body: JSON.stringify(body) }, token);
+      return { id: String(data.Id ?? "") };
+    },
+    async sendImage(token, input) {
+      if (!input.image.startsWith("data:image/")) {
+        throw new Error("Imagem precisa usar data URL data:image/...");
+      }
+      const body: Record<string, unknown> = {
+        Phone: input.phone,
+        Image: input.image,
+        Caption: input.caption ?? "",
+      };
+      const data = await call<{ Id?: string }>("/chat/send/image", { method: "POST", body: JSON.stringify(body) }, token);
+      return { id: String(data.Id ?? "") };
+    },
+    async sendDocument(token, input) {
+      if (!input.document.startsWith("data:application/pdf")) {
+        throw new Error("Documento precisa usar data URL data:application/pdf...");
+      }
+      const body: Record<string, unknown> = {
+        Phone: input.phone,
+        Document: input.document,
+        FileName: input.fileName,
+        MimeType: input.mimeType,
+        Caption: input.caption ?? "",
+      };
+      const data = await call<{ Id?: string }>("/chat/send/document", { method: "POST", body: JSON.stringify(body) }, token);
       return { id: String(data.Id ?? "") };
     },
     async downloadMedia(token, kind, media) {

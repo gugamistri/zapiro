@@ -1453,3 +1453,269 @@
   window.addEventListener("resize", reposition);
   window.addEventListener("scroll", reposition, true);
 })();
+
+/* ---------------- Envio de arquivo pelo painel (modal) ---------------- */
+(() => {
+  const modal = document.getElementById("send-media-modal");
+  const openBtn = document.querySelector("[data-send-media-open]");
+  if (!modal || !openBtn) return;
+  const form = modal.querySelector("[data-send-media-form]");
+  const fileInput = modal.querySelector("[data-media-file]");
+  const preview = modal.querySelector("[data-media-preview]");
+  const statusEl = modal.querySelector("[data-send-media-status]");
+  const submitBtn = modal.querySelector("[data-send-media-submit]");
+  const closeBtn = modal.querySelector("[data-send-media-close]");
+  let opener = null;
+  let previewUrl = null;
+
+  function notify(message, isError = false) {
+    const root = document.getElementById("toast-root");
+    if (!root) return;
+    const el = document.createElement("div");
+    el.className = isError ? "toast is-error" : "toast";
+    el.setAttribute("role", isError ? "alert" : "status");
+    el.textContent = message;
+    root.appendChild(el);
+    setTimeout(() => el.remove(), isError ? 6000 : 3200);
+  }
+
+  function setStatus(message, isError = false) {
+    if (!statusEl) return;
+    statusEl.textContent = message;
+    statusEl.classList.toggle("is-error", isError);
+  }
+
+  function clearPreview() {
+    if (previewUrl) {
+      window.URL.revokeObjectURL(previewUrl);
+      previewUrl = null;
+    }
+    if (preview) {
+      preview.innerHTML = "";
+      preview.hidden = true;
+    }
+  }
+
+  function showPreview(file) {
+    clearPreview();
+    if (!file || !preview) return;
+    preview.hidden = false;
+    const isImage = (file.type && file.type.startsWith("image/")) || /\.(jpe?g|png|webp)$/i.test(file.name || "");
+    if (isImage) {
+      previewUrl = window.URL.createObjectURL(file);
+      const img = document.createElement("img");
+      img.src = previewUrl;
+      img.alt = "Prévia do arquivo selecionado";
+      img.className = "send-media-preview-img";
+      preview.appendChild(img);
+    } else {
+      const label = document.createElement("span");
+      label.className = "send-media-preview-file";
+      label.textContent = file.name || "Arquivo selecionado";
+      preview.appendChild(label);
+    }
+  }
+
+  function sizeLimitFor(file) {
+    const type = (file.type || "").toLowerCase();
+    const name = (file.name || "").toLowerCase();
+    if (type === "application/pdf" || name.endsWith(".pdf")) return 10 * 1024 * 1024;
+    if (type.startsWith("image/") || /\.(jpe?g|png|webp)$/i.test(name)) return 5 * 1024 * 1024;
+    return 10 * 1024 * 1024;
+  }
+
+  function openModal() {
+    if (openBtn.disabled) return;
+    opener = openBtn;
+    modal.hidden = false;
+    document.body.classList.add("modal-open");
+    setStatus("");
+    const firstField = modal.querySelector("select, input, textarea, button");
+    if (firstField && typeof firstField.focus === "function") firstField.focus();
+  }
+
+  function closeModal() {
+    if (modal.hidden) return;
+    clearPreview();
+    if (fileInput) fileInput.value = "";
+    setStatus("");
+    modal.hidden = true;
+    document.body.classList.remove("modal-open");
+    if (opener && typeof opener.focus === "function") opener.focus();
+    opener = null;
+  }
+
+  openBtn.addEventListener("click", openModal);
+  if (closeBtn) closeBtn.addEventListener("click", closeModal);
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal) closeModal();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !modal.hidden) {
+      event.preventDefault();
+      closeModal();
+    }
+  });
+  if (fileInput) {
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files && fileInput.files[0];
+      setStatus("");
+      showPreview(file || null);
+    });
+  }
+
+  if (!form) return;
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const chatSelect = form.querySelector('select[name="chat"]');
+    const captionInput = form.querySelector('textarea[name="caption"]');
+    const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+    const chatId = chatSelect ? String(chatSelect.value || "") : "";
+    if (!chatId) {
+      setStatus("Escolha uma conversa liberada como Ler e enviar.", true);
+      return;
+    }
+    if (!file) {
+      setStatus("Escolha um arquivo para enviar.", true);
+      return;
+    }
+    if (file.size > sizeLimitFor(file)) {
+      setStatus("Este arquivo passa do limite de 5 MB para imagens ou 10 MB para PDF.", true);
+      return;
+    }
+    const caption = captionInput ? String(captionInput.value || "") : "";
+    const params = new window.URLSearchParams();
+    params.set("chat", chatId);
+    const headers = {
+      "Content-Type": file.type || "application/octet-stream",
+      "X-Zapiro-Filename": encodeURIComponent(file.name || "arquivo"),
+    };
+    if (caption.trim()) headers["X-Zapiro-Caption"] = encodeURIComponent(caption.trim());
+    if (submitBtn) submitBtn.disabled = true;
+    setStatus("Enviando arquivo…");
+    try {
+      const res = await fetch(`/api/send-media?${params.toString()}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Não foi possível enviar o arquivo.");
+      clearPreview();
+      if (fileInput) fileInput.value = "";
+      if (captionInput) captionInput.value = "";
+      modal.hidden = true;
+      document.body.classList.remove("modal-open");
+      notify(data.message || "Arquivo enviado.");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Não foi possível enviar o arquivo.", true);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+})();
+
+/* ---------------- Página de envio por link (send_media/prepare_media_upload) ---------------- */
+(() => {
+  const form = document.querySelector("[data-send-media]");
+  if (!form) return;
+  const token = form.getAttribute("data-send-media-token") || window.location.pathname.split("/").pop() || "";
+  const fileInput = form.querySelector("[data-media-file]");
+  const captionInput = form.querySelector('textarea[name="caption"]');
+  const preview = form.querySelector("[data-media-preview]");
+  const statusEl = form.querySelector("[data-send-media-status]");
+  const submitBtn = form.querySelector("[data-send-media-submit]");
+  let previewUrl = null;
+
+  function setStatus(message, isError = false) {
+    if (!statusEl) return;
+    statusEl.textContent = message;
+    statusEl.classList.toggle("is-error", isError);
+  }
+
+  function clearPreview() {
+    if (previewUrl) {
+      window.URL.revokeObjectURL(previewUrl);
+      previewUrl = null;
+    }
+    if (preview) {
+      preview.innerHTML = "";
+      preview.hidden = true;
+    }
+  }
+
+  function showPreview(file) {
+    clearPreview();
+    if (!file || !preview) return;
+    preview.hidden = false;
+    const isImage = (file.type && file.type.startsWith("image/")) || /\.(jpe?g|png|webp)$/i.test(file.name || "");
+    if (isImage) {
+      previewUrl = window.URL.createObjectURL(file);
+      const img = document.createElement("img");
+      img.src = previewUrl;
+      img.alt = "Prévia do arquivo selecionado";
+      img.className = "send-media-preview-img";
+      preview.appendChild(img);
+    } else {
+      const label = document.createElement("span");
+      label.className = "send-media-preview-file";
+      label.textContent = file.name || "Arquivo selecionado";
+      preview.appendChild(label);
+    }
+  }
+
+  function sizeLimitFor(file) {
+    const type = (file.type || "").toLowerCase();
+    const name = (file.name || "").toLowerCase();
+    if (type === "application/pdf" || name.endsWith(".pdf")) return 10 * 1024 * 1024;
+    if (type.startsWith("image/") || /\.(jpe?g|png|webp)$/i.test(name)) return 5 * 1024 * 1024;
+    return 10 * 1024 * 1024;
+  }
+
+  if (fileInput) {
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files && fileInput.files[0];
+      setStatus("");
+      showPreview(file || null);
+    });
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+    if (!file) {
+      setStatus("Escolha um arquivo para enviar.", true);
+      return;
+    }
+    if (file.size > sizeLimitFor(file)) {
+      setStatus("Este arquivo passa do limite de 5 MB para imagens ou 10 MB para PDF.", true);
+      return;
+    }
+    const caption = captionInput ? String(captionInput.value || "") : "";
+    const headers = {
+      "Content-Type": file.type || "application/octet-stream",
+      "X-Zapiro-Filename": encodeURIComponent(file.name || "arquivo"),
+    };
+    if (caption.trim()) headers["X-Zapiro-Caption"] = encodeURIComponent(caption.trim());
+    if (submitBtn) submitBtn.disabled = true;
+    setStatus("Enviando arquivo…");
+    try {
+      const res = await fetch(`/send-media/${encodeURIComponent(token)}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Não foi possível enviar o arquivo.");
+      clearPreview();
+      if (fileInput) fileInput.value = "";
+      setStatus(data.message || "Arquivo enviado.");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Não foi possível enviar o arquivo.", true);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+})();

@@ -394,6 +394,11 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
                   <td>Zero armazenamento do arquivo. Só metadados criptografados (endereço e chave para baixar, sem o arquivo) no cache temporário. O assistente baixa a mídia só quando pede, e só de conversas liberadas. O arquivo é processado em memória temporária e descartado em seguida.</td>
                 </tr>
                 <tr>
+                  <td>Imagem ou PDF enviados</td>
+                  <td><strong>Zero armazenamento</strong>: não ficam guardados. O arquivo é apenas verificado e processado em memória temporária; imagens são reencodificadas em memória temporária para remover EXIF/GPS (WebP é enviado como JPEG) e o arquivo é descartado em seguida. No fluxo de upload em duas etapas, o arquivo temporário fica em tmpfs e é apagado logo após o uso.</td>
+                  <td>Conferir tipo e tamanho, remover metadados de imagem e enviar pelo WhatsApp somente em conversas liberadas como Ler e enviar. Nenhum byte do arquivo vai para o cache de mensagens nem para o banco.</td>
+                </tr>
+                <tr>
                   <td>Feedback sobre o Zapiro</td>
                   <td>Banco Postgres interno: seu e-mail, o texto enviado (até 1.000 caracteres), a origem (painel ou assistente), o nome do assistente quando enviado por ele e a data</td>
                   <td>Entender o que funciona bem ou não no Zapiro e melhorar o produto. Só é gravado quando você envia um feedback pelo painel ou quando um assistente conectado envia um pela tool de feedback.</td>
@@ -401,7 +406,7 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
                 <tr>
                   <td>Registro de envio (<code>send_log</code>)</td>
                   <td>Hash SHA-256 do conteúdo + hash HMAC-SHA256 do chat (sem telefone)</td>
-                  <td>Aplicar a trava anti-spam (máximo de 5 destinatários para a mesma mensagem em 24h).</td>
+                  <td>Aplicar a trava anti-spam (máximo de 5 destinatários para a mesma mensagem em 24h; para arquivos, no máximo 5 conversas para o mesmo arquivo em 24h, além de no máximo 10 envios de mídia por hora e 30 por dia).</td>
                 </tr>
               </tbody>
             </table>
@@ -437,6 +442,7 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
             <li><strong>E-mail transacional:</strong> ${mailDisclosure()}</li>
             <li><strong>Transcrição de áudio (opcional):</strong> ${transcribeDisclosure(config)}</li>
             <li>Mídia sob demanda: imagem, vídeo, áudio, documento e figurinha só são baixados quando o assistente pede para ver ou transcrever, e apenas de conversas que você liberou. O arquivo é processado em memória temporária e descartado logo depois.</li>
+            <li>Imagem ou PDF enviados: não ficam armazenados. O arquivo é verificado, imagens são reencodificadas em memória temporária para remover EXIF/GPS (WebP vira JPEG) e tudo é descartado em seguida; uploads temporários do fluxo em duas etapas ficam em tmpfs e são apagados após o uso.</li>
             <li><strong>Agentes de IA autorizados por você (OAuth 2.1):</strong> quando você clica em <em>Permitir</em> na tela de autorização OAuth, o agente passa a receber apenas os dados das conversas que você liberou. O tratamento posterior dessas informações pelo agente segue a política de privacidade do próprio provedor do agente que você escolheu.</li>
           </ul>
         </section>
@@ -583,7 +589,7 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               </tr>
               <tr>
                 <td><strong>Mídia e áudios</strong></td>
-                <td>Nenhum arquivo de áudio, imagem, vídeo ou documento é persistido. O download ocorre só quando o assistente pede (tool <code>get_media</code>) e só em conversas liberadas. O processamento fica em memória temporária; vídeo pode usar arquivo temporário que é apagado ao terminar. Os buffers são zerados em seguida. ${securityMediaTranscription(config)}</td>
+                <td>Nenhum arquivo de áudio, imagem, vídeo ou documento é persistido. O download ocorre só quando o assistente pede (tool <code>get_media</code>) e só em conversas liberadas. O processamento fica em memória temporária; vídeo pode usar arquivo temporário que é apagado ao terminar. No envio (tools <code>send_media</code> e <code>prepare_media_upload</code>, além do painel), a imagem ou o PDF não é guardado: é verificado, a imagem é reencodificada em memória temporária para remover EXIF/GPS (WebP vira JPEG) e descartado; o upload em duas etapas usa tmpfs temporário apagado em seguida. Os buffers são zerados. ${securityMediaTranscription(config)}</td>
               </tr>
               <tr>
                 <td><strong>Autenticação do painel</strong></td>
@@ -595,11 +601,11 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               </tr>
               <tr>
                 <td><strong>Isolamento das ferramentas do agente</strong></td>
-                <td>São 7 tools: <code>list_chats</code>, <code>get_messages</code>, <code>search_messages</code>, <code>send_message</code>, <code>sync_chat_history</code>, <code>get_media</code> e <code>send_feedback</code>. Nenhuma tool consegue alterar permissões ou modo da conta.</td>
+                <td>São 9 tools: <code>list_chats</code>, <code>get_messages</code>, <code>search_messages</code>, <code>send_message</code>, <code>send_media</code>, <code>prepare_media_upload</code>, <code>sync_chat_history</code>, <code>get_media</code> e <code>send_feedback</code>. Nenhuma tool consegue alterar permissões ou modo da conta.</td>
               </tr>
               <tr>
                 <td><strong>Travas fixas de envio</strong></td>
-                <td>(1) Chat explicitamente em <em>Ler e enviar</em>; (2) chat já existente no histórico; (3) limite máximo de 5 destinatários distintos para a mesma mensagem normalizada em 24 horas.</td>
+                <td>(1) Chat explicitamente em <em>Ler e enviar</em>; (2) chat já existente no histórico; (3) limite máximo de 5 destinatários distintos para a mesma mensagem normalizada em 24 horas; (4) para imagem/PDF, no máximo 5 conversas para o mesmo arquivo final em 24 horas, 10 envios de mídia por hora e 30 por dia, só em chats <em>Ler e enviar</em>; imagens até 5 MB (reencodificadas, sem EXIF/GPS; WebP vira JPEG) e PDF até 10 MB.</td>
               </tr>
               <tr>
                 <td><strong>Isolamento de rede</strong></td>

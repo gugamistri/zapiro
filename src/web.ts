@@ -815,6 +815,8 @@ function renderChatsTab(input: {
   const hasMore = input.chatPage?.hasMore ?? false;
   const nextOffset = input.chatPage?.nextOffset ?? scoped.length;
   const justConnected = Boolean(input.justConnected);
+  const replyChats = scoped.filter((chat) => chat.permission === "reply");
+  const hasReplyChat = replyChats.length > 0;
 
   const listHtml = scoped.length > 0
     ? scoped.map((chat) => renderChatListItem(chat, input.mode, selected?.jid === chat.jid)).join("")
@@ -872,6 +874,7 @@ function renderChatsTab(input: {
           <button type="button" class="chip" data-filter="read" aria-pressed="false">Só leitura</button>
           <button type="button" class="chip" data-filter="blocked" aria-pressed="false">Bloqueados</button>
         </div>
+        <button type="button" class="btn btn-secondary btn-sm send-media-open" data-send-media-open ${hasReplyChat ? "" : "disabled"} aria-haspopup="dialog" aria-controls="send-media-modal">${ICONS.send}<span>Enviar arquivo</span></button>
         <span class="chat-sync-indicator" id="chat-sync-indicator" role="status" aria-live="polite" hidden>Sincronizando ${listNoun}…</span>
         <p class="sr-only" id="chat-results-status" role="status" aria-live="polite"></p>
       </div>
@@ -885,7 +888,38 @@ function renderChatsTab(input: {
         <button type="button" class="btn btn-secondary btn-sm chat-load-more" id="chat-load-more"${hasMore ? "" : " hidden"}>Carregar mais</button>
       </div>
     </aside>
-
+    <div class="modal-backdrop" id="send-media-modal" hidden>
+      <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="send-media-modal-title">
+        <h2 id="send-media-modal-title">Enviar arquivo</h2>
+        <p>Escolha uma conversa liberada como Ler e enviar e um arquivo: imagem JPEG, PNG ou WebP até 5 MB, ou PDF até 10 MB. Imagens são reencodificadas em memória temporária para remover EXIF/GPS e WebP é enviado como JPEG.</p>
+        <form data-send-media-form>
+          <div class="field">
+            <label for="send-media-chat">Conversa</label>
+            <select id="send-media-chat" name="chat" class="select" required>
+              ${replyChats.map((chat) => {
+                const label = chatDisplayLabel({ name: chat.name, jid: chat.jid, is_group: chat.is_group });
+                const masked = chat.is_group || isLidJid(chat.jid) ? "" : obfuscatePhone(chat.jid);
+                return `<option value="${esc(chat.opaqueId)}">${esc(label)}${masked ? ` · ${esc(masked)}` : ""}</option>`;
+              }).join("")}
+            </select>
+          </div>
+          <div class="field">
+            <label for="send-media-caption">Legenda (opcional)</label>
+            <textarea id="send-media-caption" name="caption" rows="2" maxlength="1024" placeholder="Legenda da imagem ou do PDF"></textarea>
+          </div>
+          <div class="field">
+            <label for="send-media-file">Arquivo</label>
+            <input id="send-media-file" type="file" name="file" accept=".jpg,.jpeg,.png,.webp,.pdf" required data-media-file>
+          </div>
+          <div class="send-media-preview" data-media-preview hidden></div>
+          <p class="small muted" data-send-media-status role="status" aria-live="polite"></p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-send-media-close>Cancelar</button>
+            <button type="submit" class="btn btn-primary btn-sm" data-send-media-submit>Enviar</button>
+          </div>
+        </form>
+      </div>
+    </div>
   </div>`;
 }
 
@@ -981,7 +1015,7 @@ function renderAgentsTab(input: {
       ${ICONS.lock}
       <div>
         <strong>O assistente não consegue mudar suas permissões</strong>
-        O Zapiro oferece ao assistente exatamente 6 ações: listar conversas, ler, buscar, sincronizar histórico, ver ou transcrever mídia e enviar mensagens. Permissões só podem ser alteradas aqui neste painel autenticado.
+        O Zapiro oferece ao assistente exatamente 9 ações: listar conversas, ler, buscar, sincronizar histórico, ver ou transcrever mídia, enviar mensagens, enviar imagens ou PDF, preparar link para enviar arquivo e enviar feedback. Permissões só podem ser alteradas aqui neste painel autenticado.
       </div>
     </div>
   </div>`;
@@ -1246,6 +1280,62 @@ export function panelPage(input: {
 
   return baseDocument({
     title: titles[activeTabKey],
+    bodyClass: "app-body",
+    includeScript: true,
+    body,
+  });
+}
+
+export function sendMediaPage(input: {
+  token?: string | null;
+  chatName?: string | null;
+  maskedPhone?: string | null;
+  caption?: string | null;
+  error?: string | null;
+  expiresAt?: string | null;
+}): string {
+  const hasToken = typeof input.token === "string" && input.token.length > 0 && !input.error;
+  const destination = input.chatName || "Conversa";
+  const phoneLine = input.maskedPhone ? `<span class="send-media-phone">${esc(input.maskedPhone)}</span>` : "";
+  const content = hasToken
+    ? `<section class="card stack send-media-card">
+        <div class="stack-sm">
+          <span class="badge badge-navy" style="width:fit-content;">Envio de arquivo</span>
+          <h1>Enviar arquivo para ${esc(destination)}</h1>
+          <p class="doc-meta">${phoneLine}${phoneLine ? " · " : ""}Link temporário e de uso único${input.expiresAt ? ` · expira em ${esc(input.expiresAt)}` : ""}</p>
+        </div>
+        <form class="stack-md send-media-form" data-send-media data-send-media-token="${esc(input.token ?? "")}">
+          <div class="field">
+            <label for="send-media-page-caption">Legenda (opcional)</label>
+            <textarea id="send-media-page-caption" name="caption" rows="2" maxlength="1024" placeholder="Legenda da imagem ou do PDF">${esc(input.caption ?? "")}</textarea>
+          </div>
+          <div class="field">
+            <label for="send-media-page-file">Arquivo</label>
+            <input id="send-media-page-file" type="file" name="file" accept=".jpg,.jpeg,.png,.webp,.pdf" required data-media-file>
+            <span class="small muted">Imagens JPEG, PNG ou WebP até 5 MB; PDF até 10 MB. Imagens perdem EXIF/GPS e WebP vira JPEG antes do envio.</span>
+          </div>
+          <div class="send-media-preview" data-media-preview hidden></div>
+          <p class="small muted" data-send-media-status role="status" aria-live="polite"></p>
+          <div class="modal-actions">
+            <a class="btn btn-secondary btn-sm" href="/?tab=conversas">Cancelar</a>
+            <button type="submit" class="btn btn-primary btn-sm" data-send-media-submit>Enviar</button>
+          </div>
+        </form>
+      </section>`
+    : `<section class="card stack send-media-card">
+        <div class="stack-sm">
+          <span class="badge badge-navy" style="width:fit-content;">Envio de arquivo</span>
+          <h1>${input.error ? "Não foi possível abrir este link" : "Enviar arquivo"}</h1>
+          <p>${esc(input.error ?? "Este link expirou ou já foi usado.")}</p>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="/?tab=conversas">Voltar ao painel</a>
+      </section>`;
+  const body = `<main class="app-main" id="main-content" tabindex="-1">
+      ${content}
+    </main>
+    <div class="toast-root" id="toast-root" aria-live="polite"></div>`;
+  return baseDocument({
+    title: "Enviar arquivo",
     bodyClass: "app-body",
     includeScript: true,
     body,

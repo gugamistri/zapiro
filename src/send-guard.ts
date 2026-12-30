@@ -4,7 +4,7 @@ import type { ChatPermission } from "./config.js";
 export class SendBlockedError extends Error {
   constructor(
     message: string,
-    readonly code: "not_reply" | "unknown_chat" | "recipient_limit",
+    readonly code: "not_reply" | "unknown_chat" | "recipient_limit" | "media_recipient_limit",
   ) {
     super(message);
   }
@@ -24,6 +24,8 @@ export function assertCanSend(input: {
   distinctRecipientsInWindow: number;
   alreadySentToThisChat: boolean;
   maxRecipients: number;
+  /** Envio de mídia: usa a trava específica de 5 conversas por arquivo em 24h. */
+  media?: boolean;
 }): void {
   if (!input.chatExists) {
     throw new SendBlockedError(
@@ -38,6 +40,12 @@ export function assertCanSend(input: {
     );
   }
   if (!input.alreadySentToThisChat && input.distinctRecipientsInWindow >= input.maxRecipients) {
+    if (input.media) {
+      throw new SendBlockedError(
+        "Limite de 5 conversas para o mesmo arquivo em 24 horas.",
+        "media_recipient_limit",
+      );
+    }
     throw new SendBlockedError(
       "Limite de 5 destinatários para a mesma mensagem nesta janela.",
       "recipient_limit",
