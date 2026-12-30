@@ -10,6 +10,7 @@ import { parseHistorySyncEvent } from "../src/events.js";
 import { MCP_INSTRUCTIONS } from "../src/mcp.js";
 import { MemoryMessageCache } from "../src/message-cache.js";
 import { startPhonePairing } from "../src/pairing.js";
+import { MCP_TOOL_NAMES } from "../src/mcp.js";
 import { Store } from "../src/store.js";
 import { createTranscriber } from "../src/transcribe.js";
 import { createWuzapiClient } from "../src/wuzapi.js";
@@ -529,7 +530,7 @@ describe("limite de 24h explícito para o agente", () => {
     const init = await mcp(token, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
     expect(init.result.instructions).toMatch(/no máximo, 24 horas/);
     const tools = (await mcp(token, "tools/list")).result.tools as Array<{ name: string; description: string }>;
-    expect(tools).toHaveLength(6);
+    expect(tools).toHaveLength(MCP_TOOL_NAMES.length);
     for (const name of ["get_messages", "search_messages"]) {
       const tool = tools.find((t) => t.name === name)!;
       expect(tool.description).toMatch(/no máximo 24h/);

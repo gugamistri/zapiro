@@ -1,4 +1,5 @@
 import { composePhone, inferCountryCode, isGroupJid, isLidJid, phoneFromJid } from "./phone.js";
+import { open as openFile, unlink } from "node:fs/promises";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -45,12 +46,25 @@ import {
   pairingPage,
   panelPage,
   permissionFromForm,
+  sendMediaPage,
   signupPage,
   type PanelTab,
 } from "./web.js";
 import { disconnectAndWipe } from "./wipe.js";
 import { findAccountByWebhookId, validSignatureFormat, validWebhookId, verifyWebhookSignature, webhookHmacKey } from "./webhook-auth.js";
 import { WuzapiError } from "./wuzapi.js";
+import { SendBlockedError } from "./send-guard.js";
+import {
+  MEDIA_PROCESS_FAILED_MESSAGE,
+  MEDIA_SEND_LIMITS,
+  MEDIA_WUZAPI_FAILED_MESSAGE,
+  deleteMediaUploadFile,
+  mediaUploadFilePath,
+  normalizeSendCaption,
+  sendOutgoingMedia,
+  verifyMediaUploadToken,
+  type MediaUploadStore,
+} from "./media-send.js";
 
 const require = createRequire(import.meta.url);
 
@@ -61,6 +75,7 @@ const CHAT_SYNC_TIMEOUT_MS = 4_000;
 const CHAT_SYNC_COOLDOWN_MS = 15_000;
 /** Cada dependência do /health/ready tem no máximo 3s para responder. */
 const READY_TIMEOUT_MS = 3_000;
+const RETURN_PATH_COOKIE = "zapiro_return_to";
 
 /** Resolve `null` se a promessa não concluir no prazo; nunca gera unhandled rejection. */
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -157,6 +172,123 @@ export interface AppDeps {
   store: Store;
   auth?: AuthGateway;
   rateLimit?: RateLimitOptions;
+  mediaUploads?: MediaUploadStore;
+}
+
+class RawBodyTooLargeError extends Error {
+  constructor() {
+    super("corpo grande demais");
+    this.name = "RawBodyTooLargeError";
+  }
+}
+
+async function readRawBodyLimited(req: Request, maxBytes: number): Promise<Buffer> {
+  const contentLength = Number(req.headers["content-length"]);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    req.pause();
+    throw new RawBodyTooLargeError();
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let tooLarge = false;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+    total += buf.length;
+    if (total > maxBytes) {
+      tooLarge = true;
+      buf.fill(0);
+      req.pause();
+      break;
+    }
+    chunks.push(Buffer.from(buf));
+    buf.fill(0);
+  }
+  if (tooLarge) {
+    for (const chunk of chunks) chunk.fill(0);
+    throw new RawBodyTooLargeError();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function writeRequestToFile(req: Request, filePath: string, maxBytes: number): Promise<number> {
+  const handle = await openFile(filePath, "wx", 0o600);
+  let total = 0;
+  let tooLarge = false;
+  let ok = false;
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+      total += buf.length;
+      if (total > maxBytes) {
+        tooLarge = true;
+        buf.fill(0);
+        req.pause();
+        break;
+      }
+      await handle.write(buf);
+      buf.fill(0);
+    }
+    if (tooLarge) throw new RawBodyTooLargeError();
+    ok = true;
+    return total;
+  } finally {
+    await handle.close().catch(() => undefined);
+    if (!ok) await unlink(filePath).catch(() => undefined);
+  }
+}
+
+/** Responde 413 e fecha a conexão sem drenar o resto do corpo. */
+function sendBodyTooLarge(req: Request, res: Response, payload?: { error: string }): void {
+  res.setHeader("Connection", "close");
+  const destroyRequest = () => {
+    if (!req.destroyed) req.destroy();
+  };
+  if (payload) res.status(413).json(payload);
+  else res.status(413).end();
+  if (res.writableFinished) destroyRequest();
+  else res.once("finish", destroyRequest);
+}
+
+function headerOrQuery(req: Request, queryKeys: string[], headerNames: string[]): string | null {
+  for (const key of queryKeys) {
+    const raw = req.query[key];
+    if (typeof raw === "string" && raw.length > 0) return raw;
+    if (Array.isArray(raw) && typeof raw[0] === "string" && raw[0].length > 0) return raw[0];
+  }
+  for (const name of headerNames) {
+    const raw = req.get(name);
+    if (typeof raw === "string" && raw.length > 0) return raw;
+  }
+  return null;
+}
+
+function decodeMediaFileName(value: string | null): string | null {
+  if (!value) return null;
+  const clipped = value.slice(0, 300);
+  try {
+    return decodeURIComponent(clipped);
+  } catch {
+    return clipped;
+  }
+}
+
+function decodeMediaText(value: string | null): string | null {
+  if (!value) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Legenda pode vir da query (já decodificada pelo Express) ou do header X-Zapiro-Caption (percent-encoded). */
+function requestMediaCaption(req: Request): string | null {
+  const query = req.query.caption;
+  if (typeof query === "string" && query.length > 0) return query;
+  if (Array.isArray(query) && typeof query[0] === "string" && query[0].length > 0) return query[0];
+  const header = req.get("x-zapiro-caption");
+  if (typeof header === "string" && header.length > 0) return decodeMediaText(header);
+  return null;
 }
 
 function hostnameOf(value: string | undefined | null): string | null {
@@ -219,6 +351,8 @@ function isCsrfProtected(req: Request): boolean {
   return (
     path === "/logout" ||
     path.startsWith("/pair/") ||
+    path.startsWith("/send-media/") ||
+    path === "/api/send-media" ||
     path === "/chats/permission" ||
     path === "/api/chats/permission" ||
     path === "/api/chats/bulk-permission" ||
@@ -259,6 +393,7 @@ function isMobileRequest(req: Request): boolean {
 
 export function createApp(deps: AppDeps): Express {
   const { config, store } = deps;
+  const mediaUploads = deps.mediaUploads ?? store.mediaUploads;
   const auth = createAuthFromConfig(config, deps.auth);
   const app = express();
   app.set("trust proxy", 1);
@@ -320,14 +455,32 @@ export function createApp(deps: AppDeps): Express {
       const token = bearerToken(req);
       return { bucket: "mcp", identity: token ? sha256Hex(token) : ip };
     }
+    if (req.method === "PUT" && /^\/media-upload\/[^/]+$/i.test(req.path)) {
+      return { bucket: "media_upload", identity: ip };
+    }
+    if (
+      req.method === "POST" &&
+      (/^\/send-media\/[^/]+$/i.test(req.path) || path === "/api/send-media")
+    ) {
+      return { bucket: "media_send", identity: ip };
+    }
     return null;
   };
   const captureRawBody = (req: express.Request, _res: express.Response, buf: Buffer) => {
     (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
   };
   const defaultJson = express.json({ limit: "1mb", verify: captureRawBody });
+  // Somente /mcp aceita base64 inline de mídia até 5 MiB (cerca de 7 MB em JSON); o resto segue em 1mb.
+  const mcpJson = express.json({ limit: "8mb", verify: captureRawBody });
   // Lotes de HistorySync trazem miniaturas em base64 e podem passar de 15mb; um 413 faria o WuzAPI reenviar o lote.
   const webhookJson = express.json({ limit: "64mb", verify: captureRawBody });
+  const isRawMediaRoute = (req: Request): boolean => {
+    const path = req.path;
+    if (req.method === "PUT" && /^\/media-upload\/[^/]+$/i.test(path)) return true;
+    if (req.method === "POST" && /^\/send-media\/[^/]+$/i.test(path)) return true;
+    if (req.method === "POST" && securityPath(req) === "/api/send-media") return true;
+    return false;
+  };
   app.use((req, res, next) => {
     const rate = routeRateLimit(req);
     if (rate) {
@@ -432,6 +585,14 @@ export function createApp(deps: AppDeps): Express {
       res.status(403).json({ error: "origem não permitida" });
       return;
     }
+    if (req.method === "POST" && securityPath(req) === "/mcp") {
+      mcpJson(req, res, next);
+      return;
+    }
+    if (isRawMediaRoute(req)) {
+      next();
+      return;
+    }
     defaultJson(req, res, next);
   });
   app.use(cookieParser());
@@ -500,9 +661,13 @@ export function createApp(deps: AppDeps): Express {
     const requestUrl = ctx.requestInfo ? new URL(ctx.requestInfo.url) : null;
     const requestHost = ctx.requestInfo?.headers.get("host")?.split(":")[0] || requestUrl?.hostname;
     const scopes = ctx.authInfo?.scopes;
-    return createWhatsAppMcpServer(store, userId, publicBaseUrlForHost(config, requestHost), { clientId, scopes });
-  });
-  const nodeMcp = toNodeHandler(mcpHandler);
+    return createWhatsAppMcpServer(store, userId, publicBaseUrlForHost(config, requestHost), {
+      clientId,
+      scopes,
+      era: ctx.era,
+    });
+  }, { maxRequestBodySize: 8 * 1024 * 1024 });
+  const nodeMcp = toNodeHandler(mcpHandler, { maxRequestBodySize: 8 * 1024 * 1024 });
   const bearer = requireBearerAuth({
     verifier: {
       verifyAccessToken: async (token) => {
@@ -569,11 +734,31 @@ export function createApp(deps: AppDeps): Express {
     res.type("html").send(securityPage(config, Boolean(user)));
   });
 
+  const readReturnPath = (req: Request): string | null => {
+    const raw = (req.cookies as Record<string, unknown> | undefined)?.[RETURN_PATH_COOKIE];
+    if (typeof raw !== "string" || raw.length === 0) return null;
+    const value = safeNext(raw);
+    return value.startsWith("/send-media/") ? value : null;
+  };
+  const clearReturnPath = (res: Response): void => {
+    res.clearCookie(RETURN_PATH_COOKIE, { path: "/" });
+  };
+  const returnCookieOptions = (req: Request) => ({
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: config.publicBaseUrl.startsWith("https://") || req.secure,
+    path: "/",
+    maxAge: MEDIA_SEND_LIMITS.uploadTtlSeconds * 1000,
+  });
+
   app.get("/login", async (req, res) => {
-    const next = safeNext(req.query.next ?? req.query.returnTo);
+    const hasQueryNext = req.query.next !== undefined || req.query.returnTo !== undefined;
+    const next = hasQueryNext ? safeNext(req.query.next ?? req.query.returnTo) : "/";
+    const returnPath = readReturnPath(req);
     const user = await resolveAppUser(store, auth, req);
     if (user) {
-      res.redirect(next);
+      if (returnPath) clearReturnPath(res);
+      res.redirect(hasQueryNext ? next : (returnPath ?? "/"));
       return;
     }
     const session = auth.readSession(req);
@@ -587,10 +772,13 @@ export function createApp(deps: AppDeps): Express {
   });
 
   app.get("/signup", async (req, res) => {
-    const next = safeNext(req.query.next ?? req.query.returnTo);
+    const hasQueryNext = req.query.next !== undefined || req.query.returnTo !== undefined;
+    const next = hasQueryNext ? safeNext(req.query.next ?? req.query.returnTo) : "/";
+    const returnPath = readReturnPath(req);
     const user = await resolveAppUser(store, auth, req);
     if (user) {
-      res.redirect(next);
+      if (returnPath) clearReturnPath(res);
+      res.redirect(hasQueryNext ? next : (returnPath ?? "/"));
       return;
     }
     const session = auth.readSession(req);
@@ -632,6 +820,12 @@ export function createApp(deps: AppDeps): Express {
     const user = await resolveAppUser(store, auth, req);
     if (!user) {
       res.type("html").send(landingPage(config, false));
+      return;
+    }
+    const returnPath = readReturnPath(req);
+    if (returnPath) {
+      clearReturnPath(res);
+      res.redirect(returnPath);
       return;
     }
     const account = await store.getAccount(user.id);
@@ -735,6 +929,252 @@ export function createApp(deps: AppDeps): Express {
       justConnected: req.query.just_connected === "1",
       mcpUsage,
     }));
+  });
+
+  app.put("/media-upload/:token", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const token = String(req.params.token ?? "");
+      const nonce = verifyMediaUploadToken(config.messageEncryptionKey, token);
+      if (!nonce) {
+        res.status(404).end();
+        return;
+      }
+      const record = await mediaUploads.getUpload(nonce);
+      if (!record || record.uploaded) {
+        res.status(404).end();
+        return;
+      }
+      const contentType = String(req.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+      if (!contentType || contentType !== record.mime.toLowerCase()) {
+        res.status(400).end();
+        return;
+      }
+      const maxBytes = Math.min(record.size, MEDIA_SEND_LIMITS.pdfBytes);
+      const declaredLength = Number(req.headers["content-length"]);
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        sendBodyTooLarge(req, res);
+        return;
+      }
+      const storageId = record.storageId;
+      let filePath: string;
+      try {
+        filePath = await mediaUploadFilePath(storageId);
+      } catch {
+        res.status(503).json({ error: MEDIA_PROCESS_FAILED_MESSAGE });
+        return;
+      }
+      let written: number;
+      try {
+        written = await writeRequestToFile(req, filePath, maxBytes);
+      } catch (error) {
+        if (error instanceof RawBodyTooLargeError) {
+          sendBodyTooLarge(req, res);
+          return;
+        }
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        res.status(code === "ENOSPC" ? 503 : 400).json({
+          error: code === "ENOSPC" ? MEDIA_PROCESS_FAILED_MESSAGE : "Não foi possível receber o arquivo.",
+        });
+        return;
+      }
+      if (written !== record.size) {
+        await deleteMediaUploadFile(storageId);
+        res.status(400).end();
+        return;
+      }
+      const marked = await mediaUploads.markUploadUploaded(nonce);
+      if (!marked) {
+        await deleteMediaUploadFile(storageId);
+        res.status(404).end();
+        return;
+      }
+      res.status(204).end();
+    } catch {
+      res.status(503).json({ error: MEDIA_PROCESS_FAILED_MESSAGE });
+    }
+  });
+
+  app.get("/send-media/:token", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    const user = await resolveAppUser(store, auth, req);
+    if (!user) {
+      res.cookie(RETURN_PATH_COOKIE, safeNext(req.path), returnCookieOptions(req));
+      res.redirect("/login");
+      return;
+    }
+    const token = String(req.params.token ?? "");
+    const record = await mediaUploads.getPanelToken(token);
+    if (!record) {
+      res.status(404).type("html").send(sendMediaPage({ error: "Este link expirou ou já foi usado." }));
+      return;
+    }
+    if (record.userId !== user.id) {
+      res.status(403).type("html").send(sendMediaPage({ error: "Este link foi gerado para outra conta." }));
+      return;
+    }
+    const chat = await store.getChat(user.id, record.chatJid);
+    if (!chat) {
+      res.status(403).type("html").send(sendMediaPage({ error: "Só é possível enviar para conversas que já existem no seu histórico." }));
+      return;
+    }
+    if (chat.permission !== "reply") {
+      res.status(403).type("html").send(sendMediaPage({ error: "Envio bloqueado: libere este chat como Ler e responder no painel." }));
+      return;
+    }
+    const label = chatDisplayLabel({ name: chat.name, jid: chat.jid, is_group: chat.is_group });
+    const masked = chat.is_group || isLidJid(chat.jid) ? null : obfuscatePhone(chat.jid);
+    res.type("html").send(sendMediaPage({
+      token,
+      chatName: label,
+      maskedPhone: masked,
+      caption: record.caption,
+    }));
+  });
+
+  app.post("/send-media/:token", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    const user = await resolveAppUser(store, auth, req);
+    if (!user) {
+      res.status(401).json({ error: "não autenticado" });
+      return;
+    }
+    const token = String(req.params.token ?? "");
+    const preview = await mediaUploads.getPanelToken(token);
+    if (!preview) {
+      res.status(404).json({ error: "Este link expirou ou já foi usado." });
+      return;
+    }
+    if (preview.userId !== user.id) {
+      res.status(403).json({ error: "Este link foi gerado para outra conta." });
+      return;
+    }
+    const chat = await store.getChat(user.id, preview.chatJid);
+    if (!chat) {
+      res.status(404).json({ error: "Só é possível enviar para conversas que já existem no seu histórico." });
+      return;
+    }
+    if (chat.permission !== "reply") {
+      res.status(403).json({ error: "Envio bloqueado: libere este chat como Ler e responder no painel." });
+      return;
+    }
+    const claim = await mediaUploads.claimPanelToken(token);
+    if (!claim || claim.record.userId !== user.id) {
+      res.status(404).json({ error: "Este link expirou ou já foi usado." });
+      return;
+    }
+    const record = claim.record;
+    const claimedAt = Date.now();
+    let bytes: Buffer | null = null;
+    let wuzapiCalled = false;
+    let sentSuccessfully = false;
+    try {
+      bytes = await readRawBodyLimited(req, MEDIA_SEND_LIMITS.pdfBytes);
+      if (bytes.length === 0) {
+        res.status(400).json({ error: "Arquivo vazio." });
+        return;
+      }
+      const captionOverride = requestMediaCaption(req);
+      const caption = captionOverride !== null ? normalizeSendCaption(captionOverride) : record.caption;
+      const declaredName = decodeMediaFileName(headerOrQuery(req, ["name", "filename"], ["x-zapiro-filename", "x-filename"]));
+      const sent = await sendOutgoingMedia(store, user.id, {
+        chatJid: record.chatJid,
+        caption,
+        bytes,
+        declaredName,
+        onWuzapiCall: () => {
+          wuzapiCalled = true;
+        },
+      });
+      sentSuccessfully = true;
+      await mediaUploads.putPanelDone(token, { ...record, sentAt: Date.now() });
+      res.status(200).json({ ok: true, message: "Arquivo enviado.", id: sent.id });
+    } catch (error) {
+      if (error instanceof RawBodyTooLargeError) {
+        sendBodyTooLarge(req, res, { error: "Este arquivo passa do limite de 5 MB para imagens ou 10 MB para PDF." });
+        return;
+      }
+      if (error instanceof SendBlockedError) {
+        res.status(error.code === "unknown_chat" ? 404 : 403).json({ error: error.message });
+        return;
+      }
+      if (error instanceof WuzapiError) {
+        res.status(502).json({ error: MEDIA_WUZAPI_FAILED_MESSAGE });
+        return;
+      }
+      res.status(400).json({ error: error instanceof Error ? error.message : "Não foi possível enviar o arquivo." });
+    } finally {
+      bytes?.fill(0);
+      if (!wuzapiCalled && !sentSuccessfully) {
+        const remainingTtlMs = Math.max(0, claim.remainingTtlMs - (Date.now() - claimedAt));
+        if (remainingTtlMs > 0) {
+          await mediaUploads.restorePanelToken(token, record, remainingTtlMs).catch(() => undefined);
+        }
+      }
+    }
+  });
+
+  app.post("/api/send-media", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const user = await resolveAppUser(store, auth, req);
+    if (!user) {
+      res.status(401).json({ error: "não autenticado" });
+      return;
+    }
+    const opaque = headerOrQuery(req, ["chat", "chat_id", "chatId"], ["x-zapiro-chat", "x-zapiro-chat-id", "x-chat-id"]);
+    if (!opaque) {
+      res.status(400).json({ error: "conversa inválida" });
+      return;
+    }
+    const jid = await store.resolveOpaqueChatId(user.id, opaque);
+    if (!jid) {
+      res.status(404).json({ error: "conversa não encontrada" });
+      return;
+    }
+    const chat = await store.getChat(user.id, jid);
+    if (!chat) {
+      res.status(404).json({ error: "Só é possível enviar para conversas que já existem no seu histórico." });
+      return;
+    }
+    if (chat.permission !== "reply") {
+      res.status(403).json({ error: "Envio bloqueado: libere este chat como Ler e responder no painel." });
+      return;
+    }
+    let bytes: Buffer | null = null;
+    try {
+      bytes = await readRawBodyLimited(req, MEDIA_SEND_LIMITS.pdfBytes);
+      if (bytes.length === 0) {
+        res.status(400).json({ error: "Arquivo vazio." });
+        return;
+      }
+      const caption = normalizeSendCaption(requestMediaCaption(req));
+      const declaredName = decodeMediaFileName(headerOrQuery(req, ["name", "filename"], ["x-zapiro-filename", "x-filename"]));
+      const sent = await sendOutgoingMedia(store, user.id, {
+        chatJid: chat.jid,
+        caption,
+        bytes,
+        declaredName,
+      });
+      res.status(200).json({ ok: true, message: "Arquivo enviado.", id: sent.id });
+    } catch (error) {
+      if (error instanceof RawBodyTooLargeError) {
+        sendBodyTooLarge(req, res, { error: "Este arquivo passa do limite de 5 MB para imagens ou 10 MB para PDF." });
+        return;
+      }
+      if (error instanceof SendBlockedError) {
+        res.status(error.code === "unknown_chat" ? 404 : 403).json({ error: error.message });
+        return;
+      }
+      if (error instanceof WuzapiError) {
+        res.status(502).json({ error: MEDIA_WUZAPI_FAILED_MESSAGE });
+        return;
+      }
+      res.status(400).json({ error: error instanceof Error ? error.message : "Não foi possível enviar o arquivo." });
+    } finally {
+      bytes?.fill(0);
+    }
   });
 
   app.get("/api/chats", async (req, res) => {

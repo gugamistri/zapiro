@@ -7,6 +7,17 @@ export class FakeWuzapi implements WuzapiClient {
   jid: string | null = null;
   lastPairPhone: string | null = null;
   sent: Array<{ phone: string; body: string }> = [];
+  mediaSent: Array<{
+    phone: string;
+    kind: "image" | "document";
+    mime: string;
+    byteLength: number;
+    caption: string;
+    fileName: string | null;
+  }> = [];
+  get sentMedia() {
+    return this.mediaSent;
+  }
   downloads = 0;
   lastAudio: Buffer | null = null;
   mediaByKind = new Map<MediaKind, Buffer>();
@@ -109,6 +120,50 @@ export class FakeWuzapi implements WuzapiClient {
   async sendText(_token: string, input: { phone: string; body: string }): Promise<{ id: string }> {
     this.sent.push({ phone: input.phone, body: input.body });
     return { id: `out-${this.sent.length}` };
+  }
+  async sendImage(
+    _token: string,
+    input: { phone: string; image: string; caption?: string },
+  ): Promise<{ id: string }> {
+    if (!input.image.startsWith("data:image/")) throw new Error("Imagem precisa usar data URL data:image/...");
+    const match = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(input.image);
+    const mime = match?.[1] ?? "image/jpeg";
+    const encoded = match?.[2] ?? "";
+    const bytes = Buffer.from(encoded, "base64");
+    const byteLength = bytes.length;
+    bytes.fill(0);
+    this.mediaSent.push({
+      phone: input.phone,
+      kind: "image",
+      mime,
+      byteLength,
+      caption: input.caption ?? "",
+      fileName: null,
+    });
+    return { id: `out-${this.sent.length + this.mediaSent.length}` };
+  }
+  async sendDocument(
+    _token: string,
+    input: { phone: string; document: string; fileName: string; mimeType: string; caption?: string },
+  ): Promise<{ id: string }> {
+    if (!input.document.startsWith("data:application/pdf")) {
+      throw new Error("Documento precisa usar data URL data:application/pdf...");
+    }
+    const match = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/s.exec(input.document);
+    const mime = input.mimeType || match?.[1] || "application/pdf";
+    const encoded = match?.[2] ?? "";
+    const bytes = Buffer.from(encoded, "base64");
+    const byteLength = bytes.length;
+    bytes.fill(0);
+    this.mediaSent.push({
+      phone: input.phone,
+      kind: "document",
+      mime,
+      byteLength,
+      caption: input.caption ?? "",
+      fileName: input.fileName,
+    });
+    return { id: `out-${this.sent.length + this.mediaSent.length}` };
   }
   async downloadMedia(_token: string, kind: MediaKind, media: MediaDescriptor): Promise<Buffer> {
     this.downloads += 1;

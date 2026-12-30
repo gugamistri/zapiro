@@ -39,6 +39,8 @@ services:
       SEND_WINDOW_HOURS: ${SEND_WINDOW_HOURS:-24}
       CONTROLLER_NAME: ${CONTROLLER_NAME:-}
       PRIVACY_CONTACT_EMAIL: ${PRIVACY_CONTACT_EMAIL:-}
+    # O tmpfs é montado como root e o app roda como USER node; por isso 1777 aqui.
+    # O subdiretório uploads é criado pelo app com 0700 e validado (dono/modo).
     tmpfs:
       - /tmp/zapiro-media:size=64m,mode=1777
     cap_drop:
@@ -89,6 +91,12 @@ services:
       TZ: America/Sao_Paulo
       # Nome do dispositivo exibido no WhatsApp (também passado via --osname).
       SESSION_DEVICE_NAME: Zapiro
+      # Mídia de envio (imagem/PDF) em tmpfs; o WuzAPI usa o TMPDIR do Go.
+      # WUZAPI_MEDIA_TMPDIR não é lido pelo WuzAPI; mantido só como referência. O que vale é TMPDIR.
+      WUZAPI_MEDIA_TMPDIR: /tmp/wuzapi-media
+      TMPDIR: /tmp/wuzapi-media
+    tmpfs:
+      - /tmp/wuzapi-media:size=64m,mode=1777
     # A imagem já define ENTRYPOINT ["/app/wuzapi", "--logtype=console", "--color=true"].
     # Repetir /app/wuzapi em `command` faria o flag.Parse() parar no primeiro
     # argumento não-flag e ignorar silenciosamente --skipmedia/--osname.

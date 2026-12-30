@@ -3,6 +3,7 @@ import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { createPgDb, migrate } from "./db.js";
 import { createMessageCache } from "./message-cache.js";
+import { cleanupExpiredMediaFiles, createMediaUploadStore } from "./media-send.js";
 import { reconnectAll } from "./pairing.js";
 import { Store } from "./store.js";
 import { syncWebhooks } from "./webhook-migration.js";
@@ -18,8 +19,9 @@ async function main() {
     console.warn("REDIS_URL ausente: cache de mensagens ficará na memória do processo (perdido a cada restart).");
   }
   const messages = await createMessageCache(config.redisUrl);
-  const store = new Store(db, config, createWuzapiClient(config.wuzapiBaseUrl, config.wuzapiAdminToken), createTranscriber(config), messages);
-  const app = createApp({ config, store });
+  const mediaUploads = await createMediaUploadStore(config.redisUrl);
+  const store = new Store(db, config, createWuzapiClient(config.wuzapiBaseUrl, config.wuzapiAdminToken), createTranscriber(config), messages, mediaUploads);
+  const app = createApp({ config, store, mediaUploads });
   const server = createServer(app);
   server.listen(config.port, "0.0.0.0", () => {
     console.log(`wa-mcp em ${config.publicBaseUrl}`);
@@ -32,6 +34,11 @@ async function main() {
       await syncWebhooks(store);
     } catch {
       console.error("webhooks: não foi possível sincronizar as contas. Nova tentativa automática.");
+    }
+    try {
+      await cleanupExpiredMediaFiles();
+    } catch {
+      // limpeza de uploads temporários é best-effort
     }
     try {
       await store.purgeExpired();

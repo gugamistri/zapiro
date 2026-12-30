@@ -7401,3 +7401,47 @@ button.conn-pill-btn:focus-visible {
     width: 100%;
   }
 }
+
+/* Envio de imagem/PDF (modal do painel e página de link temporário) */
+.send-media-open {
+  margin-top: 0.5rem;
+  width: 100%;
+  justify-content: center;
+  gap: 0.4rem;
+}
+.send-media-card {
+  max-width: 560px;
+  margin: 2rem auto;
+}
+.send-media-form .field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.send-media-preview {
+  margin: 0.25rem 0;
+  padding: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface, #f8fafc);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.send-media-preview[hidden] {
+  display: none;
+}
+.send-media-preview-img {
+  max-width: 100%;
+  max-height: 210px;
+  border-radius: 8px;
+  object-fit: contain;
+}
+.send-media-preview-file {
+  font-size: 0.85rem;
+  word-break: break-all;
+}
+[data-send-media-status].is-error {
+  color: #b91c1c;
+}

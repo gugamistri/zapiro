@@ -33,6 +33,7 @@ import { MemoryMessageCache, type CachedEntry, type MessageCache, type Technical
 import { canRead, initialPermission } from "./permissions.js";
 import { isBroadcastJid, isGroupJid, isLidJid, normalizeChatJid, phoneFromJid } from "./phone.js";
 import { assertCanSend, contentHash, SendBlockedError } from "./send-guard.js";
+import { createMemoryMediaUploadStore, mediaContentHash, type MediaUploadStore, type OutgoingMediaMime } from "./media-send.js";
 import {
   analyzeMedia,
   LANGUAGE_RE,
@@ -331,6 +332,7 @@ export function sanitizeChatName(value: string | null | undefined): string | nul
 export class Store {
   private readonly feedbackLocks = new Map<string, Promise<void>>();
   readonly messages: MessageCache;
+  readonly mediaUploads: MediaUploadStore;
 
   constructor(
     readonly db: Db,
@@ -338,8 +340,10 @@ export class Store {
     readonly wuzapi: WuzapiClient,
     readonly transcriber: Transcriber,
     messages?: MessageCache,
+    mediaUploads?: MediaUploadStore,
   ) {
     this.messages = messages ?? new MemoryMessageCache();
+    this.mediaUploads = mediaUploads ?? createMemoryMediaUploadStore();
   }
 
   /** Fila por conta: serializa a importação do HistorySync com "apagar cache" e mudanças de privacidade. */
@@ -2519,6 +2523,82 @@ export class Store {
       isGroup: isGroupJid(targetJid),
       kind: "text",
       text,
+      sentAt: new Date(),
+      media: null,
+    });
+    return { id: sent.id };
+  }
+
+  /**
+   * Envio de imagem/PDF já validado e reencodificado pelo pipeline de mídia.
+   * Fica fino de propósito: trava de destinatários por hash do arquivo final,
+   * conta conectada, chamada ao WuzAPI, registro só do hash e ingestão sem bytes.
+   */
+  async sendMedia(
+    userId: string,
+    chatJid: string,
+    input: {
+      bytes: Buffer;
+      mimeType: OutgoingMediaMime;
+      caption?: string | null;
+      fileName?: string | null;
+      onWuzapiCall?: () => void;
+    },
+  ): Promise<{ id: string }> {
+    const chat = await this.getChat(userId, chatJid);
+    const chatHash = this.jidHash(chatJid);
+    const hash = mediaContentHash(input.bytes);
+    const windowStart = new Date(Date.now() - 24 * HOUR_MS).toISOString();
+    const recipients = await this.db.query<{ jid_hash: string }>(
+      "SELECT DISTINCT jid_hash FROM send_log WHERE user_id = $1 AND content_hash = $2 AND sent_at >= $3",
+      [userId, hash, windowStart],
+    );
+    const already = recipients.rows.some((row) => row.jid_hash === chatHash);
+    assertCanSend({
+      chatExists: Boolean(chat),
+      permission: chat?.permission ?? null,
+      distinctRecipientsInWindow: recipients.rows.length,
+      alreadySentToThisChat: already,
+      maxRecipients: this.config.maxRecipientsPerContent,
+      media: true,
+    });
+
+    const account = await this.getAccount(userId);
+    if (!account || account.status !== "connected") {
+      throw new SendBlockedError("WhatsApp desconectado.", "unknown_chat");
+    }
+
+    const targetJid = chat!.jid;
+    const token = this.accountToken(account);
+    const caption = input.caption ?? "";
+    input.onWuzapiCall?.();
+    const sent = input.mimeType === "application/pdf"
+      ? await this.wuzapi.sendDocument(token, {
+        phone: targetJid,
+        document: `data:application/pdf;base64,${input.bytes.toString("base64")}`,
+        fileName: input.fileName || "arquivo.pdf",
+        mimeType: "application/pdf",
+        caption,
+      })
+      : await this.wuzapi.sendImage(token, {
+        phone: targetJid,
+        image: `data:${input.mimeType};base64,${input.bytes.toString("base64")}`,
+        caption,
+      });
+    await this.db.query(
+      "INSERT INTO send_log (id, user_id, jid_hash, content_hash, sent_at) VALUES ($1,$2,$3,$4,NOW())",
+      [randomId(), userId, chatHash, hash],
+    );
+    const kind = input.mimeType === "application/pdf" ? "document" : "image";
+    await this.ingestParsed(userId, {
+      waId: sent.id || randomId(),
+      chatJid: targetJid,
+      senderJid: "me",
+      senderName: "Você",
+      fromMe: true,
+      isGroup: isGroupJid(targetJid),
+      kind,
+      text: caption.trim() || (kind === "document" ? "Documento enviado" : "Imagem enviada"),
       sentAt: new Date(),
       media: null,
     });
