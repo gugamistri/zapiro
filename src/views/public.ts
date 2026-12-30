@@ -1,5 +1,5 @@
 import type { AppConfig } from "../config.js";
-import { localTranscriptionEnabled } from "../config.js";
+import { externalTranscriptionEnabled, localTranscriptionEnabled } from "../config.js";
 import { esc, ICONS, OPEN_SOURCE_URL, publicLayout, unofficialApiCallout } from "./layout.js";
 
 function transcribeDisclosure(config: AppConfig): string {
@@ -47,15 +47,16 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
     ["muse", "Muse", "Meta"],
   ] as const;
   const assistantsText = "Grok Bot (SpaceX.ai), Dots (OpenAI), Duet (Anthropic) ou Muse (Meta)";
-  const audioUsageCard =
-    Boolean(config.transcribeUrl) || config.transcribeProvider !== "none"
-      ? `<li class="card usage-item">
-          <div class="card-icon">${ICONS.mic}</div>
-          <h3>Transcrever e resumir áudios</h3>
-          <p>Peça a transcrição de um áudio recebido e um resumo do que foi dito, sob demanda.</p>
-          <p class="usage-prompt">“Transcreva e resuma o áudio que a Maria mandou.”</p>
-        </li>`
-      : "";
+  const transcriptionActive = Boolean(config.transcribeUrl) || config.transcribeProvider !== "none";
+  const mediaTranscriptionCopy = transcriptionActive
+    ? "<p>Também transcreve áudios, incluindo o dos vídeos. Nos áudios longos, transcreve só o início e avisa.</p>"
+    : "";
+  const mediaReadFaq = transcriptionActive
+    ? " Também transcreve áudios e o áudio dos vídeos; nos áudios longos, transcreve só o início e avisa." +
+      (externalTranscriptionEnabled(config)
+        ? ' Para transcrever, o áudio é enviado a um serviço externo, conforme a <a href="/privacidade">Política de Privacidade</a>.'
+        : "")
+    : "";
   const assistantCards = assistants
     .map(
       ([file, name, company]) => `<li class="assistant-card">
@@ -75,7 +76,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
           </div>
           <h1>Seu WhatsApp conectado ao seu assistente de IA.</h1>
           <p class="hero-lead">
-            Conecte em poucos minutos e peça para o <strong>${assistantsText}</strong> resumir conversas, encontrar recados e preparar respostas. <strong>Você escolhe</strong> o que ele pode ver.
+            Conecte em poucos minutos e peça para o <strong>${assistantsText}</strong> resumir conversas, ler imagens e PDFs, encontrar recados e preparar respostas. <strong>Você escolhe</strong> o que ele pode ver.
           </p>
           <div class="hero-actions">
             <a class="btn btn-on-dark" href="${ctaHref}">${isLoggedIn ? "Abrir meu painel" : "Conectar meu WhatsApp"}</a>
@@ -152,7 +153,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         <div class="open-source-card-body">
           <span class="open-source-card-kicker">Código aberto · Licença MIT</span>
           <h3 id="open-source-title">Sem caixa-preta: audite exatamente como o Zapiro trata suas mensagens</h3>
-          <p>O código do Zapiro é 100% aberto no GitHub, sob licença MIT. Qualquer pessoa pode verificar exatamente como o servidor recebe, criptografa e descarta suas mensagens. Se preferir, você pode rodar o Zapiro no próprio servidor (self-hosted) e controlar a infraestrutura.</p>
+          <p>O código do Zapiro é 100% aberto no GitHub, sob licença MIT. Qualquer pessoa pode verificar exatamente como o servidor recebe, criptografa e descarta suas mensagens. Você pode usar a versão hospedada em zapiro.app ou rodar o Zapiro no próprio servidor (self-hosted) e controlar a infraestrutura.</p>
           <div class="open-source-card-actions">
             <a class="btn btn-primary" href="${OPEN_SOURCE_URL}" target="_blank" rel="noopener noreferrer">${ICONS.github} Ver código no GitHub</a>
           </div>
@@ -197,7 +198,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         <li class="card usage-item">
           <div class="card-icon">${ICONS.chat}</div>
           <h3>Resumir conversas e grupos</h3>
-          <p>Peça um panorama das últimas conversas ou foque em um grupo específico.</p>
+          <p>Peça um panorama das últimas conversas ou foque em um grupo específico. Nos grupos, o assistente identifica quem escreveu pelo nome e mostra quem mencionou você.</p>
           <p class="usage-prompt">“Resuma minhas últimas conversas do WhatsApp.”</p>
           <p class="usage-prompt">“O que rolou hoje no grupo da família?”</p>
         </li>
@@ -211,14 +212,29 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         <li class="card usage-item">
           <div class="card-icon">${ICONS.clock}</div>
           <h3>Puxar histórico mais antigo sob demanda</h3>
-          <p>Normalmente o assistente só vê as mensagens dentro da retenção que você escolheu (1, 6 ou 24 horas). Quando precisar de algo mais antigo, ele pode pedir mais histórico de uma conversa específica — e essas mensagens ficam disponíveis por 1 hora, só na memória temporária.</p>
+          <p>Normalmente o assistente só vê as mensagens dentro da retenção que você escolheu (1, 6 ou 24 horas). Quando precisar de algo mais antigo, ele pode pedir mais histórico de uma conversa específica já liberada — e essas mensagens ficam disponíveis por 1 hora, só na memória temporária.</p>
           <p class="usage-prompt">“Preciso de mensagens mais antigas do grupo X, pode buscar o histórico anterior?”</p>
         </li>
-        ${audioUsageCard}
+        <li class="card usage-item">
+          <div class="card-icon">${ICONS.eye}</div>
+          <h3>${transcriptionActive ? "Ler imagens, PDFs, áudios e vídeos" : "Ler imagens, PDFs e vídeos"}</h3>
+          <p>Nas conversas liberadas, você pode pedir para o assistente ver imagens e figurinhas, ler o texto de PDFs (até 10 MB e no máximo 30 páginas) e analisar quadros de vídeo.</p>
+          ${mediaTranscriptionCopy}
+          <p>Os arquivos são processados só em memória temporária e descartados em seguida.</p>
+          ${transcriptionActive ? '<p class="usage-prompt">“Transcreva e resuma o áudio que a Maria mandou.”</p>' : ""}
+          <p class="usage-prompt">“Resuma o PDF que o João mandou.”</p>
+        </li>
+        <li class="card usage-item">
+          <div class="card-icon">${ICONS.send}</div>
+          <h3>Enviar imagens e PDFs <span class="badge badge-reply">Novo</span></h3>
+          <p>Envie imagens JPEG, PNG ou WebP de até 5 MB e PDFs de até 10 MB, somente para conversas liberadas como “Ler e enviar”. Se o assistente não conseguir anexar o arquivo, ele gera um link para você escolher o arquivo no painel.</p>
+          <p>Antes de enviar, o Zapiro remove das imagens os metadados, como localização (EXIF/GPS). O arquivo é apagado do Zapiro logo após o envio.</p>
+          <p class="usage-prompt">“Mande esta imagem para a Ana.”</p>
+        </li>
         <li class="card usage-item">
           <div class="card-icon">${ICONS.send}</div>
           <h3>Redigir e enviar mensagens</h3>
-          <p>O envio só funciona nas conversas ou grupos em que você liberou “Ler e enviar”, um a um, sem envio em lote. Vale confirmar o texto antes de enviar.</p>
+          <p>O envio só funciona nas conversas ou grupos em que você liberou “Ler e enviar”, um a um, sem envio em lote. O assistente é orientado a confirmar com você antes de enviar.</p>
           <p class="usage-prompt">“Escreva uma resposta para a Ana confirmando o horário de amanhã.”</p>
         </li>
       </ul>
@@ -239,7 +255,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
           </article>
           <article class="usage-perm usage-perm-reply">
             <div class="usage-perm-title">${ICONS.send}<h4>Ler e enviar</h4></div>
-            <p>Você libera um a um; aí o assistente pode redigir e enviar, sem envio em lote.</p>
+            <p>Você libera um a um; aí o assistente pode enviar mensagens, imagens e PDFs, sem envio em lote.</p>
           </article>
         </div>
       </div>
@@ -267,11 +283,19 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         </details>
         <details class="faq-item">
           <summary>É grátis?</summary>
-          <div class="faq-body">Sim. Seu primeiro número de WhatsApp é 100% gratuito, sem cartão de crédito.</div>
+          <div class="faq-body">Sim. Seu primeiro número de WhatsApp é 100% gratuito, sem cartão de crédito. Cada e-mail pode conectar 1 número de WhatsApp.</div>
         </details>
         <details class="faq-item">
           <summary>O assistente pode mandar mensagem sozinho?</summary>
-          <div class="faq-body">Não. Ele só responde nas conversas em que você liberar o envio, uma por uma.</div>
+          <div class="faq-body">Ele só pode enviar mensagens, imagens e PDFs nas conversas em que você liberou “Ler e enviar”, uma por uma, sem envio em lote. O assistente é orientado a confirmar com você antes de cada envio.</div>
+        </details>
+        <details class="faq-item">
+          <summary>O assistente consegue ler imagens, PDFs e áudios?</summary>
+          <div class="faq-body">Sim, quando você pedir e só nas conversas liberadas. Ele vê imagens e figurinhas, extrai o texto de PDFs (até 10 MB e no máximo 30 páginas; PDFs escaneados ou protegidos por senha não têm texto extraído) e analisa quadros de vídeo.${mediaReadFaq} Os arquivos são processados só em memória temporária e descartados em seguida.</div>
+        </details>
+        <details class="faq-item">
+          <summary>Dá para enviar imagens e PDFs pelo assistente?</summary>
+          <div class="faq-body">Sim, somente nas conversas liberadas como “Ler e enviar”. Ele envia imagens JPEG, PNG ou WebP de até 5 MB e PDFs de até 10 MB. Ele é orientado a confirmar com você antes de enviar. Se não conseguir anexar o arquivo, gera um link válido por 10 minutos para você escolher e enviar o arquivo pelo painel. O Zapiro remove das imagens os metadados de localização (EXIF/GPS); os PDFs são enviados como estão. O arquivo é apagado do Zapiro logo após o envio.</div>
         </details>
         <details class="faq-item">
           <summary>Minhas mensagens aparecem no painel?</summary>
@@ -280,6 +304,10 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         <details class="faq-item">
           <summary>Por quanto tempo as mensagens ficam guardadas?</summary>
           <div class="faq-body">Pouco tempo: só na memória temporária, sem salvar em disco, por 1, 6 ou 24 horas, como você escolher. Depois, somem automaticamente. Você também pode apagar tudo quando quiser.</div>
+        </details>
+        <details class="faq-item">
+          <summary>Como enviar feedback?</summary>
+          <div class="faq-body">Peça ao seu assistente para enviar sua opinião sobre o Zapiro ou use o formulário de feedback do painel. O feedback fica salvo junto com o seu e-mail, então não inclua conteúdo das suas conversas.</div>
         </details>
         <details class="faq-item">
           <summary>E se eu quiser sair?</summary>
@@ -314,7 +342,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
   return publicLayout({
     title: "Seu WhatsApp no seu assistente de IA",
     shareTitle: "Zapiro — Seu WhatsApp no seu assistente de IA",
-    description: "Resuma conversas, busque recados e responda no WhatsApp com sua IA. Grátis no 1º número.",
+    description: "Resuma conversas, leia imagens e PDFs e responda no WhatsApp com sua IA. Grátis no 1º número.",
     path: "/",
     active: "home",
     isLoggedIn,

@@ -89,22 +89,28 @@ describe("landing: guia de uso do assistente (#como-usar)", () => {
     expect(html).toContain('<p class="usage-subtitle">Na prática, o que pedir ao seu assistente</p>');
   });
 
-  it("traz os 4 casos de uso ativos com exemplos de pedido em linguagem natural", () => {
+  it("traz os 6 casos de uso ativos com exemplos de pedido em linguagem natural", () => {
     expect(text).toContain("Como usar");
     expect(text).toContain("O que pedir ao seu assistente");
     expect(text).toContain("Na prática, o que pedir ao seu assistente");
     expect(text).toContain("Depois de conectar, é só conversar com seu assistente em linguagem natural");
 
-    // Títulos dos 4 casos de uso sempre ativos
+    // Títulos dos 6 casos de uso sempre ativos
     expect(text).toContain("Resumir conversas e grupos");
     expect(text).toContain("Buscar recados, links ou decisões");
     expect(text).toContain("Puxar histórico mais antigo sob demanda");
+    expect(text).toContain("Ler imagens, PDFs e vídeos");
+    expect(textWithTranscription).toContain("Ler imagens, PDFs, áudios e vídeos");
+    expect(text).toContain("Enviar imagens e PDFs");
     expect(text).toContain("Redigir e enviar mensagens");
-    expect(html.match(/<li class="card usage-item">/g)).toHaveLength(4);
+    expect(html.match(/<li class="card usage-item">/g)).toHaveLength(6);
 
-    // 1. Resumo de conversas ou grupo específico
+    // 1. Resumo de conversas ou grupo específico, com nomes legíveis e menções
+    expect(text).toContain("Cada e-mail pode conectar 1 número de WhatsApp.");
     expect(text).toContain("Resuma minhas últimas conversas do WhatsApp.");
     expect(text).toContain("O que rolou hoje no grupo da família?");
+    expect(text).toContain("identifica quem escreveu pelo nome");
+    expect(text).toContain("quem mencionou você");
 
     // 2. Busca de recados, links ou decisões
     expect(text).toContain("Procure o link da reunião que o João mandou.");
@@ -115,25 +121,50 @@ describe("landing: guia de uso do assistente (#como-usar)", () => {
     expect(text).toMatch(/1 hora[^.]*memória temporária/);
     expect(text).toContain("Preciso de mensagens mais antigas do grupo X, pode buscar o histórico anterior?");
 
-    // 4. Transcrição desligada no servidor (TRANSCRIBE_PROVIDER=none): card de áudio oculto
-    expect(text).not.toContain("Transcrever e resumir áudios");
-    expect(text).not.toContain("Transcreva e resuma o áudio que a Maria mandou.");
+    // 4. Leitura de mídia sob demanda: imagens, figurinhas, PDFs, vídeo e memória temporária
+    expect(text).toContain("imagens e figurinhas");
+    expect(text).toContain("PDFs (até 10 MB e no máximo 30 páginas");
+    expect(text).toContain("quadros de vídeo");
+    expect(text).toContain("só em memória temporária e descartados em seguida");
+    expect(text).toContain("Resuma o PDF que o João mandou.");
+    expect(text).toContain("Mande esta imagem para a Ana.");
 
-    // 5. Envio somente em "Ler e enviar", um a um, sem lote
+    // 5. Envio de imagens e PDFs somente em "Ler e enviar", com link alternativo
+    expect(text).toContain("imagens JPEG, PNG ou WebP de até 5 MB e PDFs de até 10 MB");
+    expect(text).toContain("somente para conversas liberadas como “Ler e enviar”");
+    expect(text).toContain("O assistente é orientado a confirmar com você antes de enviar");
+    expect(text).toContain("link para você escolher o arquivo no painel");
+    expect(text).toContain("apagado do Zapiro logo após o envio");
+    expect(text).toContain("remove das imagens os metadados, como localização (EXIF/GPS)");
+    expect(text).toContain("os PDFs são enviados como estão");
+
+    // 6. Envio somente em "Ler e enviar", um a um, sem lote
     expect(text).toContain("Escreva uma resposta para a Ana confirmando o horário de amanhã.");
     expect(text).toContain("Ler e enviar");
     expect(text).toContain("sem envio em lote");
     expect(text).toContain("um a um");
+    expect(text).toContain("O assistente é orientado a confirmar com você antes de cada envio.");
   });
 
-  it("mostra o card de transcrição de áudio só quando a transcrição está ativa no servidor", () => {
-    expect(textWithTranscription).toContain("Transcrever e resumir áudios");
+  it("mostra a transcrição de áudio só quando a transcrição está ativa no servidor", () => {
+    expect(text).not.toContain("Também transcreve áudios");
+    expect(text).not.toContain("Transcreva e resuma o áudio que a Maria mandou.");
+    expect(text).not.toContain("transcreve só o início e avisa");
+    expect(textWithTranscription).toContain("Ler imagens, PDFs, áudios e vídeos");
+    expect(textWithTranscription).toContain("Também transcreve áudios, incluindo o dos vídeos");
     expect(textWithTranscription).toContain("Transcreva e resuma o áudio que a Maria mandou.");
-    expect(htmlWithTranscription.match(/<li class="card usage-item">/g)).toHaveLength(5);
+    expect(textWithTranscription).toContain("transcreve só o início e avisa");
+    expect(textWithTranscription).toContain("o áudio é enviado a um serviço externo");
+    const localText = visibleText(landingPage({ ...config, transcribeUrl: "http://transcribe:8000" }));
+    expect(localText).toContain("Também transcreve áudios, incluindo o dos vídeos");
+    expect(localText).not.toContain("o áudio é enviado a um serviço externo");
+    expect(textWithTranscription).not.toContain("primeiros minutos");
+    expect(htmlWithTranscription.match(/<li class="card usage-item">/g)).toHaveLength(6);
     expect(textWithTranscription).not.toMatch(/Deepgram|Whisper/i);
 
     const openaiText = visibleText(landingPage({ ...config, transcribeProvider: "openai" }));
-    expect(openaiText).toContain("Transcrever e resumir áudios");
+    expect(openaiText).toContain("Também transcreve áudios, incluindo o dos vídeos");
+    expect(openaiText).toContain("transcreve só o início e avisa");
   });
 
   it("explica os 3 níveis de permissão e o padrão de grupos novos", () => {
@@ -157,7 +188,15 @@ describe("landing: guia de uso do assistente (#como-usar)", () => {
   it("não usa jargão ou rótulos proibidos e não carrega fontes/CDNs externos", () => {
     expect(text).not.toContain("Ler e responder");
     expect(text).not.toMatch(/\bMCP\b/);
+    expect(text).not.toMatch(/\bRAM\b/);
+    expect(text.toLowerCase()).not.toContain("webhook");
     expect(html).not.toMatch(/fonts\.googleapis|cdn\./i);
+  });
+
+  it("inclui FAQ de feedback e mantém a lista de perguntas enxuta", () => {
+    expect(text).toContain("Como enviar feedback?");
+    expect(text).toContain("Peça ao seu assistente para enviar sua opinião sobre o Zapiro ou use o formulário de feedback do painel.");
+    expect(text).toContain("não inclua conteúdo das suas conversas");
   });
 
   it("garante quebra de linha nos balões de pedido e destaque dos links", () => {
@@ -177,8 +216,9 @@ describe("landing: guia de uso do assistente (#como-usar)", () => {
     expect(mobile640).not.toContain("@media (max-width: 980px)");
   });
 
-  it("empilha as grades do guia no breakpoint correto", () => {
+  it("empilha as grades do guia no breakpoint correto e mantém o grid de uso equilibrado", () => {
     const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.usage-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
     const tablet980 = extractMediaBlock(css, "max-width: 980px", ".usage-perm-grid");
     expect(tablet980).toMatch(/\.usage-perm-grid\s*\{[^}]*grid-template-columns:\s*1fr/);
     const mobile640 = extractMediaBlock(css, "max-width: 640px", ".usage-grid");

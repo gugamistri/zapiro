@@ -6595,6 +6595,10 @@ body:not(.login-body) .usage-item > p:not(.usage-prompt) {
   margin: 0;
 }
 
+body:not(.login-body) .usage-item > p:not(.usage-prompt) + p:not(.usage-prompt) {
+  margin-top: 0.55rem;
+}
+
 body:not(.login-body) .usage-prompt {
   margin: 0.55rem 0 0;
   padding: 0.55rem 0.75rem;

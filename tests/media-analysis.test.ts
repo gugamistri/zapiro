@@ -1220,7 +1220,8 @@ describe("privacidade e landing para transcrição local", () => {
       TRANSCRIBE_URL: "http://transcribe:8000",
     });
     const landing = landingPage(localConfig);
-    expect(landing).toContain("Transcrever e resumir áudios");
+    expect(landing).toContain("Ler imagens, PDFs, áudios e vídeos");
+    expect(landing).toContain("Também transcreve áudios, incluindo o dos vídeos");
     expect(landing).not.toMatch(/Deepgram|Whisper/i);
     const privacy = privacyPage(localConfig);
     expect(privacy).toContain("Whisper local (ativo neste servidor)");
