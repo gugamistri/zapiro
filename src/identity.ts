@@ -263,6 +263,13 @@ export class IdentityCache {
     }
   }
 
+  /** Retorna o outro identificador conhecido do par @lid <-> telefone, se houver. */
+  aliasOf(userId: string, jid: string | null | undefined): string | null {
+    const normalized = normalizeJid(jid);
+    if (!normalized) return null;
+    return this.users.get(userId)?.pairs.get(normalized) ?? null;
+  }
+
   rememberName(userId: string, jid: string | null | undefined, name: string | null | undefined, rank: number): void {
     const normalized = normalizeJid(jid);
     const clean = sanitizeIdentityName(stripSelfSuffix(name));

@@ -144,8 +144,8 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         </article>
         <article class="card">
           <div class="card-icon">${ICONS.clock}</div>
-          <h3>Sem salvar em disco</h3>
-          <p>As mensagens ficam protegidas só na memória temporária por 1, 6 ou 24 horas, como você preferir. Depois, somem automaticamente.</p>
+          <h3>Conteúdo sem salvar em disco</h3>
+          <p>O conteúdo das mensagens fica só na memória temporária por 1, 6 ou 24 horas, como você preferir, e depois some automaticamente. Só a referência técnica criptografada (identificador, direção e horário, sem conteúdo) das conversas liberadas fica no banco para buscar histórico depois; ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”.</p>
         </article>
         <article class="card">
           <div class="card-icon">${ICONS.check}</div>
@@ -309,7 +309,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         </details>
         <details class="faq-item">
           <summary>Por quanto tempo as mensagens ficam guardadas?</summary>
-          <div class="faq-body">Pouco tempo: só na memória temporária, sem salvar em disco, por 1, 6 ou 24 horas, como você escolher. Depois, somem automaticamente. Você também pode apagar tudo quando quiser.</div>
+          <div class="faq-body">O conteúdo das mensagens fica só na memória temporária, sem salvar conteúdo em disco, por 1, 6 ou 24 horas, como você escolher. Depois, some automaticamente. Para permitir buscar histórico mesmo depois desse prazo, a referência técnica da mensagem mais recente (identificador, direção e horário, sem conteúdo) de cada conversa liberada fica guardada criptografada (AES-256-GCM) no banco; conversas bloqueadas não guardam essa referência. Ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”, e o conteúdo pode ser apagado quando você quiser em “Limpar apenas o cache de mensagens”.</div>
         </details>
         <details class="faq-item">
           <summary>Como enviar feedback?</summary>
@@ -419,8 +419,13 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
                 </tr>
                 <tr>
                   <td>Texto das mensagens recentes</td>
-                  <td><strong>Zero persistência em disco</strong>: cache volátil em memória (Redis), criptografado (AES-256-GCM), com expiração curta</td>
+                  <td><strong>Zero persistência do conteúdo em disco</strong>: cache volátil em memória (Redis), criptografado (AES-256-GCM), com expiração curta</td>
                   <td>Permitir leitura e busca rápida pelo agente apenas nas conversas permitidas.</td>
+                </tr>
+                <tr>
+                  <td>Referência técnica para sincronizar histórico</td>
+                  <td>Banco Postgres interno, criptografado (AES-256-GCM): identificador da mensagem mais recente, direção e horário, sem conteúdo, só de conversas liberadas. Apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”; conversas bloqueadas não guardam essa referência.</td>
+                  <td>Permitir pedir ao celular mensagens anteriores da conversa mesmo depois que as mensagens saem da memória temporária.</td>
                 </tr>
                 <tr>
                   <td>Arquivos de áudio, imagem, vídeo e documentos</td>
@@ -463,9 +468,10 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
           <p>Você escolhe por quanto tempo o cache temporário em memória mantém as mensagens de texto, diretamente no painel: <strong>1 hora, 6 horas ou 24 horas (padrão e máximo)</strong>. Não é retenção zero: o texto fica disponível para as tools do agente durante esse prazo e depois expira sozinho.</p>
           <ul>
             <li>Ao reduzir o prazo (por exemplo, de 24 para 1 hora), a expiração das mensagens existentes é recalculada imediatamente e o excesso é excluído.</li>
-            <li>Reiniciar o serviço de cache ou o servidor apaga todo o cache de mensagens.</li>
+            <li>Reiniciar o serviço de cache ou o servidor apaga todo o conteúdo do cache de mensagens; a referência técnica das conversas liberadas permanece no banco.</li>
             <li>Uma rotina automática do servidor remove mensagens expiradas a cada <strong>30 segundos</strong>.</li>
-            <li>Você também pode clicar em <strong>Limpar apenas o cache de mensagens</strong> a qualquer momento para zerar o texto salvo sem desconectar o número.</li>
+            <li>Você também pode clicar em <strong>Limpar apenas o cache de mensagens</strong> a qualquer momento para zerar o conteúdo salvo sem desconectar o número; a referência técnica das conversas liberadas permanece.</li>
+            <li>Para permitir buscar o histórico mesmo depois que as mensagens saem da memória temporária, a referência técnica (identificador, direção e horário, sem conteúdo) da mensagem mais recente de cada conversa liberada fica guardada criptografada (AES-256-GCM) no banco. Conversas bloqueadas não guardam essa referência; ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”.</li>
           </ul>
         </section>
 
@@ -491,8 +497,8 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
           <p>Você pode exercer seus direitos de confirmação, acesso, correção, revogação de consentimento e eliminação de dados diretamente pelo painel ou entrando em contato em <a href="mailto:${esc(config.privacyContactEmail)}">${esc(config.privacyContactEmail)}</a>:</p>
           <ul>
             <li><strong>Revogar agente:</strong> na aba <em>Agentes</em> do painel, encerre imediatamente os tokens OAuth de qualquer cliente conectado.</li>
-            <li><strong>Limpar cache:</strong> na aba <em>Privacidade &amp; Dados</em>, apague todas as mensagens em cache mantendo o aparelho conectado.</li>
-            <li><strong>Desconectar e apagar tudo agora:</strong> faz logout no WhatsApp, remove a integração não oficial e apaga o cache de mensagens em memória e exclui do banco local suas conversas, histórico de envio, feedbacks enviados, tokens OAuth e vínculo de aparelho.</li>
+            <li><strong>Limpar cache:</strong> na aba <em>Privacidade &amp; Dados</em>, apague todo o conteúdo das mensagens em cache mantendo o aparelho conectado (a referência técnica das conversas liberadas permanece).</li>
+            <li><strong>Desconectar e apagar tudo agora:</strong> apaga o cache de mensagens, faz logout no WhatsApp, remove a integração não oficial e exclui do banco local suas conversas, incluindo as referências técnicas de sincronização, histórico de envio, feedbacks enviados, tokens OAuth e vínculo de aparelho.</li>
           </ul>
         </section>
 
@@ -620,6 +626,10 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               <tr>
                 <td><strong>Criptografia de texto</strong></td>
                 <td>AES-256-GCM com IV aleatório de 12 bytes e tag de autenticação por mensagem (<code>v1.iv.tag.ciphertext</code>). Chaves mantidas em variável de ambiente dedicada.</td>
+              </tr>
+              <tr>
+                <td><strong>Mensagens e referência de sincronização</strong></td>
+                <td>O conteúdo das mensagens fica somente na memória temporária (Redis sem persistência), criptografado com AES-256-GCM e TTL de 1, 6 ou 24 horas. No Postgres fica apenas a referência técnica criptografada (AES-256-GCM) da mensagem mais recente de cada conversa liberada (identificador, direção e horário, nunca conteúdo), usada para pedir histórico; conversas bloqueadas não guardam essa referência e ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”.</td>
               </tr>
               <tr>
                 <td><strong>Mídia e áudios</strong></td>

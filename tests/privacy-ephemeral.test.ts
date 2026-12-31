@@ -206,7 +206,7 @@ describe("Postgres sem telefones em texto claro", () => {
     );
     expect(tables.rows.map((r) => r.table_name)).not.toContain("messages");
     expect(await columns(db, "chats")).toEqual(
-      ["is_group", "jid_enc", "jid_hash", "last_message_at", "name", "permission", "user_id"].sort(),
+      ["is_group", "jid_enc", "jid_hash", "last_message_at", "name", "permission", "sync_anchor_enc", "user_id"].sort(),
     );
     const accounts = await columns(db, "wa_accounts");
     expect(accounts).toContain("phone_hash");
