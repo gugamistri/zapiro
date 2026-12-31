@@ -262,6 +262,11 @@ const SYNC_GAP_NOTE =
 const SYNC_GAP_REUSED_NOTE =
   "Atenção: ainda pode haver uma lacuna (buraco) no histórico desta conversa; a sincronização reutilizou a referência anterior para não pular o intervalo. " +
   "Se quiser ancorar em uma mensagem específica, informe before_message_id.";
+/** Tolerância para diferenças de segundos entre last_message_at e o horário da mensagem. */
+const RECENT_GAP_TOLERANCE_MS = 5 * 60 * 1000;
+const RECENT_GAP_NOTE =
+  "As mensagens mais recentes dessa conversa provavelmente não chegaram ao Zapiro. " +
+  "Qualquer mensagem nova na conversa, ou encaminhar a mensagem que falta para o próprio número (conversa com você mesmo), faz essas mensagens chegarem.";
 
 interface OnDemandRequest {
   chatJid: string;
@@ -311,6 +316,8 @@ export type ChatHistorySyncResult =
       retentionHours: number;
       /** true quando foi detectada possível lacuna no lote retornado. */
       gapDetected?: boolean;
+      /** true quando a última atividade conhecida da conversa é mais nova que a mensagem mais nova disponível. */
+      recentGapSuspected?: boolean;
       /** Nota em PT-BR para o agente quando há possível lacuna. */
       note?: string;
     };
@@ -1518,9 +1525,14 @@ export class Store {
     if (!user) return result;
     const hours = normalizeRetentionHours(user.retention_hours);
     const oldestAllowedMs = nowMs - hours * HOUR_MS;
-    const { messages, lidToPhone, pushNames, syncType } = parseHistorySyncEvent(event, nowMs);
+    const { messages, conversations, lidToPhone, pushNames, syncType } = parseHistorySyncEvent(event, nowMs);
     // Aprendizado em memória temporária do lote, sem API e sem persistir no banco.
     for (const [lid, phone] of lidToPhone) this.identity.rememberPair(userId, lid, phone);
+    for (const conversation of conversations) {
+      if (!conversation.isGroup && conversation.altChatJid) {
+        this.identity.rememberPair(userId, conversation.chatJid, conversation.altChatJid);
+      }
+    }
     for (const [jid, name] of pushNames) {
       this.identity.rememberName(userId, jid, name, NAME_RANK_PUSH_AGENDA);
     }
@@ -1683,6 +1695,71 @@ export class Store {
         // Uma ação com erro não interrompe o restante do lote.
       }
     }
+
+    // Atualiza last_message_at pelo maior entre a mensagem mais nova do lote (inclusive
+    // mensagens antigas puladas pela retenção) e o metadado de última atividade da conversa.
+    // Só atualiza conversas que já existem: metadado isolado nunca cria conversa nova.
+    const activityByChat = new Map<string, {
+      chatJid: string;
+      altChatJid: string | null;
+      isGroup: boolean;
+      name: string | null;
+      lastActivityMs: number | null;
+    }>();
+    const mergeActivity = (input: {
+      chatJid: string;
+      altChatJid: string | null;
+      isGroup: boolean;
+      name: string | null;
+      lastActivityMs: number | null;
+    }): void => {
+      if (isBroadcastJid(input.chatJid)) return;
+      const current = activityByChat.get(input.chatJid);
+      if (!current) {
+        activityByChat.set(input.chatJid, { ...input });
+        return;
+      }
+      if (!current.altChatJid && input.altChatJid) current.altChatJid = input.altChatJid;
+      if (!current.name && input.name) current.name = input.name;
+      if (
+        input.lastActivityMs != null &&
+        (current.lastActivityMs == null || input.lastActivityMs > current.lastActivityMs)
+      ) {
+        current.lastActivityMs = input.lastActivityMs;
+      }
+    };
+    for (const conversation of conversations) {
+      mergeActivity(conversation);
+    }
+    for (const [chatJid, list] of allByChat) {
+      const newest = list.reduce((a, b) => (b.sentAt.getTime() > a.sentAt.getTime() ? b : a));
+      mergeActivity({
+        chatJid,
+        altChatJid: altOf(chatJid, list),
+        isGroup: list[0]!.isGroup,
+        name: list.map((m) => m.chatName).find((name) => Boolean(name)) ?? null,
+        lastActivityMs: newest.sentAt.getTime(),
+      });
+    }
+    for (const activity of activityByChat.values()) {
+      try {
+        const at = activity.lastActivityMs != null ? new Date(activity.lastActivityMs) : undefined;
+        const targets = activity.altChatJid ? [activity.chatJid, activity.altChatJid] : [activity.chatJid];
+        for (const jid of targets) {
+          const existing = await this.getChat(userId, jid);
+          if (!existing) continue;
+          await this.upsertChat(userId, {
+            jid,
+            isGroup: activity.isGroup,
+            name: jid === activity.chatJid ? activity.name ?? undefined : undefined,
+            at,
+          });
+        }
+      } catch {
+        // Metadado de atividade é auxiliar: uma falha não interrompe o restante do lote.
+      }
+    }
+
     // Só um lote ON_DEMAND encerra a espera (um HistorySync de pareamento concorrente não conta).
     if (isOnDemandBatch) {
       for (const [chatJid, list] of allByChat) {
@@ -2142,6 +2219,55 @@ export class Store {
   }
 
   /**
+   * Possível lacuna recente: chats.last_message_at da conversa (ou do alias @lid/telefone
+   * conhecido) é mais novo que a mensagem mais nova disponível (cache vivo, incluindo
+   * mensagens antigas trazidas sob demanda, ou âncora técnica/persistida). Conversas
+   * bloqueadas nunca sinalizam lacuna.
+   */
+  async recentHistoryGap(userId: string, chatJid: string): Promise<{ suspected: boolean; note: string | null }> {
+    try {
+      const user = await this.getUser(userId);
+      const chat = user ? await this.getChat(userId, chatJid) : null;
+      if (!user || !chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
+        return { suspected: false, note: null };
+      }
+      const related = this.relatedChatJids(userId, chat.jid);
+      let lastActivityMs: number | null = null;
+      let newestKnownMs: number | null = null;
+      for (const jid of related) {
+        const row = await this.getChat(userId, jid);
+        if (row) {
+          if (!canRead(user.permission_mode, { jid: row.jid, isGroup: row.is_group, permission: row.permission })) {
+            return { suspected: false, note: null };
+          }
+          const lastMs = row.last_message_at ? new Date(row.last_message_at).getTime() : NaN;
+          if (Number.isFinite(lastMs)) lastActivityMs = Math.max(lastActivityMs ?? lastMs, lastMs);
+        }
+        const hash = this.jidHash(jid);
+        const entries = await this.messages.listChat(userId, hash, this.perChatCap(userId, hash));
+        for (const entry of entries) {
+          if (Number.isFinite(entry.sentAtMs)) {
+            newestKnownMs = Math.max(newestKnownMs ?? entry.sentAtMs, entry.sentAtMs);
+          }
+        }
+        const technical = await this.messages.getAnchor(userId, hash);
+        if (technical && Number.isFinite(technical.sentAtMs)) {
+          newestKnownMs = Math.max(newestKnownMs ?? technical.sentAtMs, technical.sentAtMs);
+        }
+        const persisted = await this.readPersistedAnchor(userId, hash);
+        if (persisted && Number.isFinite(persisted.sentAtMs)) {
+          newestKnownMs = Math.max(newestKnownMs ?? persisted.sentAtMs, persisted.sentAtMs);
+        }
+      }
+      if (lastActivityMs == null || newestKnownMs == null) return { suspected: false, note: null };
+      if (lastActivityMs <= newestKnownMs + RECENT_GAP_TOLERANCE_MS) return { suspected: false, note: null };
+      return { suspected: true, note: RECENT_GAP_NOTE };
+    } catch {
+      return { suspected: false, note: null };
+    }
+  }
+
+  /**
    * Tool sync_chat_history: pede ao celular mensagens anteriores à âncora mais antiga da
    * conversa liberada e espera até ON_DEMAND_WAIT_MS pelo webhook HistorySync.
    * Mensagens além da retenção entram só em memória temporária por 1h.
@@ -2214,10 +2340,12 @@ export class Store {
     // Devolve tudo o que está vivo na conversa (inclusive o que foi trazido além da retenção).
     const messages = await this.listMessages(userId, chat.jid, this.config.messageCachePerChatCap + ON_DEMAND_EXTRA_CAP, false);
     const gapDetected = request.gapDetected || reusedGapAnchor;
+    const recentGap = await this.recentHistoryGap(userId, chat.jid);
     const notes: string[] = [];
     if (missingBeforeNote) notes.push(missingBeforeNote);
     const gapNote = request.gapNote ?? (reusedGapAnchor ? SYNC_GAP_REUSED_NOTE : undefined);
     if (gapNote) notes.push(gapNote);
+    if (recentGap.suspected && recentGap.note) notes.push(recentGap.note);
     const note = notes.length > 0 ? notes.join(" ") : undefined;
     const result: ChatHistorySyncResult = {
       status: arrived ? "synced" : "pending",
@@ -2227,6 +2355,7 @@ export class Store {
       messages,
       retentionHours: normalizeRetentionHours(user.retention_hours),
       ...(gapDetected ? { gapDetected: true } : {}),
+      ...(recentGap.suspected ? { recentGapSuspected: true } : {}),
       ...(note ? { note } : {}),
     };
     // O pedido segue ativo até expirar (60s), para lotes ON_DEMAND que cheguem logo depois.
