@@ -34,6 +34,8 @@ export interface TechnicalAnchor {
   waId: string;
   fromMe: boolean;
   sentAtMs: number;
+  /** JID real do remetente (para pedir a mensagem de volta ao celular pelo id). */
+  senderJid?: string;
 }
 
 export interface MessageCache {
@@ -82,18 +84,40 @@ function anchorKey(userId: string, chatHash: string): string {
 function anchorIndexKey(userId: string): string {
   return `${ANCHOR_PREFIX}:u:${userId}`;
 }
+function normalizeAnchor(anchor: TechnicalAnchor): TechnicalAnchor {
+  const senderJid = anchor.senderJid?.trim();
+  return {
+    waId: anchor.waId,
+    fromMe: anchor.fromMe,
+    sentAtMs: anchor.sentAtMs,
+    ...(senderJid ? { senderJid } : {}),
+  };
+}
 function parseAnchor(value: string | null | undefined): TechnicalAnchor | null {
   if (!value) return null;
   try {
-    const raw = JSON.parse(value) as { w?: unknown; f?: unknown; s?: unknown };
+    const raw = JSON.parse(value) as { w?: unknown; f?: unknown; s?: unknown; p?: unknown };
     if (typeof raw.w !== "string" || typeof raw.s !== "number") return null;
-    return { waId: raw.w, fromMe: raw.f === true, sentAtMs: raw.s };
+    const senderJid = typeof raw.p === "string" && raw.p.trim() ? raw.p.trim() : undefined;
+    return { waId: raw.w, fromMe: raw.f === true, sentAtMs: raw.s, ...(senderJid ? { senderJid } : {}) };
   } catch {
     return null;
   }
 }
 function encodeAnchor(anchor: TechnicalAnchor): string {
-  return JSON.stringify({ w: anchor.waId, f: anchor.fromMe, s: anchor.sentAtMs });
+  const normalized = normalizeAnchor(anchor);
+  return JSON.stringify({
+    w: normalized.waId,
+    f: normalized.fromMe,
+    s: normalized.sentAtMs,
+    ...(normalized.senderJid ? { p: normalized.senderJid } : {}),
+  });
+}
+function preserveAnchorSender(existing: TechnicalAnchor, next: TechnicalAnchor): TechnicalAnchor {
+  if (!next.senderJid && existing.senderJid && existing.waId === next.waId) {
+    return { ...next, senderJid: existing.senderJid };
+  }
+  return next;
 }
 
 // ---------------------------------------------------------------------------
@@ -119,12 +143,16 @@ export class MemoryMessageCache implements MessageCache {
     if (expiresAtMs <= this.now()) return;
     const key = anchorKey(userId, chatHash);
     const existing = this.anchors.get(key);
-    if (existing && existing.expiresAtMs > this.now() && existing.anchor.sentAtMs > anchor.sentAtMs) {
+    const incoming = normalizeAnchor(anchor);
+    if (existing && existing.expiresAtMs > this.now() && existing.anchor.sentAtMs > incoming.sentAtMs) {
       // Mantém a mais recente, mas renova a validade da janela.
       existing.expiresAtMs = Math.max(existing.expiresAtMs, expiresAtMs);
       return;
     }
-    this.anchors.set(key, { userId, anchor: { waId: anchor.waId, fromMe: anchor.fromMe, sentAtMs: anchor.sentAtMs }, expiresAtMs });
+    const next = existing && existing.expiresAtMs > this.now()
+      ? preserveAnchorSender(existing.anchor, incoming)
+      : incoming;
+    this.anchors.set(key, { userId, anchor: next, expiresAtMs });
   }
 
   async getAnchor(userId: string, chatHash: string): Promise<TechnicalAnchor | null> {
@@ -304,7 +332,9 @@ export class RedisMessageCache implements MessageCache {
     if (existing && existing.sentAtMs > anchor.sentAtMs) {
       await this.client.pExpire(key, ttl, "GT");
     } else {
-      await this.client.set(key, encodeAnchor(anchor), { PX: ttl });
+      const incoming = normalizeAnchor(anchor);
+      const next = existing ? preserveAnchorSender(existing, incoming) : incoming;
+      await this.client.set(key, encodeAnchor(next), { PX: ttl });
     }
     const index = anchorIndexKey(userId);
     await this.client.sAdd(index, key);

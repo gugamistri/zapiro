@@ -158,7 +158,7 @@ describe("âncora técnica em RAM", () => {
     expect(await cachedIds(user.id, BOB)).toEqual([]);
     const anchor = await ctx.cache.getAnchor(user.id, ctx.store.jidHash(BOB));
     expect(anchor).toMatchObject({ waId: "b-live", fromMe: false });
-    expect(Object.keys(anchor!).sort()).toEqual(["fromMe", "sentAtMs", "waId"]);
+    expect(Object.keys(anchor!).sort()).toEqual(["fromMe", "senderJid", "sentAtMs", "waId"]);
     expect(anchorDump()).not.toContain("secreto");
     expect(anchorDump()).not.toContain("NomeSecreto");
   });

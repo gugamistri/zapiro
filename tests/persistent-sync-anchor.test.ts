@@ -81,8 +81,8 @@ async function rawAnchor(db: Db, store: Store, userId: string, jid: string): Pro
   return result.rows[0]?.sync_anchor_enc ?? null;
 }
 
-function decodeAnchor(config: { messageEncryptionKey: Buffer }, blob: string): { id: string; fromMe: boolean; ts: number } {
-  return JSON.parse(decryptText(config.messageEncryptionKey, blob)) as { id: string; fromMe: boolean; ts: number };
+function decodeAnchor(config: { messageEncryptionKey: Buffer }, blob: string): { id: string; fromMe: boolean; ts: number; sender?: string } {
+  return JSON.parse(decryptText(config.messageEncryptionKey, blob)) as { id: string; fromMe: boolean; ts: number; sender?: string };
 }
 
 describe("âncora de sincronização persistida no Postgres", () => {
@@ -96,7 +96,7 @@ describe("âncora de sincronização persistida no Postgres", () => {
     expect(blob!.startsWith("v1.")).toBe(true);
     expect(blob).not.toContain("live-1");
     expect(blob).not.toContain("ultra secreto");
-    expect(decodeAnchor(config, blob!)).toEqual({ id: "live-1", fromMe: true, ts: sentAt.getTime() });
+    expect(decodeAnchor(config, blob!)).toEqual({ id: "live-1", fromMe: true, ts: sentAt.getTime(), sender: LIA });
 
     await store.clearMessageCache(user.id);
     expect(await cache.getAnchor(user.id, store.jidHash(LIA))).toBeNull();

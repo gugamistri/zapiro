@@ -50,6 +50,18 @@ export interface WuzapiClient {
    * para o WuzAPI nunca usar o lastMessageCache da conta (que pode ser de outra conversa).
    */
   requestHistorySync(token: string, input: HistorySyncRequest): Promise<void>;
+  /**
+   * Pede ao celular uma cópia de uma mensagem que não está disponível (POST
+   * /chat/request-unavailable-message do WuzAPI 1.1.2). Retorna o request_id
+   * usado para correlacionar a resposta que chega depois pelo webhook Message.
+   */
+  requestUnavailableMessage(token: string, input: UnavailableMessageRequest): Promise<string | null>;
+}
+
+export interface UnavailableMessageRequest {
+  chat: string;
+  sender: string;
+  id: string;
 }
 
 export interface HistorySyncRequest {
@@ -522,6 +534,28 @@ export function createWuzapiClient(baseUrl: string, adminToken: string, fetchImp
         oldest_msg_timestamp: String(Math.trunc(input.oldestMsgTimestampMs)),
       });
       await call(`/session/history?${params.toString()}`, { method: "GET" }, token);
+    },
+    async requestUnavailableMessage(token, input) {
+      const data = await call<{
+        request_id?: unknown;
+        requestId?: unknown;
+        RequestID?: unknown;
+        RequestId?: unknown;
+      } | string>(
+        "/chat/request-unavailable-message",
+        {
+          method: "POST",
+          body: JSON.stringify({ chat: input.chat, sender: input.sender, id: input.id }),
+        },
+        token,
+      );
+      if (typeof data === "string") return data.trim() || null;
+      const raw = data && typeof data === "object"
+        ? (data.request_id ?? data.requestId ?? data.RequestID ?? data.RequestId)
+        : null;
+      if (typeof raw === "string") return raw.trim() || null;
+      if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+      return null;
     },
     async disconnect(token) {
       await call("/session/disconnect", { method: "POST", body: "{}" }, token);

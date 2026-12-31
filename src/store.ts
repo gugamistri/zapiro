@@ -245,6 +245,15 @@ export const ON_DEMAND_REQUEST_TTL_MS = 60_000;
 export const ON_DEMAND_OLDER_TTL_MS = HOUR_MS;
 /** Espera máxima da tool sync_chat_history pelo webhook HistorySync. */
 export const ON_DEMAND_WAIT_MS = 10_000;
+/** Validade do pedido de mensagem indisponível (request_id) aguardando o webhook Message. */
+const UNAVAILABLE_REQUEST_TTL_MS = 60_000;
+/** Deduplicação por id de mensagem e limite por hora dos pedidos de mensagem indisponível. */
+const UNAVAILABLE_DEDUPE_MS = 10 * 60 * 1000;
+const UNAVAILABLE_MAX_PER_HOUR = 20;
+/** Espera curta extra pela resposta da mensagem mais recente, dentro da janela compartilhada. */
+const UNAVAILABLE_RESPONSE_GRACE_MS = 1_000;
+export const LATEST_MESSAGE_REQUEST_NOTE =
+  "A mensagem mais recente desta conversa foi pedida ao celular e pode levar alguns segundos para chegar; chame get_messages novamente em instantes.";
 /** Máximo de conversas por clique no botão "Sincronizar histórico agora". */
 export const SYNC_BUTTON_MAX_CHATS = 20;
 const SYNC_BUTTON_SPACING_MS = 250;
@@ -284,6 +293,24 @@ interface OnDemandRequest {
   gapNote: string | null;
 }
 
+interface PendingUnavailableRequest {
+  requestIds: string[];
+  chatJid: string;
+  aliases: string[];
+  waId: string;
+  senderJid: string;
+  alternateSenderJid: string | null;
+  alternateTried: boolean;
+  expiresAtMs: number;
+  fulfilled: boolean;
+  waiters: Array<() => void>;
+}
+
+interface UnavailableQuotaState {
+  byMessageId: Map<string, number>;
+  timestamps: number[];
+}
+
 interface GapAnchorState {
   anchor: TechnicalAnchor;
   source: SyncAnchor["source"];
@@ -319,6 +346,8 @@ export type ChatHistorySyncResult =
       gapDetected?: boolean;
       /** true quando a última atividade conhecida da conversa é mais nova que a mensagem mais nova disponível. */
       recentGapSuspected?: boolean;
+      /** true quando a mensagem mais recente conhecida foi pedida ao celular pelo id. */
+      latestMessageRequested?: boolean;
       /** Nota em PT-BR para o agente quando há possível lacuna. */
       note?: string;
     };
@@ -370,6 +399,10 @@ export class Store {
    * da mensagem antiga recém-importada (que faria a busca pular a lacuna).
    */
   private readonly gapAnchors = new Map<string, Map<string, GapAnchorState>>();
+  /** Pedidos de mensagem indisponível aguardando o webhook Message, por conta. */
+  private readonly pendingUnavailable = new Map<string, PendingUnavailableRequest[]>();
+  /** Deduplicação e limite horário dos pedidos de mensagem indisponível, por conta. */
+  private readonly unavailableQuota = new Map<string, UnavailableQuotaState>();
   /** Diretório LID <-> telefone e nomes em memória temporária do processo. */
   private readonly identity = new IdentityCache();
   private readonly identityInFlight = new Map<string, Promise<void>>();
@@ -432,7 +465,8 @@ export class Store {
       if (typeof raw.id !== "string" || !raw.id) return null;
       if (typeof raw.fromMe !== "boolean") return null;
       if (typeof raw.ts !== "number" || !Number.isFinite(raw.ts)) return null;
-      return { waId: raw.id, fromMe: raw.fromMe, sentAtMs: raw.ts };
+      const senderJid = typeof raw.sender === "string" && raw.sender.trim() ? raw.sender.trim() : undefined;
+      return { waId: raw.id, fromMe: raw.fromMe, sentAtMs: raw.ts, ...(senderJid ? { senderJid } : {}) };
     } catch {
       return null;
     }
@@ -536,10 +570,26 @@ export class Store {
         const primary = rows.rows.find((row) => row.jid_hash === chatHash);
         if (!primary) return;
         const existing = this.parsePersistedAnchor(primary.sync_anchor_enc);
-        if (existing && existing.sentAtMs >= anchor.sentAtMs) return;
+        let nextAnchor = anchor;
+        if (existing) {
+          if (existing.sentAtMs > anchor.sentAtMs) return;
+          if (existing.sentAtMs === anchor.sentAtMs) {
+            if (existing.waId !== anchor.waId) return;
+            const senderJid = anchor.senderJid ?? existing.senderJid;
+            if (existing.fromMe === anchor.fromMe && senderJid === existing.senderJid) return;
+            nextAnchor = { ...anchor, ...(senderJid ? { senderJid } : {}) };
+          } else if (existing.waId === anchor.waId && !anchor.senderJid && existing.senderJid) {
+            nextAnchor = { ...anchor, senderJid: existing.senderJid };
+          }
+        }
         const encrypted = encryptText(
           this.key,
-          JSON.stringify({ id: anchor.waId, fromMe: anchor.fromMe, ts: anchor.sentAtMs }),
+          JSON.stringify({
+            id: nextAnchor.waId,
+            fromMe: nextAnchor.fromMe,
+            ts: nextAnchor.sentAtMs,
+            ...(nextAnchor.senderJid ? { sender: nextAnchor.senderJid } : {}),
+          }),
         );
         const readableSql = mode === "allowlist" ? "permission IN ('read', 'reply')" : "permission <> 'blocked'";
         await tx.query(
@@ -846,6 +896,7 @@ export class Store {
       this.onDemandRequests.delete(userId);
       this.gapAnchors.delete(userId);
       const nowMs = Date.now();
+      this.pendingUnavailable.delete(userId);
       const before = await this.messages.listUser(userId, 1_000_000);
       const removed = await this.messages.retimeUser(userId, ttlMs, nowMs);
       await this.messages.retimeAnchors(userId, ttlMs, nowMs);
@@ -865,6 +916,7 @@ export class Store {
       this.onDemandRequests.delete(userId);
       this.onDemandChats.delete(userId);
       this.gapAnchors.delete(userId);
+      this.pendingUnavailable.delete(userId);
       this.clearIdentityState(userId);
       this.rememberErased(userId, before, nowMs);
       return removed;
@@ -1443,7 +1495,12 @@ export class Store {
         userId,
         user,
         parsed.chatJid,
-        { waId: parsed.waId, fromMe: parsed.fromMe, sentAtMs: parsed.sentAt.getTime() },
+        {
+          waId: parsed.waId,
+          fromMe: parsed.fromMe,
+          sentAtMs: parsed.sentAt.getTime(),
+          ...(parsed.senderJid?.trim() ? { senderJid: parsed.senderJid.trim() } : {}),
+        },
         altChatJid,
       );
     }
@@ -1493,10 +1550,74 @@ export class Store {
     );
   }
 
+  private readUnavailableRequestId(event: Record<string, unknown>): string | null {
+    const sources: Record<string, unknown>[] = [event];
+    for (const key of ["Info", "info"]) {
+      const nested = event[key];
+      if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+        sources.push(nested as Record<string, unknown>);
+      }
+    }
+    for (const source of sources) {
+      for (const [key, value] of Object.entries(source)) {
+        if (key.toLowerCase() !== "unavailablerequestid") continue;
+        if (typeof value === "string" && value.trim()) return value.trim();
+        if (typeof value === "number" && Number.isFinite(value)) return String(value);
+      }
+    }
+    return null;
+  }
+
   async ingestWebhookEvent(userId: string, event: Record<string, unknown>): Promise<void> {
     const parsed = parseMessageEvent(event);
     if (!parsed) return;
+    const unavailableRequestId = this.readUnavailableRequestId(event);
+    const pending = this.matchPendingUnavailable(userId, parsed, unavailableRequestId);
     await this.ingestParsed(userId, parsed);
+    if (pending) await this.finishRequestedUnavailableMessage(userId, parsed, pending);
+  }
+
+  private matchPendingUnavailable(
+    userId: string,
+    parsed: ParsedMessage,
+    unavailableRequestId: string | null,
+  ): PendingUnavailableRequest | null {
+    if (isBroadcastJid(parsed.chatJid)) return null;
+    if (parsed.revokeTargetId || parsed.pollVoteTargetId || parsed.editTargetId) return null;
+    return this.findPendingUnavailableForMessage(userId, parsed, unavailableRequestId, Date.now());
+  }
+
+  /**
+   * Depois da ingestão normal: se a resposta casa com um pedido nosso e ainda não está no cache
+   * (por exemplo, porque é mais antiga que a retenção), grava criptografada por 1h, como o ON_DEMAND.
+   * Revalida bloqueio e mensagens apagadas na chegada. Sempre encerra o pedido pendente.
+   */
+  private async finishRequestedUnavailableMessage(
+    userId: string,
+    parsed: ParsedMessage,
+    pending: PendingUnavailableRequest,
+  ): Promise<void> {
+    try {
+      if (pending.fulfilled) return;
+      const user = await this.getUser(userId);
+      if (!user) return;
+      const nowMs = Date.now();
+      const related = this.relatedChatJids(userId, parsed.chatJid, parsed.altChatJid ?? null);
+      const aliases = Array.from(new Set([pending.chatJid, ...pending.aliases, ...related]));
+      if (!(await this.isRequestedConversationReadable(userId, user, pending.chatJid, aliases))) return;
+      if (aliases.some((jid) => this.wasErased(userId, jid, null, parsed.waId, nowMs))) return;
+      for (const jid of aliases) {
+        const entry = await this.messages.get(userId, this.jidHash(jid), parsed.waId);
+        if (!entry) continue;
+        const decoded = this.decode(entry);
+        if (decoded && !this.isPlaceholderPayload(decoded)) return;
+      }
+      const hours = normalizeRetentionHours(user.retention_hours);
+      if (parsed.sentAt.getTime() + hours * HOUR_MS > nowMs) return;
+      await this.storeRequestedOlderMessage(userId, user, parsed, pending, nowMs);
+    } finally {
+      this.settlePendingUnavailable(pending);
+    }
   }
 
   /** Webhook UndecryptableMessage: grava placeholder transparente, sem âncora, respeitando bloqueio e retenção. */
@@ -1573,7 +1694,13 @@ export class Store {
       );
       if (anchorable.length === 0) continue;
       const newest = anchorable.reduce((a, b) => (b.sentAt.getTime() > a.sentAt.getTime() ? b : a));
-      const anchor = { waId: newest.waId, fromMe: newest.fromMe, sentAtMs: newest.sentAt.getTime() };
+      const newestSenderJid = newest.senderJid?.trim();
+      const anchor: TechnicalAnchor = {
+        waId: newest.waId,
+        fromMe: newest.fromMe,
+        sentAtMs: newest.sentAt.getTime(),
+        ...(newestSenderJid ? { senderJid: newestSenderJid } : {}),
+      };
       const alt = altOf(chatJid, list);
       await this.rememberAnchor(userId, user, chatJid, anchor, alt);
       if (alt) await this.rememberAnchor(userId, user, alt, anchor, chatJid);
@@ -1815,6 +1942,8 @@ export class Store {
     this.onDemandRequests.delete(userId);
     this.onDemandChats.delete(userId);
     this.gapAnchors.delete(userId);
+    this.pendingUnavailable.delete(userId);
+    this.unavailableQuota.delete(userId);
     this.clearIdentityState(userId);
   }
 
@@ -1903,7 +2032,12 @@ export class Store {
       this.gapAnchors.set(userId, chats);
     }
     const state: GapAnchorState = {
-      anchor: { waId: anchor.waId, fromMe: anchor.fromMe, sentAtMs: anchor.sentAtMs },
+      anchor: {
+        waId: anchor.waId,
+        fromMe: anchor.fromMe,
+        sentAtMs: anchor.sentAtMs,
+        ...(anchor.senderJid ? { senderJid: anchor.senderJid } : {}),
+      },
       source,
       oldBoundaryMs,
       expiresAtMs: nowMs + ttlMs,
@@ -1993,7 +2127,12 @@ export class Store {
       imported: 0,
       importedOlder: 0,
       waiters: [],
-      anchor: { waId: anchor.waId, fromMe: anchor.fromMe, sentAtMs: anchor.sentAtMs },
+      anchor: {
+        waId: anchor.waId,
+        fromMe: anchor.fromMe,
+        sentAtMs: anchor.sentAtMs,
+        ...(anchor.senderJid ? { senderJid: anchor.senderJid } : {}),
+      },
       anchorSource: anchor.source,
       gapDetected: false,
       gapNote: null,
@@ -2133,6 +2272,7 @@ export class Store {
         waId: decoded.waId,
         fromMe: decoded.fromMe,
         sentAtMs: entry.sentAtMs,
+        ...(decoded.senderJid ? { senderJid: decoded.senderJid } : {}),
         source: "cache",
       };
       if (this.isAnchorableMessage(decoded)) return candidate;
@@ -2212,6 +2352,7 @@ export class Store {
         waId: decoded.waId,
         fromMe: decoded.fromMe,
         sentAtMs: entry.sentAtMs,
+        ...(decoded.senderJid ? { senderJid: decoded.senderJid } : {}),
         source: "cache",
       };
       if (technical && entry.waId === technical.waId && !this.isAnchorableMessage(decoded)) {
@@ -2332,6 +2473,408 @@ export class Store {
     }
   }
 
+  private activePendingUnavailable(userId: string, nowMs: number): PendingUnavailableRequest[] {
+    const list = this.pendingUnavailable.get(userId);
+    if (!list) return [];
+    const alive = list.filter((pending) => pending.expiresAtMs > nowMs);
+    if (alive.length === 0) this.pendingUnavailable.delete(userId);
+    else if (alive.length !== list.length) this.pendingUnavailable.set(userId, alive);
+    return alive;
+  }
+
+  private registerPendingUnavailable(
+    userId: string,
+    input: {
+      chatJid: string;
+      aliases: string[];
+      waId: string;
+      senderJid: string;
+      alternateSenderJid: string | null;
+      nowMs: number;
+    },
+  ): PendingUnavailableRequest {
+    const pending: PendingUnavailableRequest = {
+      requestIds: [],
+      chatJid: input.chatJid,
+      aliases: input.aliases,
+      waId: input.waId,
+      senderJid: input.senderJid,
+      alternateSenderJid: input.alternateSenderJid,
+      alternateTried: false,
+      expiresAtMs: input.nowMs + UNAVAILABLE_REQUEST_TTL_MS,
+      fulfilled: false,
+      waiters: [],
+    };
+    const list = this.activePendingUnavailable(userId, input.nowMs);
+    list.push(pending);
+    this.pendingUnavailable.set(userId, list);
+    return pending;
+  }
+
+  private settlePendingUnavailable(pending: PendingUnavailableRequest): void {
+    if (pending.fulfilled) return;
+    pending.fulfilled = true;
+    const waiters = pending.waiters.splice(0);
+    for (const wake of waiters) wake();
+  }
+
+  private waitForPendingUnavailable(pending: PendingUnavailableRequest, timeoutMs: number): Promise<boolean> {
+    if (pending.fulfilled) return Promise.resolve(true);
+    if (timeoutMs <= 0) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        const index = pending.waiters.indexOf(wake);
+        if (index >= 0) pending.waiters.splice(index, 1);
+        resolve(pending.fulfilled);
+      }, timeoutMs);
+      const wake = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      pending.waiters.push(wake);
+    });
+  }
+
+  private removePendingUnavailable(userId: string, pending: PendingUnavailableRequest): void {
+    const list = this.pendingUnavailable.get(userId);
+    if (!list) return;
+    const next = list.filter((item) => item !== pending);
+    if (next.length === 0) this.pendingUnavailable.delete(userId);
+    else this.pendingUnavailable.set(userId, next);
+  }
+
+  private findPendingUnavailableForMessage(
+    userId: string,
+    parsed: ParsedMessage,
+    unavailableRequestId: string | null,
+    nowMs: number,
+  ): PendingUnavailableRequest | null {
+    const list = this.activePendingUnavailable(userId, nowMs);
+    if (list.length === 0) return null;
+    if (unavailableRequestId) {
+      const matches = list.filter(
+        (pending) => pending.waId === parsed.waId && pending.requestIds.includes(unavailableRequestId),
+      );
+      const found = matches.find((pending) => !pending.fulfilled) ?? matches[0];
+      if (found) return found;
+    }
+    const arrival = new Set(this.relatedChatJids(userId, parsed.chatJid, parsed.altChatJid ?? null));
+    const matches = list.filter((pending) => {
+      if (pending.waId !== parsed.waId) return false;
+      const pendingJids = new Set(
+        [pending.chatJid, ...pending.aliases].map((jid) => normalizeChatJid(jid)).filter(Boolean),
+      );
+      return [...pendingJids].some((jid) => arrival.has(jid));
+    });
+    return matches.find((pending) => !pending.fulfilled) ?? matches[0] ?? null;
+  }
+
+  private async isRequestedConversationReadable(
+    userId: string,
+    user: UserRow,
+    primaryJid: string,
+    aliases: string[],
+  ): Promise<boolean> {
+    const primary = await this.getChat(userId, primaryJid);
+    if (!primary || !canRead(user.permission_mode, { jid: primary.jid, isGroup: primary.is_group, permission: primary.permission })) {
+      return false;
+    }
+    for (const jid of Array.from(new Set(aliases))) {
+      const chat = await this.getChat(userId, jid);
+      if (!chat) continue;
+      if (!canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async storeRequestedOlderMessage(
+    userId: string,
+    user: UserRow,
+    parsed: ParsedMessage,
+    pending: PendingUnavailableRequest,
+    nowMs: number,
+  ): Promise<boolean> {
+    if (parsed.text === "[mensagem apagada]" || parsed.text.startsWith("[mensagem não descriptografada")) {
+      return false;
+    }
+    const related = Array.from(
+      new Set([
+        pending.chatJid,
+        ...pending.aliases,
+        ...this.relatedChatJids(userId, parsed.chatJid, parsed.altChatJid ?? null),
+      ]),
+    );
+    if (!(await this.isRequestedConversationReadable(userId, user, pending.chatJid, related))) return false;
+    if (related.some((jid) => this.wasErased(userId, jid, null, parsed.waId, nowMs))) return false;
+    return this.storeOlderOnDemand(userId, user, parsed, nowMs);
+  }
+
+  private unavailableQuotaFor(userId: string, nowMs: number): UnavailableQuotaState {
+    let state = this.unavailableQuota.get(userId);
+    if (!state) {
+      state = { byMessageId: new Map(), timestamps: [] };
+      this.unavailableQuota.set(userId, state);
+    }
+    for (const [id, at] of state.byMessageId) {
+      if (nowMs - at >= UNAVAILABLE_DEDUPE_MS) state.byMessageId.delete(id);
+    }
+    state.timestamps = state.timestamps.filter((at) => nowMs - at < HOUR_MS);
+    return state;
+  }
+
+  private allowUnavailableRequest(userId: string, waId: string, nowMs: number, retry = false): boolean {
+    const state = this.unavailableQuotaFor(userId, nowMs);
+    if (state.timestamps.length >= UNAVAILABLE_MAX_PER_HOUR) return false;
+    if (!retry) {
+      const last = state.byMessageId.get(waId);
+      if (last !== undefined && nowMs - last < UNAVAILABLE_DEDUPE_MS) return false;
+    }
+    return true;
+  }
+
+  private markUnavailableRequest(userId: string, waId: string, nowMs: number, retry = false): void {
+    const state = this.unavailableQuotaFor(userId, nowMs);
+    state.timestamps.push(nowMs);
+    if (!retry || !state.byMessageId.has(waId)) state.byMessageId.set(waId, nowMs);
+  }
+
+  private alternateUnavailableSender(
+    userId: string,
+    senderJid: string,
+    ownPhoneJid: string | null,
+    ownLidJid: string | null,
+  ): string | null {
+    const normalized = normalizeChatJid(senderJid);
+    if (!normalized) return null;
+    if (ownPhoneJid && normalized === ownPhoneJid) {
+      return ownLidJid && ownLidJid !== normalized ? ownLidJid : null;
+    }
+    if (ownLidJid && normalized === ownLidJid) {
+      return ownPhoneJid && ownPhoneJid !== normalized ? ownPhoneJid : null;
+    }
+    const alias = this.identity.aliasOf(userId, normalized);
+    if (!alias) return null;
+    const normalizedAlias = normalizeChatJid(alias);
+    return normalizedAlias && normalizedAlias !== normalized ? normalizedAlias : null;
+  }
+
+  private resolveUnavailableSender(
+    userId: string,
+    account: AccountRow | null,
+    chat: ChatRow,
+    anchor: TechnicalAnchor,
+  ): { senderJid: string; alternateSenderJid: string | null } | null {
+    const accountPhone = account ? this.accountPhone(account) : null;
+    if (accountPhone) this.identity.rememberOwnerPhone(userId, accountPhone);
+    const ownPhoneRaw = accountPhone ?? this.identity.ownerPhone(userId);
+    const ownPhone = ownPhoneRaw ? ownPhoneRaw.replace(/\D/g, "") : null;
+    const ownPhoneJid =
+      ownPhone && ownPhone.length >= 10 && ownPhone.length <= 15
+        ? normalizeChatJid(`${ownPhone}@s.whatsapp.net`)
+        : null;
+    const ownerLidRaw = this.identity.ownerLid(userId);
+    const ownLidJid = ownerLidRaw ? normalizeChatJid(ownerLidRaw) : null;
+    const chatJid = normalizeChatJid(chat.jid);
+    const chatAlias = normalizeChatJid(this.identity.aliasOf(userId, chatJid) ?? "");
+    const isSelfChat =
+      !chat.is_group &&
+      ((Boolean(ownPhoneJid) && (chatJid === ownPhoneJid || chatAlias === ownPhoneJid)) ||
+        (Boolean(ownLidJid) && (chatJid === ownLidJid || chatAlias === ownLidJid)));
+    const withAlternate = (senderJid: string): { senderJid: string; alternateSenderJid: string | null } => ({
+      senderJid,
+      alternateSenderJid: this.alternateUnavailableSender(userId, senderJid, ownPhoneJid, ownLidJid),
+    });
+    const storedRaw = anchor.senderJid?.trim();
+    const stored = storedRaw ? normalizeChatJid(storedRaw) || storedRaw : "";
+    const storedIsOwn =
+      Boolean(stored) &&
+      ((Boolean(ownPhoneJid) && stored === ownPhoneJid) || (Boolean(ownLidJid) && stored === ownLidJid));
+    // Mensagens enviadas por mim em 1:1: o histórico do WuzAPI grava o JID do contato
+    // como remetente, então o remetente real é o próprio usuário (exceto conversa consigo mesmo).
+    if (!chat.is_group && anchor.fromMe && !isSelfChat) {
+      if (storedIsOwn) return withAlternate(stored);
+      const own = ownPhoneJid ?? ownLidJid;
+      return own ? withAlternate(own) : null;
+    }
+    if (stored) return withAlternate(stored);
+    if (!chat.is_group) return withAlternate(chatJid);
+    if (!anchor.fromMe) return null;
+    const own = ownPhoneJid ?? ownLidJid;
+    return own ? withAlternate(own) : null;
+  }
+
+  private async findLatestKnownMessage(userId: string, chatJid: string): Promise<{
+    related: string[];
+    latest: TechnicalAnchor | null;
+    contentIds: Set<string>;
+    revokedIds: Set<string>;
+  }> {
+    const related = this.relatedChatJids(userId, chatJid);
+    const contentIds = new Set<string>();
+    const revokedIds = new Set<string>();
+    let latest: TechnicalAnchor | null = null;
+    const addCandidate = (candidate: TechnicalAnchor): void => {
+      if (!candidate.waId || !Number.isFinite(candidate.sentAtMs)) return;
+      const normalized: TechnicalAnchor = {
+        waId: candidate.waId,
+        fromMe: candidate.fromMe,
+        sentAtMs: candidate.sentAtMs,
+        ...(candidate.senderJid?.trim() ? { senderJid: candidate.senderJid.trim() } : {}),
+      };
+      if (!latest || normalized.sentAtMs > latest.sentAtMs) {
+        if (latest && latest.waId === normalized.waId && !normalized.senderJid && latest.senderJid) {
+          latest = { ...normalized, senderJid: latest.senderJid };
+        } else {
+          latest = normalized;
+        }
+        return;
+      }
+      if (latest && normalized.sentAtMs === latest.sentAtMs && normalized.waId === latest.waId) {
+        if (!latest.senderJid && normalized.senderJid) latest = { ...latest, senderJid: normalized.senderJid };
+      }
+    };
+    for (const jid of related) {
+      const hash = this.jidHash(jid);
+      const entries = await this.messages.listChat(userId, hash, this.perChatCap(userId, hash));
+      for (const entry of entries) {
+        const decoded = this.decode(entry);
+        if (!decoded) continue;
+        if (this.isAnchorableMessage(decoded)) {
+          contentIds.add(decoded.waId);
+          addCandidate({
+            waId: decoded.waId,
+            fromMe: decoded.fromMe,
+            sentAtMs: entry.sentAtMs,
+            ...(decoded.senderJid ? { senderJid: decoded.senderJid } : {}),
+          });
+        } else if (decoded.text === "[mensagem apagada]") {
+          revokedIds.add(decoded.waId);
+        } else if (this.isFallbackAnchorMessage(decoded)) {
+          addCandidate({
+            waId: decoded.waId,
+            fromMe: decoded.fromMe,
+            sentAtMs: entry.sentAtMs,
+            ...(decoded.senderJid ? { senderJid: decoded.senderJid } : {}),
+          });
+        }
+      }
+      const technical = await this.messages.getAnchor(userId, hash);
+      if (technical) addCandidate(technical);
+      const persisted = await this.readPersistedAnchor(userId, hash);
+      if (persisted) addCandidate(persisted);
+    }
+    return { related, latest, contentIds, revokedIds };
+  }
+
+  private async sendUnavailableMessageRequest(
+    userId: string,
+    token: string,
+    input: {
+      chatJid: string;
+      aliases: string[];
+      waId: string;
+      senderJid: string;
+      alternateSenderJid: string | null;
+    },
+    existingPending?: PendingUnavailableRequest,
+  ): Promise<{ sent: boolean; pending: PendingUnavailableRequest | null }> {
+    const nowMs = Date.now();
+    const retry = Boolean(existingPending);
+    if (!this.allowUnavailableRequest(userId, input.waId, nowMs, retry)) {
+      return { sent: false, pending: null };
+    }
+    const pending = existingPending ?? this.registerPendingUnavailable(userId, { ...input, nowMs });
+    if (existingPending) {
+      existingPending.alternateTried = true;
+      existingPending.expiresAtMs = Math.max(existingPending.expiresAtMs, nowMs + UNAVAILABLE_REQUEST_TTL_MS);
+    }
+    this.markUnavailableRequest(userId, input.waId, nowMs, retry);
+    try {
+      const requestId = await this.wuzapi.requestUnavailableMessage(token, {
+        chat: input.chatJid,
+        sender: input.senderJid,
+        id: input.waId,
+      });
+      if (requestId && !pending.requestIds.includes(requestId)) pending.requestIds.push(requestId);
+      return { sent: true, pending };
+    } catch {
+      if (!existingPending && !pending.fulfilled) this.removePendingUnavailable(userId, pending);
+      return { sent: false, pending: existingPending ?? null };
+    }
+  }
+
+  private async maybeRequestLatestMissingMessage(
+    userId: string,
+    chatJid: string,
+  ): Promise<{ requested: boolean; pending: PendingUnavailableRequest | null }> {
+    const user = await this.getUser(userId);
+    if (!user) return { requested: false, pending: null };
+    const chat = await this.getChat(userId, chatJid);
+    if (!chat) return { requested: false, pending: null };
+    if (!canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
+      return { requested: false, pending: null };
+    }
+    const account = await this.getAccount(userId);
+    const token = this.connectedTokenFor(account);
+    if (!token) return { requested: false, pending: null };
+    const lookup = await this.findLatestKnownMessage(userId, chat.jid);
+    const latest = lookup.latest;
+    if (!latest) return { requested: false, pending: null };
+    if (lookup.contentIds.has(latest.waId)) return { requested: false, pending: null };
+    if (lookup.revokedIds.has(latest.waId)) return { requested: false, pending: null };
+    const nowMs = Date.now();
+    if (lookup.related.some((jid) => this.wasErased(userId, jid, null, latest.waId, nowMs))) {
+      return { requested: false, pending: null };
+    }
+    if (!(await this.isRequestedConversationReadable(userId, user, chat.jid, lookup.related))) {
+      return { requested: false, pending: null };
+    }
+    const sender = this.resolveUnavailableSender(userId, account, chat, latest);
+    if (!sender) return { requested: false, pending: null };
+    const result = await this.sendUnavailableMessageRequest(userId, token, {
+      chatJid: normalizeChatJid(chat.jid) || chat.jid,
+      aliases: lookup.related,
+      waId: latest.waId,
+      senderJid: sender.senderJid,
+      alternateSenderJid: sender.alternateSenderJid,
+    });
+    return { requested: result.sent, pending: result.pending };
+  }
+
+  /** Verifica a mensagem mais recente conhecida e, se faltar conteúdo, pede-a ao celular pelo id. */
+  async requestLatestMissingMessage(userId: string, chatJid: string): Promise<boolean> {
+    const result = await this.maybeRequestLatestMissingMessage(userId, chatJid);
+    return result.requested;
+  }
+
+  private async retryUnavailableWithAlternateSender(
+    userId: string,
+    token: string,
+    pending: PendingUnavailableRequest,
+  ): Promise<void> {
+    if (pending.fulfilled || pending.alternateTried || !pending.alternateSenderJid) return;
+    if (pending.expiresAtMs <= Date.now()) return;
+    await this.sendUnavailableMessageRequest(
+      userId,
+      token,
+      {
+        chatJid: pending.chatJid,
+        aliases: pending.aliases,
+        waId: pending.waId,
+        senderJid: pending.alternateSenderJid,
+        alternateSenderJid: null,
+      },
+      pending,
+    );
+  }
+
   /**
    * Tool sync_chat_history: pede ao celular mensagens anteriores à âncora mais antiga da
    * conversa liberada e espera até ON_DEMAND_WAIT_MS pelo webhook HistorySync.
@@ -2399,9 +2942,29 @@ export class Store {
       this.removeOnDemandRequest(userId, request);
       return { status: "request_failed" };
     }
+    const latestRequest = await this.maybeRequestLatestMissingMessage(userId, chat.jid);
+    const latestRequested = latestRequest.requested;
+    const waitStartedMs = Date.now();
     const arrived = await this.waitForOnDemand(request, waitMs);
+    if (latestRequest.pending && !latestRequest.pending.fulfilled) {
+      const remainingMs = waitStartedMs + waitMs - Date.now();
+      if (remainingMs > 0) {
+        await this.waitForPendingUnavailable(
+          latestRequest.pending,
+          Math.min(remainingMs, UNAVAILABLE_RESPONSE_GRACE_MS),
+        );
+      }
+    }
+    if (
+      latestRequest.pending &&
+      !latestRequest.pending.fulfilled &&
+      !latestRequest.pending.alternateTried &&
+      latestRequest.pending.alternateSenderJid
+    ) {
+      await this.retryUnavailableWithAlternateSender(userId, token, latestRequest.pending);
+    }
     // Garante que a importação em segundo plano terminou antes de ler o cache.
-    if (arrived) await this.withUserQueue(userId, async () => undefined);
+    if (arrived || latestRequest.pending?.fulfilled) await this.withUserQueue(userId, async () => undefined);
     // Devolve tudo o que está vivo na conversa (inclusive o que foi trazido além da retenção).
     const messages = await this.listMessages(userId, chat.jid, this.config.messageCachePerChatCap + ON_DEMAND_EXTRA_CAP, false);
     const gapDetected = request.gapDetected || reusedGapAnchor;
@@ -2411,6 +2974,7 @@ export class Store {
     const gapNote = request.gapNote ?? (reusedGapAnchor ? SYNC_GAP_REUSED_NOTE : undefined);
     if (gapNote) notes.push(gapNote);
     if (recentGap.suspected && recentGap.note) notes.push(recentGap.note);
+    if (latestRequested) notes.push(LATEST_MESSAGE_REQUEST_NOTE);
     const note = notes.length > 0 ? notes.join(" ") : undefined;
     const result: ChatHistorySyncResult = {
       status: arrived ? "synced" : "pending",
@@ -2421,6 +2985,7 @@ export class Store {
       retentionHours: normalizeRetentionHours(user.retention_hours),
       ...(gapDetected ? { gapDetected: true } : {}),
       ...(recentGap.suspected ? { recentGapSuspected: true } : {}),
+      ...(latestRequested ? { latestMessageRequested: true } : {}),
       ...(note ? { note } : {}),
     };
     // O pedido segue ativo até expirar (60s), para lotes ON_DEMAND que cheguem logo depois.
@@ -3502,9 +4067,22 @@ export class Store {
           null,
         );
         if (latest) {
+          const sameAnchor = candidates.find(
+            (candidate) =>
+              !latest.senderJid &&
+              candidate.waId === latest.waId &&
+              candidate.sentAtMs === latest.sentAtMs &&
+              Boolean(candidate.senderJid),
+          );
+          const senderJid = latest.senderJid ?? sameAnchor?.senderJid;
           anchorEnc = encryptText(
             this.key,
-            JSON.stringify({ id: latest.waId, fromMe: latest.fromMe, ts: latest.sentAtMs }),
+            JSON.stringify({
+              id: latest.waId,
+              fromMe: latest.fromMe,
+              ts: latest.sentAtMs,
+              ...(senderJid ? { sender: senderJid } : {}),
+            }),
           );
         }
       }

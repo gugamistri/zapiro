@@ -14,7 +14,7 @@ import {
 import * as z from "zod/v4";
 import { externalTranscriptionEnabled, isTinyAsrTranscriptionUrl } from "./config.js";
 import { decryptText, encryptText, randomToken } from "./crypto.js";
-import { normalizeRetentionHours, type McpCallLogEntry, type Store } from "./store.js";
+import { LATEST_MESSAGE_REQUEST_NOTE, normalizeRetentionHours, type McpCallLogEntry, type Store } from "./store.js";
 import { SendBlockedError } from "./send-guard.js";
 import { isGroupJid } from "./phone.js";
 import { WHATSAPP_READ_SCOPE, WHATSAPP_SEND_SCOPE } from "./oauth.js";
@@ -595,10 +595,20 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
       try {
         const messages = await store.listMessages(userId, chat_id, limit ?? 20, transcribe_audio !== false);
         const recentGap = await store.recentHistoryGap(userId, chat_id);
+        let latestRequested = false;
+        if (recentGap.suspected) {
+          latestRequested = await store.requestLatestMissingMessage(userId, chat_id);
+        }
+        const notes = [recentGap.note, latestRequested ? LATEST_MESSAGE_REQUEST_NOTE : null].filter(
+          (value): value is string => Boolean(value),
+        );
         return textResult({
           chat_id,
           messages,
-          ...(recentGap.suspected ? { recent_gap_suspected: true, note: recentGap.note } : {}),
+          ...(recentGap.suspected
+            ? { recent_gap_suspected: true, note: notes.length > 0 ? notes.join(" ") : recentGap.note }
+            : {}),
+          ...(latestRequested ? { latest_message_requested: true } : {}),
           ...(await retentionMeta()),
         });
       } catch (error) {
@@ -1069,7 +1079,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     "sync_chat_history",
     {
       title: "Sincronizar histórico da conversa",
-      description: "Pede ao celular do usuário mensagens anteriores de uma conversa liberada específica e as traz temporariamente para a memória temporária. Use quando faltar contexto mais antigo que a janela de retenção (1h, 6h, 24h ou 7 dias/168h) ou quando uma conversa recém-liberada estiver vazia. A referência técnica (identificador, direção e horário, sem conteúdo) da mensagem mais recente das conversas liberadas fica guardada criptografada no banco e é mantida mesmo depois que as mensagens saem da memória temporária, então a sincronização continua funcionando após a retenção; conversas bloqueadas não guardam essa referência. Mensagens além da retenção ficam disponíveis por 1 hora (ttl_minutes) em memória temporária e depois expiram. A resposta traz retention_hours e max_retention_hours (168). Nunca funciona para conversas bloqueadas. Opcionalmente, before_message_id ancora a busca em uma mensagem específica presente no cache da conversa. Depois, get_messages também mostra o que foi sincronizado. As mensagens devolvidas seguem as mesmas regras de get_messages: from é nome legível (nunca @lid cru), from_id é o identificador original, mentions/mentions_me/mentions_all indicam menções, e mentions_me vem false quando mentions_all é true. se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
+      description: "Pede ao celular do usuário mensagens anteriores de uma conversa liberada específica e as traz temporariamente para a memória temporária. Use quando faltar contexto mais antigo que a janela de retenção (1h, 6h, 24h ou 7 dias/168h) ou quando uma conversa recém-liberada estiver vazia. A referência técnica (identificador, direção e horário, sem conteúdo) da mensagem mais recente das conversas liberadas fica guardada criptografada no banco e é mantida mesmo depois que as mensagens saem da memória temporária, então a sincronização continua funcionando após a retenção; conversas bloqueadas não guardam essa referência. Mensagens além da retenção ficam disponíveis por 1 hora (ttl_minutes) em memória temporária e depois expiram. A resposta traz retention_hours e max_retention_hours (168). Nunca funciona para conversas bloqueadas. Se a mensagem mais recente conhecida da conversa não estiver no cache, ela também é pedida ao celular pelo id e pode levar alguns segundos para chegar. Opcionalmente, before_message_id ancora a busca em uma mensagem específica presente no cache da conversa. Depois, get_messages também mostra o que foi sincronizado. As mensagens devolvidas seguem as mesmas regras de get_messages: from é nome legível (nunca @lid cru), from_id é o identificador original, mentions/mentions_me/mentions_all indicam menções, e mentions_me vem false quando mentions_all é true. se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
       inputSchema: z.object({
         chat_id: z.string().min(1),
         count: z.number().int().min(1).max(200).optional().describe("Quantidade de mensagens anteriores a pedir (1 a 200, padrão 50)."),
@@ -1115,6 +1125,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
               note: result.note ?? "O pedido foi enviado, mas o celular não respondeu em 10 segundos. Se as mensagens chegarem logo depois, elas aparecem em get_messages.",
               ...(result.gapDetected ? { gap_detected: true } : {}),
               ...(result.recentGapSuspected ? { recent_gap_suspected: true } : {}),
+              ...(result.latestMessageRequested ? { latest_message_requested: true } : {}),
               ...meta,
             });
           default:
@@ -1129,6 +1140,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
               note: result.note ?? "Mensagens além da retenção do usuário ficam só em memória temporária por 1 hora. Para ir mais para trás, chame sync_chat_history de novo.",
               ...(result.gapDetected ? { gap_detected: true } : {}),
               ...(result.recentGapSuspected ? { recent_gap_suspected: true } : {}),
+              ...(result.latestMessageRequested ? { latest_message_requested: true } : {}),
               ...meta,
             });
         }

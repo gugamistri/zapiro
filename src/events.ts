@@ -93,9 +93,26 @@ export function unwrapWebhook(body: unknown): { type: string; event: Record<stri
   // O WuzAPI 1.1.2 coloca pollVote como irmão de event no postmap do Message
   // (inclusive quando tudo veio dentro de jsonData). Recoloca no evento entregue.
   const pollVote = payload.pollVote ?? root.pollVote;
+  const unavailableRequestId =
+    payload.UnavailableRequestID ??
+    payload.unavailableRequestID ??
+    root.UnavailableRequestID ??
+    root.unavailableRequestID;
   const event =
-    pollVote != null && baseEvent && baseEvent.pollVote === undefined
-      ? { ...baseEvent, pollVote }
+    baseEvent &&
+    ((pollVote != null && baseEvent.pollVote === undefined) ||
+      (unavailableRequestId != null &&
+        baseEvent.UnavailableRequestID === undefined &&
+        baseEvent.unavailableRequestID === undefined))
+      ? {
+          ...baseEvent,
+          ...(pollVote != null && baseEvent.pollVote === undefined ? { pollVote } : {}),
+          ...(unavailableRequestId != null &&
+          baseEvent.UnavailableRequestID === undefined &&
+          baseEvent.unavailableRequestID === undefined
+            ? { UnavailableRequestID: unavailableRequestId }
+            : {}),
+        }
       : baseEvent;
   const userToken = str(root.token ?? root.userToken ?? payload.token) || null;
   if (!type) return null;

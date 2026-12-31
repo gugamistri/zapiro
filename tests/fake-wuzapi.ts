@@ -1,4 +1,4 @@
-import type { HistorySyncRequest, MediaDescriptor, MediaKind, WuzapiClient, WuzContact, WuzConversation, WuzGroup, WuzGroupInfo } from "../src/wuzapi.js";
+import type { HistorySyncRequest, MediaDescriptor, MediaKind, UnavailableMessageRequest, WuzapiClient, WuzContact, WuzConversation, WuzGroup, WuzGroupInfo } from "../src/wuzapi.js";
 
 export class FakeWuzapi implements WuzapiClient {
   users = new Map<string, { id: string; token: string }>();
@@ -74,6 +74,21 @@ export class FakeWuzapi implements WuzapiClient {
     this.historyRequests.push({ token, ...input });
     if (this.historyRequestError) throw this.historyRequestError;
     if (this.onHistoryRequest) await this.onHistoryRequest(input);
+  }
+  unavailableRequests: Array<{ token: string } & UnavailableMessageRequest> = [];
+  unavailableRequestError: unknown = null;
+  onUnavailableRequest:
+    | ((input: UnavailableMessageRequest, requestId: string) => void | string | null | Promise<void | string | null>)
+    | null = null;
+  async requestUnavailableMessage(token: string, input: UnavailableMessageRequest): Promise<string | null> {
+    this.unavailableRequests.push({ token, ...input });
+    if (this.unavailableRequestError) throw this.unavailableRequestError;
+    const defaultRequestId = `unavailable-${this.unavailableRequests.length}`;
+    if (this.onUnavailableRequest) {
+      const result = await this.onUnavailableRequest(input, defaultRequestId);
+      if (typeof result === "string" || result === null) return result;
+    }
+    return defaultRequestId;
   }
   async connect(): Promise<void> {
     this.connected = true;
