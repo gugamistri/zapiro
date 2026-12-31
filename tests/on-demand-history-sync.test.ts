@@ -347,6 +347,57 @@ describe("tool sync_chat_history", () => {
     expect(read.content[0]!.text).toContain("três dias atrás");
   });
 
+  it("retenção de 7 dias: mensagens até 168h seguem a retenção; além de 168h sob demanda ou na reconexão ficam 1h", async () => {
+    const user = await seedConnected("tool-sync-week@example.com");
+    await ctx.store.setRetention(user.id, 168);
+    await ctx.store.upsertChat(user.id, { jid: GROUP, isGroup: true });
+    await ctx.store.setChatPermission(user.id, GROUP, "blocked");
+    await ctx.store.ingestWebhookEvent(user.id, liveMessage("g-anchor-week", GROUP, "bloqueado ainda", true));
+    await ctx.store.setChatPermission(user.id, GROUP, "read");
+    await ctx.store.upsertChat(user.id, { jid: LIA, isGroup: false });
+
+    const now = Date.now();
+    ctx.wuz.onHistoryRequest = async () => {
+      setTimeout(() => {
+        void postWebhook(user.id, {
+          type: "HistorySync",
+          event: sync([{ ID: GROUP, messages: [
+            hmsg("g-100h", GROUP, { hoursAgo: 100, text: "cem horas", participant: BOB }),
+            hmsg("g-200h", GROUP, { hoursAgo: 200, text: "duzentas horas", participant: BOB }),
+          ] }], "ON_DEMAND"),
+        });
+      }, 50);
+    };
+    const token = await oauthToken("tool-sync-week@example.com");
+    const result = await callTool(token, "sync_chat_history", { chat_id: GROUP, count: 30 });
+    const body = JSON.parse(result.content[0]!.text);
+    expect(body).toMatchObject({
+      synced: true,
+      status: "synced",
+      imported_count: 2,
+      imported_older_than_retention: 1,
+      ttl_minutes: 60,
+      retention_hours: 168,
+      max_retention_hours: 168,
+    });
+    const inside = await ctx.cache.get(user.id, ctx.store.jidHash(GROUP), "g-100h");
+    expect(inside).not.toBeNull();
+    expect(inside!.expiresAtMs).toBeGreaterThan(now + 60 * HOUR);
+    const old = await ctx.cache.get(user.id, ctx.store.jidHash(GROUP), "g-200h");
+    expect(old).not.toBeNull();
+    expect(old!.expiresAtMs).toBeGreaterThan(now + HOUR - 5000);
+    expect(old!.expiresAtMs).toBeLessThanOrEqual(Date.now() + HOUR + 1000);
+
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, messages: [hmsg("reconnect-200h", LIA, { hoursAgo: 200 })] }]),
+      now,
+    );
+    const reconnected = await ctx.cache.get(user.id, ctx.store.jidHash(LIA), "reconnect-200h");
+    expect(reconnected).not.toBeNull();
+    expect(reconnected!.expiresAtMs).toBeLessThanOrEqual(Date.now() + HOUR + 1000);
+  });
+
   it("usa a mensagem mais antiga do cache como âncora para paginar para trás", async () => {
     const user = await seedConnected("tool-page@example.com");
     await ctx.store.ingestHistorySyncEvent(user.id, sync([{ ID: LIA, messages: [hmsg("lia-old", LIA, { hoursAgo: 5 }), hmsg("lia-new", LIA, { hoursAgo: 1 })] }]));

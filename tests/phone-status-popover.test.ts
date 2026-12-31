@@ -47,7 +47,7 @@ afterEach(async () => {
 });
 
 let phoneSeq = 0;
-async function seedConnected(email: string, retention?: 1 | 6 | 24) {
+async function seedConnected(email: string, retention?: 1 | 6 | 24 | 168) {
   phoneSeq += 1;
   const user = await ctx.store.ensureUser(email);
   await startPhonePairing(ctx.store, ctx.store.config, user.id, "55119999955" + String(phoneSeq).padStart(2, "0"));
@@ -188,6 +188,12 @@ describe("painel: pílula do número vira botão com popover", () => {
     expect(html).toContain("Nenhuma chamada recente");
     expect(html).toContain("Cache em memória: 24 horas");
     expect(html).toContain('data-stat="queries">0<');
+  });
+
+  it("mostra 7 dias no popover quando a retenção é 168h", async () => {
+    await seedConnected("week@example.com", 168);
+    const html = await panel("week@example.com");
+    expect(html).toContain("Cache em memória: 7 dias");
   });
 
   it("escapa o nome do assistente (definido pelo cliente OAuth)", async () => {

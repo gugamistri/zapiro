@@ -127,13 +127,13 @@ services:
       timeout: 5s
       retries: 10
 
-  # Cache efêmero de mensagens: somente memória, sem RDB/AOF, memória limitada (LRU).
+  # Cache efêmero de mensagens: somente memória, sem RDB/AOF, memória limitada (512 MB, LRU).
   # Sem volume e sem porta publicada; reiniciar o container apaga o cache.
   redis:
     image: redis:7-alpine
     restart: unless-stopped
     logging: *default-logging
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
 
   # Local transcription (Whisper small via Speaches). No published port: internal network only.
   # Off by default (profile "whisper"). To use it: COMPOSE_PROFILES=whisper in .env, or

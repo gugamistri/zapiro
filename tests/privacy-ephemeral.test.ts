@@ -14,7 +14,7 @@ import {
   type MessageCache,
 } from "../src/message-cache.js";
 import { startPhonePairing } from "../src/pairing.js";
-import { Store } from "../src/store.js";
+import { normalizeRetentionHours, RETENTION_HOUR_OPTIONS, Store } from "../src/store.js";
 import { createTranscriber } from "../src/transcribe.js";
 import { disconnectAndWipe } from "../src/wipe.js";
 import { createWuzapiClient } from "../src/wuzapi.js";
@@ -130,7 +130,21 @@ describe("cache efêmero em memória", () => {
     expect(cfg.retentionDefaultHours).toBe(6);
     expect(cfg.messageCachePerChatCap).toBe(50);
     expect(config().retentionDefaultHours).toBe(24);
+    expect(config({ RETENTION_DEFAULT_HOURS: "168" }).retentionDefaultHours).toBe(168);
     expect(config({ RETENTION_DEFAULT_HOURS: "72" }).retentionDefaultHours).toBe(24);
+    expect(config({ RETENTION_DEFAULT_HOURS: "7" }).retentionDefaultHours).toBe(24);
+  });
+
+  it("normaliza a retenção para 1, 6, 24 ou 168 horas (padrão 24)", () => {
+    expect(RETENTION_HOUR_OPTIONS).toEqual([1, 6, 24, 168]);
+    expect(normalizeRetentionHours(1)).toBe(1);
+    expect(normalizeRetentionHours("6")).toBe(6);
+    expect(normalizeRetentionHours(24)).toBe(24);
+    expect(normalizeRetentionHours(168)).toBe(168);
+    expect(normalizeRetentionHours("168")).toBe(168);
+    expect(normalizeRetentionHours(72)).toBe(24);
+    expect(normalizeRetentionHours("7")).toBe(24);
+    expect(normalizeRetentionHours(null)).toBe(24);
   });
 });
 
@@ -309,6 +323,23 @@ describe("Postgres sem telefones em texto claro", () => {
     expect((await db.query("SELECT jid_hash FROM chats WHERE user_id = 'u1'")).rows).toHaveLength(2);
     await db.close();
   });
+
+  it("migração preserva 24h e 168h existentes, normaliza inválidos para 24h e não alarga usuários antigos", async () => {
+    const db = await createPgliteDb();
+    await db.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, clerk_user_id TEXT,
+        permission_mode TEXT NOT NULL DEFAULT 'except_blocked',
+        retention_days INTEGER NOT NULL DEFAULT 7,
+        retention_hours INTEGER NOT NULL DEFAULT 24,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+    `);
+    await db.query("INSERT INTO users (id, email, retention_days, retention_hours) VALUES ('u24', 'u24@example.com', 7, 24), ('u168', 'u168@example.com', 7, 168), ('ubad', 'ubad@example.com', 7, 72)");
+    await migrate(db);
+    await migrate(db); // idempotente
+    const rows = await db.query<{ id: string; retention_hours: number }>("SELECT id, retention_hours FROM users ORDER BY id");
+    expect(Object.fromEntries(rows.rows.map((row) => [row.id, row.retention_hours]))).toEqual({ u168: 168, u24: 24, ubad: 24 });
+    await db.close();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -364,7 +395,7 @@ describe.skipIf(!hasRedis)("cache Redis somente RAM", () => {
     dir = mkdtempSync(join(tmpdir(), "wamcp-redis-"));
     proc = spawn(
       "redis-server",
-      ["--port", String(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru", "--dir", dir],
+      ["--port", String(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru", "--dir", dir],
       { stdio: "ignore" },
     );
     for (let i = 0; i < 50; i++) {
@@ -414,6 +445,15 @@ describe.skipIf(!hasRedis)("cache Redis somente RAM", () => {
     expect((await cache.listUser("rt", 10)).map((e) => e.waId)).toEqual(["new"]);
     expect(await cache.clearUser("rt")).toBe(1);
     expect(await cache.listUser("rt", 10)).toHaveLength(0);
+  });
+
+  it("retimeUser renova o TTL dos índices Redis ao aumentar a retenção", async () => {
+    const now = Date.now();
+    await cache.put({ userId: "idx", chatHash: "c", waId: "1", payload: "v1.x", sentAtMs: now, expiresAtMs: now + 150 }, 10);
+    await cache.retimeUser("idx", 5000, now);
+    await new Promise((r) => setTimeout(r, 300));
+    expect((await cache.listChat("idx", "c", 10)).map((e) => e.waId)).toEqual(["1"]);
+    expect((await cache.listUser("idx", 10)).map((e) => e.waId)).toEqual(["1"]);
   });
 });
 

@@ -116,8 +116,9 @@ describe("landing: guia de uso do assistente (#como-usar)", () => {
     expect(text).toContain("Procure o link da reunião que o João mandou.");
     expect(text).toContain("Qual foi a decisão sobre o orçamento no grupo do projeto?");
 
-    // 3. Histórico sob demanda: retenção de 1, 6 ou 24 horas e 1 hora em memória
-    expect(text).toContain("1, 6 ou 24 horas");
+    // 3. Histórico sob demanda: retenção de 1h, 6h, 24h (padrão) ou 7 dias e 1 hora em memória
+    expect(text).toContain("1 hora, 6 horas, 24 horas (padrão) ou 7 dias");
+    expect(text).toContain("Quanto maior o prazo, mais conteúdo fica retido na memória temporária.");
     expect(text).toMatch(/1 hora[^.]*memória temporária/);
     expect(text).toContain("Preciso de mensagens mais antigas do grupo X, pode buscar o histórico anterior?");
 

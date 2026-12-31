@@ -1,6 +1,6 @@
 export type PermissionMode = "allowlist" | "except_blocked";
 export type ChatPermission = "blocked" | "read" | "reply";
-export type RetentionHours = 1 | 6 | 24;
+export type RetentionHours = 1 | 6 | 24 | 168;
 export type TranscribeProvider = "deepgram" | "openai" | "none";
 
 export interface AppConfig {
@@ -72,7 +72,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const nodeEnv = env.NODE_ENV ?? "development";
   const publicBaseUrl = (env.PUBLIC_BASE_URL ?? "http://localhost:3000").replace(/\/$/, "");
   const retention = Number(env.RETENTION_DEFAULT_HOURS ?? "24");
-  const retentionDefaultHours: RetentionHours = retention === 1 ? 1 : retention === 6 ? 6 : 24;
+  const retentionDefaultHours: RetentionHours = retention === 1 ? 1 : retention === 6 ? 6 : retention === 24 ? 24 : retention === 168 ? 168 : 24;
   const cap = Number(env.MESSAGE_CACHE_PER_CHAT_CAP ?? "200");
   const messageCachePerChatCap = Number.isFinite(cap) && cap >= 1 ? Math.floor(cap) : 200;
   const provider = (env.TRANSCRIBE_PROVIDER ?? "none") as TranscribeProvider;

@@ -53,11 +53,11 @@ import { chatDisplayLabel, obfuscatePhone } from "./views/layout.js";
 import { isDownloadableMedia, type MediaDescriptor, type WuzapiClient } from "./wuzapi.js";
 
 export { LID_NEGATIVE_TTL_MS };
-export const RETENTION_HOUR_OPTIONS: readonly RetentionHours[] = [1, 6, 24];
+export const RETENTION_HOUR_OPTIONS: readonly RetentionHours[] = [1, 6, 24, 168];
 
 export function normalizeRetentionHours(value: unknown): RetentionHours {
   const n = Number(value);
-  return n === 1 ? 1 : n === 6 ? 6 : 24;
+  return n === 1 ? 1 : n === 6 ? 6 : n === 24 ? 24 : n === 168 ? 168 : 24;
 }
 
 /** Linha de telemetria de uma chamada MCP. Nunca contém conteúdo, busca, nomes, telefones ou JIDs. */
@@ -237,6 +237,8 @@ interface CachedMessage {
 const USER_COLUMNS = "id, email, clerk_user_id, permission_mode, retention_hours";
 const CHAT_COLUMNS = "user_id, jid_hash, jid_enc, name, is_group, permission, last_message_at";
 const HOUR_MS = 60 * 60 * 1000;
+/** Marcadores de mensagens apagadas são só identificadores e duram sempre a retenção máxima (168h). */
+const ERASED_MARKER_TTL_MS = 168 * HOUR_MS;
 /** Validade de um pedido de HistorySync sob demanda aguardando o webhook. */
 export const ON_DEMAND_REQUEST_TTL_MS = 60_000;
 /** Mensagens além da retenção trazidas por sync_chat_history ficam 1h em memória. */
@@ -263,7 +265,6 @@ export const ON_DEMAND_EXTRA_CAP = 200;
  * a âncora original em memória temporária para a próxima chamada não pular o intervalo.
  */
 export const SYNC_GAP_THRESHOLD_MS = 6 * HOUR_MS;
-const SYNC_GAP_STATE_TTL_MS = 24 * HOUR_MS;
 const SYNC_GAP_NOTE =
   "Atenção: o lote retornado é bem mais antigo que a mensagem de referência e pode haver uma lacuna (buraco) no histórico entre eles. " +
   "A referência original foi mantida em memória temporária para a próxima sincronização não pular esse intervalo. " +
@@ -436,8 +437,7 @@ export class Store {
       erased = new Map();
       this.erasedMessages.set(userId, erased);
     }
-    const ttl = 24 * HOUR_MS;
-    for (const entry of entries) erased.set(this.erasedKey(entry.chatHash, entry.waId), nowMs + ttl);
+    for (const entry of entries) erased.set(this.erasedKey(entry.chatHash, entry.waId), nowMs + ERASED_MARKER_TTL_MS);
   }
 
   private wasErased(userId: string, chatJid: string, altChatJid: string | null, waId: string, nowMs: number): boolean {
@@ -887,19 +887,22 @@ export class Store {
     });
   }
 
-  /** Retenção do cache efêmero em horas (1, 6 ou 24). Reduzir recalcula e apaga o excedente na hora. */
+  /** Retenção do cache efêmero em horas (1, 6, 24 ou 168). Reduzir recalcula e apaga o excedente na hora. */
   async setRetention(userId: string, hours: RetentionHours): Promise<number> {
     const normalized = normalizeRetentionHours(hours);
+    const ttlMs = normalized * HOUR_MS;
     return this.withUserQueue(userId, async () => {
       await this.db.query("UPDATE users SET retention_hours = $2 WHERE id = $1", [userId, normalized]);
       this.onDemandRequests.delete(userId);
       this.gapAnchors.delete(userId);
+      const nowMs = Date.now();
       this.pendingUnavailable.delete(userId);
       const before = await this.messages.listUser(userId, 1_000_000);
-      const removed = await this.messages.retimeUser(userId, normalized * HOUR_MS, Date.now());
+      const removed = await this.messages.retimeUser(userId, ttlMs, nowMs);
+      await this.messages.retimeAnchors(userId, ttlMs, nowMs);
       if (removed > 0) {
         const alive = new Set((await this.messages.listUser(userId, 1_000_000)).map((e) => this.erasedKey(e.chatHash, e.waId)));
-        this.rememberErased(userId, before.filter((e) => !alive.has(this.erasedKey(e.chatHash, e.waId))), Date.now());
+        this.rememberErased(userId, before.filter((e) => !alive.has(this.erasedKey(e.chatHash, e.waId))), nowMs);
       }
       return removed;
     });
@@ -907,6 +910,7 @@ export class Store {
 
   async clearMessageCache(userId: string): Promise<number> {
     return this.withUserQueue(userId, async () => {
+      const nowMs = Date.now();
       const before = await this.messages.listUser(userId, 1_000_000);
       const removed = await this.messages.clearUser(userId);
       this.onDemandRequests.delete(userId);
@@ -914,7 +918,7 @@ export class Store {
       this.gapAnchors.delete(userId);
       this.pendingUnavailable.delete(userId);
       this.clearIdentityState(userId);
-      this.rememberErased(userId, before, Date.now());
+      this.rememberErased(userId, before, nowMs);
       return removed;
     });
   }
@@ -1625,8 +1629,9 @@ export class Store {
 
   /**
    * Importa o histórico recente que o WhatsApp envia logo após o pareamento (evento HistorySync).
-   * Só entram mensagens dentro da retenção configurada pelo usuário (1h, 6h ou no máximo 24h),
-   * com expiração = envio + retenção (uma mensagem de 20h atrás expira em 4h, não ganha 24h novas).
+   * Só entram mensagens dentro da retenção configurada pelo usuário (1h, 6h, 24h ou 7 dias/168h),
+   * com expiração = envio + retenção (uma mensagem de 20h atrás expira em 4h com retenção de 24h;
+   * não ganha o prazo inteiro de novo).
    * As mesmas regras de privacidade da ingestão ao vivo valem aqui (ingestParsed): conversas
    * bloqueadas ou não liberadas são registradas, mas suas mensagens não entram no cache e não
    * guardam a referência persistida (que só vale para conversas liberadas).
@@ -1777,7 +1782,7 @@ export class Store {
             r.gapNote = SYNC_GAP_NOTE;
             // Grava pelo JID do lote e pelo alias @lid/telefone (e pelo JID do pedido) para
             // reutilizar a âncora mesmo quando o próximo lote/pedido usar o outro identificador.
-            this.rememberGapAnchor(userId, [...gapHashes], r.anchor, r.anchorSource, batchNewestMs, nowMs);
+            this.rememberGapAnchor(userId, [...gapHashes], r.anchor, r.anchorSource, batchNewestMs, nowMs, hours * HOUR_MS);
           }
         }
         const seen = new Set<string>();
@@ -1981,12 +1986,12 @@ export class Store {
   }
 
   private anchorTtlMs(user: UserRow): number {
-    return Math.min(normalizeRetentionHours(user.retention_hours), 24) * HOUR_MS;
+    return normalizeRetentionHours(user.retention_hours) * HOUR_MS;
   }
 
   /**
-   * Guarda só { waId, fromMe, sentAtMs } em memória temporária (validade = retenção do usuário,
-   * máx. 24h) e, para conversas legíveis, a mesma referência criptografada no Postgres.
+   * Guarda só { waId, fromMe, sentAtMs } em memória temporária (validade = retenção do usuário:
+   * 1h, 6h, 24h ou 7 dias/168h) e, para conversas legíveis, a mesma referência criptografada no Postgres.
    * Conversas bloqueadas/não legíveis nunca guardam a referência persistida (e a coluna é limpa).
    */
   private async rememberAnchor(
@@ -2016,6 +2021,7 @@ export class Store {
     source: SyncAnchor["source"],
     oldBoundaryMs: number,
     nowMs: number,
+    ttlMs: number,
   ): void {
     if (!anchor.waId || !Number.isFinite(anchor.sentAtMs)) return;
     const hashes = Array.from(new Set(chatHashes.filter((hash) => Boolean(hash))));
@@ -2034,7 +2040,7 @@ export class Store {
       },
       source,
       oldBoundaryMs,
-      expiresAtMs: nowMs + SYNC_GAP_STATE_TTL_MS,
+      expiresAtMs: nowMs + ttlMs,
       chatHashes: hashes,
     };
     for (const hash of hashes) chats.set(hash, state);
@@ -3466,7 +3472,7 @@ export class Store {
     const chats = await this.readableChats(userId);
     const allowed = new Map(chats.map((chat) => [this.jidHash(chat.jid), chat]));
     const ctx = await this.presentationContext(userId, account);
-    // Varre todo o cache vivo da conta: após o HistorySync, 24h de várias conversas passam de 500 mensagens.
+    // Varre todo o cache vivo da conta: após o HistorySync, vários dias de várias conversas passam de 500 mensagens.
     const entries = await this.messages.listUser(userId, limit > 100_000 ? limit : 100_000);
     const needle = query.trim().toLowerCase();
     const hits: Array<Record<string, unknown>> = [];

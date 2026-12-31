@@ -58,6 +58,8 @@ export interface MessageCache {
   clearUser(userId: string): Promise<number>;
   /** Recalcula a expiração: nova expiração = sentAt + ttlMs. Retorna quantas foram removidas. */
   retimeUser(userId: string, ttlMs: number, nowMs: number): Promise<number>;
+  /** Recalcula a validade das âncoras da conta para nowMs + ttlMs (segue a retenção). */
+  retimeAnchors(userId: string, ttlMs: number, nowMs: number): Promise<void>;
   /** Remove entradas vencidas remanescentes (o Redis já expira sozinho). */
   purgeExpired(nowMs: number): Promise<number>;
   ping(): Promise<boolean>;
@@ -265,6 +267,17 @@ export class MemoryMessageCache implements MessageCache {
     return removed;
   }
 
+  async retimeAnchors(userId: string, ttlMs: number, nowMs: number): Promise<void> {
+    for (const [key, record] of this.anchors) {
+      if (record.userId !== userId) continue;
+      if (record.expiresAtMs <= nowMs) {
+        this.anchors.delete(key);
+      } else {
+        record.expiresAtMs = nowMs + ttlMs;
+      }
+    }
+  }
+
   async purgeExpired(nowMs: number): Promise<number> {
     let removed = 0;
     for (const [key, record] of this.anchors) {
@@ -466,6 +479,8 @@ export class RedisMessageCache implements MessageCache {
   async retimeUser(userId: string, ttlMs: number, nowMs: number): Promise<number> {
     const entries = await this.listUser(userId, 100_000);
     let removed = 0;
+    const chatExpiry = new Map<string, number>();
+    let userExpiry = 0;
     for (const entry of entries) {
       const key = messageKey(userId, entry.chatHash, entry.waId);
       const next = entry.sentAtMs + ttlMs;
@@ -476,8 +491,27 @@ export class RedisMessageCache implements MessageCache {
         continue;
       }
       await this.client.set(key, JSON.stringify({ p: entry.payload, s: entry.sentAtMs, e: next }), { PXAT: next });
+      chatExpiry.set(entry.chatHash, Math.max(chatExpiry.get(entry.chatHash) ?? 0, next));
+      userExpiry = Math.max(userExpiry, next);
+    }
+    // Índices acompanham a nova expiração (inclusive ao aumentar a retenção).
+    for (const [chatHash, expiry] of chatExpiry) {
+      await this.client.pExpireAt(chatIndexKey(userId, chatHash), expiry);
+    }
+    if (userExpiry > nowMs) {
+      await this.client.pExpireAt(userKeysKey(userId), userExpiry);
     }
     return removed;
+  }
+
+  async retimeAnchors(userId: string, ttlMs: number, nowMs: number): Promise<void> {
+    const expiry = nowMs + ttlMs;
+    if (expiry <= nowMs) return;
+    const index = anchorIndexKey(userId);
+    const keys = await this.client.sMembers(index);
+    if (keys.length === 0) return;
+    await Promise.all(keys.map((key) => this.client.pExpireAt(key, expiry)));
+    await this.client.pExpireAt(index, expiry);
   }
 
   async purgeExpired(): Promise<number> {
