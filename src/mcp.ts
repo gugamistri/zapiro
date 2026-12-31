@@ -145,11 +145,11 @@ function canonicalJson(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
-export const MAX_RETENTION_HOURS = 24;
+export const MAX_RETENTION_HOURS = 168;
 
 export const MCP_INSTRUCTIONS = `O Zapiro é um conector pessoal de WhatsApp. Cada conversa tem uma permissão de privacidade definida pelo usuário: só leitura, ler e enviar, ou bloqueado.
 
-Limite de histórico (privacidade): o cache automático do Zapiro guarda mensagens apenas em memória temporária e somente dentro da janela de retenção escolhida pelo usuário: 1 hora, 6 horas ou, no máximo, 24 horas. Isso inclui as mensagens recentes sincronizadas logo após conectar o WhatsApp. As respostas de get_messages e search_messages informam retention_hours (a janela ativa desta conta: 1, 6 ou 24) e max_retention_hours (24).
+Limite de histórico (privacidade): o cache automático do Zapiro guarda mensagens apenas em memória temporária e somente dentro da janela de retenção escolhida pelo usuário: 1 hora, 6 horas, 24 horas ou 7 dias (168 horas). Isso inclui as mensagens recentes sincronizadas logo após conectar o WhatsApp. Prazos maiores mantêm mais conteúdo na memória temporária. As respostas de get_messages e search_messages informam retention_hours (a janela ativa desta conta: 1, 6, 24 ou 168) e max_retention_hours (168).
 
 Histórico sob demanda: quando precisar de contexto mais antigo de uma conversa liberada específica, ou quando uma conversa recém-liberada estiver vazia, chame sync_chat_history com o chat_id. Ela pede ao celular as mensagens anteriores e as traz temporariamente para a memória; mensagens além da retenção do usuário ficam disponíveis por 1 hora e depois expiram. Conversas bloqueadas nunca podem ser sincronizadas e não guardam referência para isso. Para conversas liberadas, a referência técnica (identificador, direção e horário, sem conteúdo) da mensagem mais recente fica guardada criptografada no banco e é mantida mesmo depois que as mensagens saem da memória temporária, então sync_chat_history continua funcionando após a retenção. Se sync_chat_history informar que não há âncora (no_anchor), isso acontece quando o Zapiro ainda não conhece nenhuma mensagem dessa conversa desde que ela está liberada (por exemplo, uma conversa liberada sem nenhuma mensagem recebida depois da atualização, ou uma conversa que foi bloqueada); explique que é preciso chegar pelo menos uma mensagem nova nessa conversa (ou reconectar o WhatsApp) antes de buscar o histórico.
 
@@ -538,14 +538,14 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     ),
   );
 
-  /** Janela de retenção ativa do usuário (1, 6 ou 24), informada ao agente em cada leitura. */
+  /** Janela de retenção ativa do usuário (1, 6, 24 ou 168), informada ao agente em cada leitura. */
   async function retentionMeta(): Promise<{ retention_hours: number; max_retention_hours: number }> {
-    let hours = MAX_RETENTION_HOURS;
+    let hours = 24;
     try {
       const user = await store.getUser(userId);
       if (user) hours = normalizeRetentionHours(user.retention_hours);
     } catch {
-      // Sem o dado, informa o teto; a retenção real continua sendo aplicada pelo servidor.
+      // Sem o dado, informa o padrão (24h); a retenção real continua sendo aplicada pelo servidor.
     }
     return { retention_hours: hours, max_retention_hours: MAX_RETENTION_HOURS };
   }
@@ -554,7 +554,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     "list_chats",
     {
       title: "Listar conversas",
-      description: "Lista conversas e grupos liberados, com prévia recente e contagem. Limite de histórico: só há mensagens dentro da janela de retenção do usuário (1h, 6h ou no máximo 24h). A resposta traz retention_hours e max_retention_hours (24). A prévia pode pedir get_media ou dizer que o Zapiro não consegue ler; não invente o conteúdo.",
+      description: "Lista conversas e grupos liberados, com prévia recente e contagem. Limite de histórico: só há mensagens dentro da janela de retenção do usuário (1h, 6h, 24h ou 7 dias/168h). A resposta traz retention_hours e max_retention_hours (168). A prévia pode pedir get_media ou dizer que o Zapiro não consegue ler; não invente o conteúdo.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(20).optional(),
       }),
@@ -581,7 +581,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     "get_messages",
     {
       title: "Ler mensagens",
-      description: "Lê mensagens recentes de uma conversa liberada. Limite de histórico: só há mensagens dentro da janela de retenção do usuário (1h, 6h ou no máximo 24h), guardadas apenas em memória temporária; mensagens mais antigas só aparecem se sync_chat_history tiver sido chamada para aquela conversa (ficam 1h em memória temporária). A resposta traz retention_hours e max_retention_hours (24). Áudios são transcritos sob demanda e o arquivo é descartado em seguida. from é um nome legível (nunca @lid cru) e from_id é o identificador original; mentions/mentions_me/mentions_all indicam menções diretas ou gerais; se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
+      description: "Lê mensagens recentes de uma conversa liberada. Limite de histórico: só há mensagens dentro da janela de retenção do usuário (1h, 6h, 24h ou 7 dias/168h), guardadas apenas em memória temporária; mensagens mais antigas só aparecem se sync_chat_history tiver sido chamada para aquela conversa (ficam 1h em memória temporária). A resposta traz retention_hours e max_retention_hours (168). Áudios são transcritos sob demanda e o arquivo é descartado em seguida. from é um nome legível (nunca @lid cru) e from_id é o identificador original; mentions/mentions_me/mentions_all indicam menções diretas ou gerais; se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
       inputSchema: z.object({
         chat_id: z.string().min(1),
         limit: z.number().int().min(1).max(50).optional(),
@@ -611,7 +611,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     "search_messages",
     {
       title: "Buscar mensagens",
-      description: "Busca no histórico recente apenas dos chats liberados. Limite de histórico: a busca cobre só a janela de retenção do usuário (1h, 6h ou no máximo 24h), guardada apenas em memória temporária; mensagens mais antigas só aparecem se sync_chat_history tiver sido chamada para aquela conversa (ficam 1h em memória temporária). A resposta traz retention_hours e max_retention_hours (24). Os resultados seguem as mesmas regras de get_messages: from é nome legível (nunca @lid cru), from_id é o identificador original, mentions/mentions_me/mentions_all indicam menções, e se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Nomes de participantes de grupos distantes podem aparecer como Participante desconhecido até o grupo ser lido ou uma mensagem ao vivo trazer o telefone. Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
+      description: "Busca no histórico recente apenas dos chats liberados. Limite de histórico: a busca cobre só a janela de retenção do usuário (1h, 6h, 24h ou 7 dias/168h), guardada apenas em memória temporária; mensagens mais antigas só aparecem se sync_chat_history tiver sido chamada para aquela conversa (ficam 1h em memória temporária). A resposta traz retention_hours e max_retention_hours (168). Os resultados seguem as mesmas regras de get_messages: from é nome legível (nunca @lid cru), from_id é o identificador original, mentions/mentions_me/mentions_all indicam menções, e se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Nomes de participantes de grupos distantes podem aparecer como Participante desconhecido até o grupo ser lido ou uma mensagem ao vivo trazer o telefone. Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
       inputSchema: z.object({
         query: z.string().min(1),
         limit: z.number().int().min(1).max(50).optional(),
@@ -1069,7 +1069,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     "sync_chat_history",
     {
       title: "Sincronizar histórico da conversa",
-      description: "Pede ao celular do usuário mensagens anteriores de uma conversa liberada específica e as traz temporariamente para a memória temporária. Use quando faltar contexto mais antigo que a janela de retenção (1h, 6h ou no máximo 24h) ou quando uma conversa recém-liberada estiver vazia. A referência técnica (identificador, direção e horário, sem conteúdo) da mensagem mais recente das conversas liberadas fica guardada criptografada no banco e é mantida mesmo depois que as mensagens saem da memória temporária, então a sincronização continua funcionando após a retenção; conversas bloqueadas não guardam essa referência. Mensagens além da retenção ficam disponíveis por 1 hora (ttl_minutes) em memória temporária e depois expiram. Nunca funciona para conversas bloqueadas. Opcionalmente, before_message_id ancora a busca em uma mensagem específica presente no cache da conversa. Depois, get_messages também mostra o que foi sincronizado. As mensagens devolvidas seguem as mesmas regras de get_messages: from é nome legível (nunca @lid cru), from_id é o identificador original, mentions/mentions_me/mentions_all indicam menções, e mentions_me vem false quando mentions_all é true. se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
+      description: "Pede ao celular do usuário mensagens anteriores de uma conversa liberada específica e as traz temporariamente para a memória temporária. Use quando faltar contexto mais antigo que a janela de retenção (1h, 6h, 24h ou 7 dias/168h) ou quando uma conversa recém-liberada estiver vazia. A referência técnica (identificador, direção e horário, sem conteúdo) da mensagem mais recente das conversas liberadas fica guardada criptografada no banco e é mantida mesmo depois que as mensagens saem da memória temporária, então a sincronização continua funcionando após a retenção; conversas bloqueadas não guardam essa referência. Mensagens além da retenção ficam disponíveis por 1 hora (ttl_minutes) em memória temporária e depois expiram. A resposta traz retention_hours e max_retention_hours (168). Nunca funciona para conversas bloqueadas. Opcionalmente, before_message_id ancora a busca em uma mensagem específica presente no cache da conversa. Depois, get_messages também mostra o que foi sincronizado. As mensagens devolvidas seguem as mesmas regras de get_messages: from é nome legível (nunca @lid cru), from_id é o identificador original, mentions/mentions_me/mentions_all indicam menções, e mentions_me vem false quando mentions_all é true. se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
       inputSchema: z.object({
         chat_id: z.string().min(1),
         count: z.number().int().min(1).max(200).optional().describe("Quantidade de mensagens anteriores a pedir (1 a 200, padrão 50)."),

@@ -123,6 +123,7 @@ function formatAbsoluteTime(value: Date): string {
 }
 
 function retentionLabel(hours: number): string {
+  if (hours === 168) return "7 dias";
   const h = hours === 1 || hours === 6 ? hours : 24;
   return h === 1 ? "1 hora" : `${h} horas`;
 }
@@ -1057,7 +1058,7 @@ function renderPrivacyTab(input: {
       </button>
     </form>`;
 
-  const retentionCard = (hours: 1 | 6 | 24, title: string, desc: string) => `
+  const retentionCard = (hours: 1 | 6 | 24 | 168, title: string, desc: string) => `
     <form method="post" action="/settings/retention" style="display:contents;">
       <input type="hidden" name="hours" value="${hours}">
       <button type="submit" class="option-card${input.retention === hours ? " is-active" : ""}" style="text-align:left;width:100%;">
@@ -1184,8 +1185,10 @@ function renderPrivacyTab(input: {
       <div class="option-grid">
         ${retentionCard(1, "1 hora", "Só o contexto da última hora.")}
         ${retentionCard(6, "6 horas", "Um turno de trabalho.")}
-        ${retentionCard(24, "24 horas (padrão)", "Máximo: o último dia.")}
+        ${retentionCard(24, "24 horas (padrão)", "Um dia completo.")}
+        ${retentionCard(168, "7 dias", "Uma semana: o máximo disponível.")}
       </div>
+      <p class="small muted">Quanto maior o prazo, mais conteúdo de mensagens fica retido na memória temporária até expirar.</p>
     </section>
   </div>`;
 }

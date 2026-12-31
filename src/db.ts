@@ -56,7 +56,7 @@ export interface MigrateOptions {
  * - troca `wa_accounts.phone`/`jid` por `phone_hash` + `phone_enc`;
  * - troca `chats.jid` por `jid_hash` + `jid_enc` (preservando permissões);
  * - troca `send_log.chat_jid` por `jid_hash`;
- * - adiciona `users.retention_hours` (1, 6 ou 24; padrão 24);
+ * - adiciona `users.retention_hours` (1, 6, 24 ou 168; padrão 24);
  * - adiciona `chats.sync_anchor_enc` (referência técnica cifrada para pedir histórico; nunca conteúdo).
  */
 export async function migrate(db: Db, options: MigrateOptions = {}): Promise<void> {
@@ -80,9 +80,10 @@ export async function migrate(db: Db, options: MigrateOptions = {}): Promise<voi
   // Aditiva e idempotente; instalações existentes começam sem âncora persistida.
   await db.exec("ALTER TABLE chats ADD COLUMN IF NOT EXISTS sync_anchor_enc TEXT");
 
-  // Retenção em horas (1, 6, 24). Valores antigos em dias viram o teto de 24h.
+  // Retenção em horas (1, 6, 24 ou 168 = 7 dias). Usuários existentes não são
+  // alargados: valores antigos em dias continuam sem conversão (padrão 24h).
   await db.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS retention_hours INTEGER NOT NULL DEFAULT 24");
-  await db.exec("UPDATE users SET retention_hours = 24 WHERE retention_hours NOT IN (1, 6, 24)");
+  await db.exec("UPDATE users SET retention_hours = 24 WHERE retention_hours NOT IN (1, 6, 24, 168)");
 
   const legacyAccountsPhone = await hasColumn(db, "wa_accounts", "phone");
   const legacyAccountsJid = await hasColumn(db, "wa_accounts", "jid");
