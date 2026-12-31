@@ -29,6 +29,7 @@ export async function disconnectAndWipe(store: Store, userId: string): Promise<v
   });
   await store.mediaUploads.cleanupUser(userId).catch(() => undefined);
   await store.db.query("DELETE FROM chats WHERE user_id = $1", [userId]);
+  await store.db.query("DELETE FROM pending_sync_anchors WHERE user_id = $1", [userId]);
   await store.db.query("DELETE FROM send_log WHERE user_id = $1", [userId]);
   await store.db.query("DELETE FROM mcp_call_log WHERE user_id = $1", [userId]);
   await store.db.query("DELETE FROM feedback WHERE user_id = $1", [userId]);

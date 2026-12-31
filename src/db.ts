@@ -57,7 +57,8 @@ export interface MigrateOptions {
  * - troca `chats.jid` por `jid_hash` + `jid_enc` (preservando permissões);
  * - troca `send_log.chat_jid` por `jid_hash`;
  * - adiciona `users.retention_hours` (1, 6, 24 ou 168; padrão 24);
- * - adiciona `chats.sync_anchor_enc` (referência técnica cifrada para pedir histórico; nunca conteúdo).
+ * - adiciona `chats.sync_anchor_enc` (referência técnica cifrada para pedir histórico; nunca conteúdo);
+ * - adiciona `pending_sync_anchors` para âncoras que chegaram antes de a conversa existir.
  */
 export async function migrate(db: Db, options: MigrateOptions = {}): Promise<void> {
   await db.exec(schemaSql());
@@ -79,6 +80,16 @@ export async function migrate(db: Db, options: MigrateOptions = {}): Promise<voi
   // Referência técnica cifrada para pedir histórico (id, direção e horário; nunca conteúdo).
   // Aditiva e idempotente; instalações existentes começam sem âncora persistida.
   await db.exec("ALTER TABLE chats ADD COLUMN IF NOT EXISTS sync_anchor_enc TEXT");
+  await db.exec(`CREATE TABLE IF NOT EXISTS pending_sync_anchors (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    chat_hash TEXT NOT NULL,
+    anchor_enc TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, chat_hash)
+  )`);
+  await db.exec("CREATE INDEX IF NOT EXISTS pending_sync_anchors_updated_idx ON pending_sync_anchors (updated_at)");
+  await db.exec("DELETE FROM pending_sync_anchors WHERE updated_at < NOW() - INTERVAL '30 days'");
 
   // Retenção em horas (1, 6, 24 ou 168 = 7 dias). Usuários existentes não são
   // alargados: valores antigos em dias continuam sem conversão (padrão 24h).
