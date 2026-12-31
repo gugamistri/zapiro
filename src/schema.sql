@@ -49,6 +49,20 @@ CREATE INDEX IF NOT EXISTS chats_user_recent_idx ON chats (user_id, last_message
 -- O conteúdo das mensagens NÃO fica no Postgres: vive só no cache efêmero em memória (Redis), ver src/message-cache.ts.
 -- No Postgres fica apenas a referência técnica cifrada da âncora de sincronização (chats.sync_anchor_enc).
 
+-- Âncoras técnicas que chegaram antes de a linha da conversa existir (ex.: HistorySync antes da
+-- importação de contatos). Mesmo payload cifrado de chats.sync_anchor_enc; aplicadas quando a
+-- conversa é criada e apagadas ao bloquear/revogar ou em "Desconectar e apagar tudo".
+CREATE TABLE IF NOT EXISTS pending_sync_anchors (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  chat_hash TEXT NOT NULL,
+  anchor_enc TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, chat_hash)
+);
+
+CREATE INDEX IF NOT EXISTS pending_sync_anchors_updated_idx ON pending_sync_anchors (updated_at);
+
 CREATE TABLE IF NOT EXISTS send_log (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

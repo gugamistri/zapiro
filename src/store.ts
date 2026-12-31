@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AppConfig, ChatPermission, PermissionMode, RetentionHours } from "./config.js";
 import { decryptText, encryptText, keyedHash, opaqueId, randomId, sha256Hex } from "./crypto.js";
-import type { Db } from "./db.js";
+import type { Db, DbTransaction } from "./db.js";
 import {
   FEEDBACK_MAX_PER_DAY,
   FEEDBACK_MAX_PER_HOUR,
@@ -122,6 +122,18 @@ interface ChatDbRow {
   is_group: boolean;
   permission: ChatPermission;
   last_message_at: Date | string | null;
+}
+
+interface AnchorChatRow {
+  jid_hash: string;
+  is_group: boolean;
+  permission: ChatPermission;
+  sync_anchor_enc: string | null;
+}
+
+interface PendingAnchorRow {
+  chat_hash: string;
+  anchor_enc: string;
 }
 
 export interface AccountRow {
@@ -277,6 +289,8 @@ const RECENT_GAP_TOLERANCE_MS = 5 * 60 * 1000;
 const RECENT_GAP_NOTE =
   "As mensagens mais recentes dessa conversa provavelmente não chegaram ao Zapiro. " +
   "Qualquer mensagem nova na conversa, ou encaminhar a mensagem que falta para o próprio número (conversa com você mesmo), faz essas mensagens chegarem.";
+/** Retenção máxima das âncoras pendentes de conversas que ainda não existem. */
+export const PENDING_ANCHOR_RETENTION_DAYS = 30;
 
 interface OnDemandRequest {
   chatJid: string;
@@ -472,6 +486,72 @@ export class Store {
     }
   }
 
+  /** Mesmo payload cifrado de chats.sync_anchor_enc (id, direção, horário e remetente; nunca conteúdo). */
+  private encodePersistedAnchor(anchor: TechnicalAnchor): string {
+    return encryptText(
+      this.key,
+      JSON.stringify({
+        id: anchor.waId,
+        fromMe: anchor.fromMe,
+        ts: anchor.sentAtMs,
+        ...(anchor.senderJid ? { sender: anchor.senderJid } : {}),
+      }),
+    );
+  }
+
+  private normalizeAnchor(anchor: TechnicalAnchor): TechnicalAnchor | null {
+    if (!anchor.waId || !Number.isFinite(anchor.sentAtMs)) return null;
+    const senderJid = anchor.senderJid?.trim();
+    return {
+      waId: anchor.waId,
+      fromMe: anchor.fromMe,
+      sentAtMs: anchor.sentAtMs,
+      ...(senderJid ? { senderJid } : {}),
+    };
+  }
+
+  /** Compara o conteúdo decifrado (o blob cifrado muda a cada escrita por usar IV aleatório). */
+  private sameAnchor(a: TechnicalAnchor | null | undefined, b: TechnicalAnchor | null | undefined): boolean {
+    if (!a || !b) return !a && !b;
+    return a.waId === b.waId && a.fromMe === b.fromMe && a.sentAtMs === b.sentAtMs && a.senderJid === b.senderJid;
+  }
+
+  /** Mantém sempre a âncora mais recente; em empate preserva a existente e completa o remetente. */
+  private mergeAnchor(existing: TechnicalAnchor | null, incoming: TechnicalAnchor | null): TechnicalAnchor | null {
+    if (!existing) return incoming ? { ...incoming } : null;
+    if (!incoming) return { ...existing };
+    if (existing.sentAtMs > incoming.sentAtMs) return { ...existing };
+    if (existing.sentAtMs === incoming.sentAtMs) {
+      if (existing.waId !== incoming.waId) return { ...existing };
+      const senderJid = incoming.senderJid ?? existing.senderJid;
+      if (existing.fromMe === incoming.fromMe && senderJid === existing.senderJid) return { ...existing };
+      return { ...incoming, ...(senderJid ? { senderJid } : {}) };
+    }
+    if (existing.waId === incoming.waId && !incoming.senderJid && existing.senderJid) {
+      return { ...incoming, senderJid: existing.senderJid };
+    }
+    return { ...incoming };
+  }
+
+  private newestAnchor(candidates: Array<TechnicalAnchor | null | undefined>): TechnicalAnchor | null {
+    let latest: TechnicalAnchor | null = null;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const normalized = this.normalizeAnchor(candidate);
+      if (!normalized) continue;
+      latest = this.mergeAnchor(latest, normalized);
+    }
+    return latest;
+  }
+
+  private async readRedisAnchor(userId: string, chatHash: string): Promise<TechnicalAnchor | null> {
+    try {
+      return await this.messages.getAnchor(userId, chatHash);
+    } catch {
+      return null;
+    }
+  }
+
   /** Lê a referência técnica persistida (id, direção e horário; nunca conteúdo). Falha ou blob inválido = null. */
   private async readPersistedAnchor(userId: string, chatHash: string): Promise<TechnicalAnchor | null> {
     try {
@@ -510,13 +590,25 @@ export class Store {
     return Array.from(new Set(this.relatedChatJids(userId, chatJid, altChatJid).map((jid) => this.jidHash(jid))));
   }
 
+  private async deletePendingRows(tx: DbTransaction, userId: string, hashes: string[]): Promise<void> {
+    const unique = Array.from(new Set(hashes)).sort();
+    if (unique.length === 0) return;
+    const placeholders = unique.map((_, i) => `$${i + 2}`).join(", ");
+    await tx.query(
+      `DELETE FROM pending_sync_anchors WHERE user_id = $1 AND chat_hash IN (${placeholders})`,
+      [userId, ...unique],
+    );
+  }
+
   /**
    * Grava a referência persistida de forma atômica: trava a linha da conversa e as linhas
    * dos aliases conhecidos, relê o modo do usuário e as permissões sob o lock, e só grava
-   * se a conversa (e qualquer alias conhecido) continuar legível e se a nova referência for
-   * estritamente mais recente que a gravada (blob ilegível é sobrescrito). Se um alias
-   * conhecido estiver bloqueado, não grava e limpa a referência das duas linhas.
-   * Nunca cria linha de conversa só para guardar âncora.
+   * se a conversa (e qualquer alias conhecido) continuar legível. A âncora resultante é
+   * sempre a mais recente entre a nova, as já gravadas (conversa, aliases e pendentes) e a
+   * âncora técnica do cache. Se um alias conhecido estiver bloqueado, não grava e limpa a
+   * referência das linhas e as pendências relacionadas.
+   * Quando a conversa ainda não tem linha, guarda a âncora em pending_sync_anchors (nunca
+   * cria conversa só para armazenar a referência).
    */
   private async writePersistedAnchor(
     userId: string,
@@ -525,37 +617,37 @@ export class Store {
     altChatJid?: string | null,
   ): Promise<void> {
     try {
+      const normalizedIncoming = this.normalizeAnchor(anchor);
+      if (!normalizedIncoming) return;
       const related = this.relatedChatJids(userId, chatJid, altChatJid);
       if (related.length === 0) return;
-      const hashes = related.map((jid) => this.jidHash(jid)).sort();
+      const hashes = Array.from(new Set(related.map((jid) => this.jidHash(jid)))).sort();
       const placeholders = hashes.map((_, i) => `$${i + 2}`).join(", ");
-      const chatHash = this.jidHash(normalizeChatJid(chatJid));
+      // A âncora do cache pode ser mais nova que a mensagem que disparou a gravação.
+      const redisAnchors = await Promise.all(hashes.map((hash) => this.readRedisAnchor(userId, hash)));
       await this.db.transaction(async (tx) => {
         const userResult = await tx.query<{ permission_mode: PermissionMode }>(
-          "SELECT permission_mode FROM users WHERE id = $1 FOR SHARE",
+          "SELECT permission_mode FROM users WHERE id = $1 FOR UPDATE",
           [userId],
         );
         const mode = userResult.rows[0]?.permission_mode;
         if (!mode) return;
-        const rows = await tx.query<{
-          jid_hash: string;
-          is_group: boolean;
-          permission: ChatPermission;
-          sync_anchor_enc: string | null;
-        }>(
+        const rows = await tx.query<AnchorChatRow>(
           `SELECT jid_hash, is_group, permission, sync_anchor_enc
            FROM chats WHERE user_id = $1 AND jid_hash IN (${placeholders})
            ORDER BY jid_hash FOR UPDATE`,
           [userId, ...hashes],
         );
-        let unreadable = false;
-        for (const row of rows.rows) {
+        const pendingRows = await tx.query<PendingAnchorRow>(
+          `SELECT chat_hash, anchor_enc
+           FROM pending_sync_anchors WHERE user_id = $1 AND chat_hash IN (${placeholders})
+           ORDER BY chat_hash FOR UPDATE`,
+          [userId, ...hashes],
+        );
+        const unreadable = rows.rows.some(
           // canRead decide só por modo e permissão; o JID não é necessário aqui.
-          if (!canRead(mode, { jid: "", isGroup: row.is_group, permission: row.permission })) {
-            unreadable = true;
-            break;
-          }
-        }
+          (row) => !canRead(mode, { jid: "", isGroup: row.is_group, permission: row.permission }),
+        );
         if (unreadable) {
           if (rows.rows.length > 0) {
             const rowHashes = rows.rows.map((row) => row.jid_hash);
@@ -565,42 +657,151 @@ export class Store {
               [userId, ...rowHashes],
             );
           }
+          await this.deletePendingRows(tx, userId, hashes);
           return;
         }
-        const primary = rows.rows.find((row) => row.jid_hash === chatHash);
-        if (!primary) return;
-        const existing = this.parsePersistedAnchor(primary.sync_anchor_enc);
-        let nextAnchor = anchor;
-        if (existing) {
-          if (existing.sentAtMs > anchor.sentAtMs) return;
-          if (existing.sentAtMs === anchor.sentAtMs) {
-            if (existing.waId !== anchor.waId) return;
-            const senderJid = anchor.senderJid ?? existing.senderJid;
-            if (existing.fromMe === anchor.fromMe && senderJid === existing.senderJid) return;
-            nextAnchor = { ...anchor, ...(senderJid ? { senderJid } : {}) };
-          } else if (existing.waId === anchor.waId && !anchor.senderJid && existing.senderJid) {
-            nextAnchor = { ...anchor, senderJid: existing.senderJid };
+        const latest = this.newestAnchor([
+          ...rows.rows.map((row) => this.parsePersistedAnchor(row.sync_anchor_enc)),
+          ...pendingRows.rows.map((row) => this.parsePersistedAnchor(row.anchor_enc)),
+          ...redisAnchors,
+          normalizedIncoming,
+        ]);
+        if (!latest) return;
+        if (rows.rows.length === 0) {
+          const pendingByHash = new Map(
+            pendingRows.rows.map((row) => [row.chat_hash, this.parsePersistedAnchor(row.anchor_enc)]),
+          );
+          const encrypted = this.encodePersistedAnchor(latest);
+          for (const hash of hashes) {
+            if (this.sameAnchor(pendingByHash.get(hash), latest)) continue;
+            await tx.query(
+              `INSERT INTO pending_sync_anchors (user_id, chat_hash, anchor_enc, created_at, updated_at)
+               VALUES ($1, $2, $3, NOW(), NOW())
+               ON CONFLICT (user_id, chat_hash) DO UPDATE
+               SET anchor_enc = EXCLUDED.anchor_enc, updated_at = NOW()`,
+              [userId, hash, encrypted],
+            );
           }
+          return;
         }
-        const encrypted = encryptText(
-          this.key,
-          JSON.stringify({
-            id: nextAnchor.waId,
-            fromMe: nextAnchor.fromMe,
-            ts: nextAnchor.sentAtMs,
-            ...(nextAnchor.senderJid ? { sender: nextAnchor.senderJid } : {}),
-          }),
-        );
-        const readableSql = mode === "allowlist" ? "permission IN ('read', 'reply')" : "permission <> 'blocked'";
-        await tx.query(
-          `UPDATE chats SET sync_anchor_enc = $3
-           WHERE user_id = $1 AND jid_hash = $2 AND ${readableSql}
-             AND sync_anchor_enc IS NOT DISTINCT FROM $4`,
-          [userId, chatHash, encrypted, primary.sync_anchor_enc],
-        );
+        const encrypted = this.encodePersistedAnchor(latest);
+        for (const row of rows.rows) {
+          if (this.sameAnchor(this.parsePersistedAnchor(row.sync_anchor_enc), latest)) continue;
+          await tx.query(
+            "UPDATE chats SET sync_anchor_enc = $3 WHERE user_id = $1 AND jid_hash = $2",
+            [userId, row.jid_hash, encrypted],
+          );
+          row.sync_anchor_enc = encrypted;
+        }
+        await this.deletePendingRows(tx, userId, hashes);
       });
     } catch {
       // Referência é auxiliar: uma falha nunca interrompe a ingestão.
+    }
+  }
+
+  /**
+   * Aplica âncoras pendentes (e sincroniza a âncora técnica do cache quando mais nova) às
+   * linhas de conversa existentes e legíveis. Usado na criação de conversa (upsertChat,
+   * importação de contatos) e na leitura das operações de sincronização para reparar bancos
+   * antigos. Trava a linha do usuário para serializar com a gravação de pendentes.
+   */
+  private async reconcilePendingAnchors(
+    userId: string,
+    chatJids: string[],
+    options?: { pendingOnly?: boolean },
+  ): Promise<void> {
+    try {
+      let groups: string[][] = [];
+      const allHashes = new Set<string>();
+      for (const jid of chatJids) {
+        const normalized = normalizeChatJid(jid);
+        if (!normalized || isBroadcastJid(normalized)) continue;
+        const hashes = Array.from(new Set(this.relatedChatJids(userId, normalized).map((j) => this.jidHash(j))));
+        if (hashes.length === 0) continue;
+        groups.push(hashes);
+        for (const hash of hashes) allHashes.add(hash);
+      }
+      if (groups.length === 0) return;
+      if (options?.pendingOnly) {
+        const candidateHashes = Array.from(allHashes).sort();
+        const candidatePlaceholders = candidateHashes.map((_, i) => `$${i + 2}`).join(", ");
+        const pending = await this.db.query<{ chat_hash: string }>(
+          `SELECT chat_hash FROM pending_sync_anchors WHERE user_id = $1 AND chat_hash IN (${candidatePlaceholders})`,
+          [userId, ...candidateHashes],
+        );
+        const pendingHashes = new Set(pending.rows.map((row) => row.chat_hash));
+        if (pendingHashes.size === 0) return;
+        groups = groups.filter((hashes) => hashes.some((hash) => pendingHashes.has(hash)));
+        if (groups.length === 0) return;
+        allHashes.clear();
+        for (const hashes of groups) for (const hash of hashes) allHashes.add(hash);
+      }
+      const sortedHashes = Array.from(allHashes).sort();
+      const redisMap = new Map<string, TechnicalAnchor | null>();
+      await Promise.all(
+        sortedHashes.map(async (hash) => {
+          redisMap.set(hash, await this.readRedisAnchor(userId, hash));
+        }),
+      );
+      const placeholders = sortedHashes.map((_, i) => `$${i + 2}`).join(", ");
+      await this.db.transaction(async (tx) => {
+        const userResult = await tx.query<{ permission_mode: PermissionMode }>(
+          "SELECT permission_mode FROM users WHERE id = $1 FOR UPDATE",
+          [userId],
+        );
+        const mode = userResult.rows[0]?.permission_mode;
+        if (!mode) return;
+        const rowsResult = await tx.query<AnchorChatRow>(
+          `SELECT jid_hash, is_group, permission, sync_anchor_enc
+           FROM chats WHERE user_id = $1 AND jid_hash IN (${placeholders})
+           ORDER BY jid_hash FOR UPDATE`,
+          [userId, ...sortedHashes],
+        );
+        const rowsByHash = new Map(rowsResult.rows.map((row) => [row.jid_hash, row]));
+        const pendingResult = await tx.query<PendingAnchorRow>(
+          `SELECT chat_hash, anchor_enc
+           FROM pending_sync_anchors WHERE user_id = $1 AND chat_hash IN (${placeholders})
+           ORDER BY chat_hash FOR UPDATE`,
+          [userId, ...sortedHashes],
+        );
+        const pendingByHash = new Map(pendingResult.rows.map((row) => [row.chat_hash, row.anchor_enc]));
+        for (const hashes of groups) {
+          const rows = hashes.map((hash) => rowsByHash.get(hash)).filter((row): row is AnchorChatRow => Boolean(row));
+          if (rows.length === 0) continue;
+          const unreadable = rows.some(
+            (row) => !canRead(mode, { jid: "", isGroup: row.is_group, permission: row.permission }),
+          );
+          if (unreadable) {
+            await this.deletePendingRows(tx, userId, hashes);
+            for (const hash of hashes) pendingByHash.delete(hash);
+            continue;
+          }
+          const latest = this.newestAnchor([
+            ...rows.map((row) => this.parsePersistedAnchor(row.sync_anchor_enc)),
+            ...hashes.flatMap((hash) => {
+              const enc = pendingByHash.get(hash);
+              return enc ? [this.parsePersistedAnchor(enc)] : [];
+            }),
+            ...hashes.map((hash) => redisMap.get(hash)),
+          ]);
+          if (latest) {
+            const encrypted = this.encodePersistedAnchor(latest);
+            for (const row of rows) {
+              if (this.sameAnchor(this.parsePersistedAnchor(row.sync_anchor_enc), latest)) continue;
+              await tx.query(
+                "UPDATE chats SET sync_anchor_enc = $3 WHERE user_id = $1 AND jid_hash = $2",
+                [userId, row.jid_hash, encrypted],
+              );
+              row.sync_anchor_enc = encrypted;
+            }
+          }
+          await this.deletePendingRows(tx, userId, hashes);
+          for (const hash of hashes) pendingByHash.delete(hash);
+        }
+      });
+    } catch {
+      // Referência é auxiliar: uma falha nunca interrompe a operação principal.
     }
   }
 
@@ -618,6 +819,29 @@ export class Store {
         await tx.query(
           "UPDATE chats SET sync_anchor_enc = NULL WHERE user_id = $1 AND jid_hash = $2 AND sync_anchor_enc IS NOT DISTINCT FROM $3",
           [userId, chatHash, row.sync_anchor_enc],
+        );
+        return true;
+      });
+    } catch {
+      // Referência é auxiliar: uma falha nunca interrompe a ingestão.
+      return false;
+    }
+  }
+
+  private async clearPendingAnchorIfMatches(userId: string, chatHash: string, waId: string): Promise<boolean> {
+    try {
+      return await this.db.transaction(async (tx) => {
+        const result = await tx.query<{ anchor_enc: string }>(
+          "SELECT anchor_enc FROM pending_sync_anchors WHERE user_id = $1 AND chat_hash = $2 FOR UPDATE",
+          [userId, chatHash],
+        );
+        const row = result.rows[0];
+        if (!row) return false;
+        const pending = this.parsePersistedAnchor(row.anchor_enc);
+        if (!pending || pending.waId !== waId) return false;
+        await tx.query(
+          "DELETE FROM pending_sync_anchors WHERE user_id = $1 AND chat_hash = $2",
+          [userId, chatHash],
         );
         return true;
       });
@@ -785,18 +1009,23 @@ export class Store {
       [userId, hash],
     );
     if (!existing.rows[0]) {
-      await this.db.query(
-        "INSERT INTO chats (user_id, jid_hash, jid_enc, name, is_group, permission, last_message_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (user_id, jid_hash) DO NOTHING",
-        [
-          userId,
-          hash,
-          encryptText(this.key, input.jid),
-          name,
-          input.isGroup,
-          initialPermission(input.isGroup),
-          (input.at ?? new Date()).toISOString(),
-        ],
-      );
+      await this.db.transaction(async (tx) => {
+        // Serializa com a gravação de âncoras pendentes para não perder a âncora na corrida.
+        await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
+        await tx.query(
+          "INSERT INTO chats (user_id, jid_hash, jid_enc, name, is_group, permission, last_message_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (user_id, jid_hash) DO NOTHING",
+          [
+            userId,
+            hash,
+            encryptText(this.key, input.jid),
+            name,
+            input.isGroup,
+            initialPermission(input.isGroup),
+            (input.at ?? new Date()).toISOString(),
+          ],
+        );
+      });
+      await this.reconcilePendingAnchors(userId, [input.jid]);
       return;
     }
     // Nome vazio nunca apaga um nome já conhecido (ex.: assunto do grupo): COALESCE mantém o anterior.
@@ -810,7 +1039,9 @@ export class Store {
 
   async setChatPermission(userId: string, jid: string, permission: ChatPermission): Promise<boolean> {
     const normalizedJid = normalizeChatJid(jid);
-    const aliasHashes = this.relatedChatJids(userId, jid)
+    const relatedJids = this.relatedChatJids(userId, jid);
+    const allRelatedHashes = Array.from(new Set(relatedJids.map((candidate) => this.jidHash(candidate))));
+    const aliasHashes = relatedJids
       .filter((candidate) => candidate !== normalizedJid)
       .map((candidate) => this.jidHash(candidate));
     return this.db.transaction(async (tx) => {
@@ -827,16 +1058,22 @@ export class Store {
         [userId, this.jidHash(jid), permission],
       );
       const row = result.rows[0];
-      if (!row) return false;
-      const readable = canRead(mode, { jid, isGroup: row.is_group, permission });
-      if (!readable && aliasHashes.length > 0) {
-        // Bloquear um identificador (@lid ou telefone) também apaga a referência do par conhecido.
-        const placeholders = aliasHashes.map((_, i) => `$${i + 2}`).join(", ");
-        await tx.query(
-          `UPDATE chats SET sync_anchor_enc = NULL WHERE user_id = $1 AND jid_hash IN (${placeholders})`,
-          [userId, ...aliasHashes],
-        );
+      const readable = row
+        ? canRead(mode, { jid, isGroup: row.is_group, permission })
+        : canRead(mode, { jid, isGroup: false, permission });
+      if (!readable) {
+        // Bloquear um identificador (@lid ou telefone) também apaga referências pendentes
+        // e a referência persistida do par conhecido.
+        if (row && aliasHashes.length > 0) {
+          const placeholders = aliasHashes.map((_, i) => `$${i + 2}`).join(", ");
+          await tx.query(
+            `UPDATE chats SET sync_anchor_enc = NULL WHERE user_id = $1 AND jid_hash IN (${placeholders})`,
+            [userId, ...aliasHashes],
+          );
+        }
+        await this.deletePendingRows(tx, userId, allRelatedHashes);
       }
+      if (!row) return false;
       return true;
     });
   }
@@ -871,6 +1108,11 @@ export class Store {
        WHERE user_id = $1 ${scopeClause} RETURNING jid_hash`,
       [userId, permission],
     );
+    if (permission === "blocked") {
+      // Pendências não têm tipo (grupo/individual) nem linha em chats; ao bloquear em
+      // massa, remove todas para nunca reaplicar âncora numa conversa bloqueada.
+      await this.db.query("DELETE FROM pending_sync_anchors WHERE user_id = $1", [userId]);
+    }
     return result.rows.length;
   }
 
@@ -880,10 +1122,23 @@ export class Store {
       // Referências persistidas só existem para conversas legíveis no modo atual;
       // a troca de modo e a limpeza acontecem na mesma transação.
       const clearSql = mode === "allowlist" ? "permission NOT IN ('read', 'reply')" : "permission = 'blocked'";
-      await tx.query(
-        `UPDATE chats SET sync_anchor_enc = NULL WHERE user_id = $1 AND ${clearSql}`,
+      const cleared = await tx.query<{ jid_hash: string; jid_enc: string }>(
+        `UPDATE chats SET sync_anchor_enc = NULL WHERE user_id = $1 AND ${clearSql} RETURNING jid_hash, jid_enc`,
         [userId],
       );
+      if (cleared.rows.length > 0) {
+        const hashes = new Set<string>();
+        for (const row of cleared.rows) {
+          hashes.add(row.jid_hash);
+          try {
+            const jid = decryptText(this.key, row.jid_enc);
+            for (const related of this.relatedChatJids(userId, jid)) hashes.add(this.jidHash(related));
+          } catch {
+            // JID ilegível: ainda limpa pelo hash da própria linha.
+          }
+        }
+        await this.deletePendingRows(tx, userId, [...hashes]);
+      }
     });
   }
 
@@ -1286,6 +1541,7 @@ export class Store {
     // deixa de usá-la (mesmo que o cache já tenha expirado), para não ancorar numa mensagem apagada.
     for (const chatHash of chatHashes) {
       await this.clearPersistedAnchorIfMatches(userId, chatHash, targetId);
+      await this.clearPendingAnchorIfMatches(userId, chatHash, targetId);
       try {
         await this.messages.deleteAnchor(userId, chatHash, targetId);
       } catch {
@@ -2252,14 +2508,107 @@ export class Store {
     );
   }
 
+  private async readPendingAnchorsForHashes(userId: string, hashes: string[]): Promise<TechnicalAnchor[]> {
+    const unique = Array.from(new Set(hashes)).sort();
+    if (unique.length === 0) return [];
+    try {
+      const placeholders = unique.map((_, i) => `$${i + 2}`).join(", ");
+      const result = await this.db.query<PendingAnchorRow>(
+        `SELECT anchor_enc FROM pending_sync_anchors WHERE user_id = $1 AND chat_hash IN (${placeholders})`,
+        [userId, ...unique],
+      );
+      return result.rows
+        .map((row) => this.parsePersistedAnchor(row.anchor_enc))
+        .filter((anchor): anchor is TechnicalAnchor => anchor !== null);
+    } catch {
+      return [];
+    }
+  }
+
+  private async listRelatedEntries(userId: string, hashes: string[]): Promise<CachedEntry[]> {
+    const seen = new Set<string>();
+    const entries: CachedEntry[] = [];
+    for (const hash of hashes) {
+      const list = await this.messages.listChat(userId, hash, this.perChatCap(userId, hash));
+      for (const entry of list) {
+        const key = `${entry.chatHash}:${entry.waId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        entries.push(entry);
+      }
+    }
+    return entries.sort((a, b) => b.sentAtMs - a.sentAtMs);
+  }
+
+  /**
+   * Âncora técnica mais recente entre cache, banco e pendentes, considerando todos os
+   * aliases @lid/telefone conhecidos. A referência do banco só é considerada quando a
+   * conversa (e os aliases existentes) estão legíveis; âncoras que apontam para entradas
+   * não ancoráveis no cache (revogada, cópia editada etc.) são ignoradas.
+   */
+  private async newestTechnicalAnchorForChat(userId: string, chatJid: string): Promise<TechnicalAnchor | null> {
+    try {
+      const user = await this.getUser(userId);
+      if (!user) return null;
+      const normalizedChat = normalizeChatJid(chatJid) || chatJid;
+      const related = this.relatedChatJids(userId, chatJid);
+      const hashes = Array.from(new Set(related.map((jid) => this.jidHash(jid))));
+      const current = await this.getChat(userId, chatJid);
+      let persistedAllowed = Boolean(
+        current && canRead(user.permission_mode, { jid: current.jid, isGroup: current.is_group, permission: current.permission }),
+      );
+      if (persistedAllowed) {
+        for (const jid of related) {
+          if (jid === normalizedChat) continue;
+          const row = await this.getChat(userId, jid);
+          if (row && !canRead(user.permission_mode, { jid: row.jid, isGroup: row.is_group, permission: row.permission })) {
+            persistedAllowed = false;
+            break;
+          }
+        }
+      }
+      const redisAnchors = await Promise.all(hashes.map((hash) => this.readRedisAnchor(userId, hash)));
+      const persistedAnchors = persistedAllowed
+        ? await Promise.all(hashes.map((hash) => this.readPersistedAnchor(userId, hash)))
+        : [];
+      const pendingAnchors = persistedAllowed ? await this.readPendingAnchorsForHashes(userId, hashes) : [];
+      const rawCandidates = [...redisAnchors, ...persistedAnchors, ...pendingAnchors];
+      const candidates: Array<TechnicalAnchor | null> = [];
+      for (const candidate of rawCandidates) {
+        if (!candidate) continue;
+        let invalid = false;
+        for (const hash of hashes) {
+          let entry: CachedEntry | null = null;
+          try {
+            entry = await this.messages.get(userId, hash, candidate.waId);
+          } catch {
+            entry = null;
+          }
+          if (!entry) continue;
+          const decoded = this.decode(entry);
+          if (decoded && !this.isAnchorableMessage(decoded)) {
+            invalid = true;
+            break;
+          }
+        }
+        if (!invalid) candidates.push(candidate);
+      }
+      return this.newestAnchor(candidates);
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Âncora para pedir histórico: a mensagem mais antiga viva no cache da conversa
    * (para paginar para trás) ou, se o cache estiver vazio (ex.: conversa recém-liberada),
-   * a âncora técnica guardada em memória.
+   * a âncora técnica mais recente entre cache e banco (todos os aliases conhecidos).
    */
   async findSyncAnchor(userId: string, chatJid: string): Promise<SyncAnchor | null> {
-    const chatHash = this.jidHash(chatJid);
-    const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(userId, chatHash));
+    await this.reconcilePendingAnchors(userId, [chatJid]);
+    const related = this.relatedChatJids(userId, chatJid);
+    const hashes = Array.from(new Set(related.map((jid) => this.jidHash(jid))));
+    const entries = await this.listRelatedEntries(userId, hashes);
     // listChat devolve do mais novo para o mais antigo: percorre de trás para frente
     // procurando a mensagem real de conteúdo mais antiga. Entradas antigas gravadas como
     // kind "other"/"[mensagem]" (reações/edições antigas) só são usadas se não houver alternativa.
@@ -2281,65 +2630,21 @@ export class Store {
       if (this.isFallbackAnchorMessage(decoded) && !fallback) fallback = candidate;
     }
     if (fallback) return fallback;
-    const anchor = await this.messages.getAnchor(userId, chatHash);
-    if (anchor) {
-      // Âncora técnica apontando para entrada que não pode ser âncora no cache
-      // (apagada, cópia editada etc.) é ignorada; então tenta a referência persistida.
-      let invalid = false;
-      for (const entry of entries) {
-        if (entry.waId !== anchor.waId) continue;
-        const decoded = this.decode(entry);
-        if (decoded && !this.isAnchorableMessage(decoded)) invalid = true;
-        break;
-      }
-      if (!invalid) return { ...anchor, source: "anchor" };
-    }
-    return this.findPersistedAnchorForChat(userId, chatJid, chatHash, entries);
-  }
-
-  /** Referência persistida (só conversa legível); ignora se apontar para entrada no cache que não pode ser âncora. */
-  private async findPersistedAnchorForChat(
-    userId: string,
-    chatJid: string,
-    chatHash: string,
-    entries: CachedEntry[],
-  ): Promise<SyncAnchor | null> {
-    try {
-      const user = await this.getUser(userId);
-      if (!user) return null;
-      const chat = await this.getChat(userId, chatJid);
-      if (!chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
-        return null;
-      }
-      let persisted = await this.readPersistedAnchor(userId, chatHash);
-      if (!persisted && !chat.is_group) {
-        // Conversa 1:1 pode ter a referência gravada na linha do outro identificador (@lid <-> telefone).
-        const alias = this.identity.aliasOf(userId, chat.jid);
-        if (alias && !(await this.isBlockedChat(userId, user, alias))) {
-          persisted = await this.readPersistedAnchor(userId, this.jidHash(alias));
-        }
-      }
-      if (!persisted) return null;
-      for (const entry of entries) {
-        if (entry.waId !== persisted.waId) continue;
-        const decoded = this.decode(entry);
-        if (decoded && !this.isAnchorableMessage(decoded)) return null;
-        break;
-      }
-      return { ...persisted, source: "anchor" };
-    } catch {
-      return null;
-    }
+    const technical = await this.newestTechnicalAnchorForChat(userId, chatJid);
+    return technical ? { ...technical, source: "anchor" } : null;
   }
 
   /**
    * Âncora para o botão "Sincronizar histórico agora": a mensagem mais recente conhecida
-   * (âncora técnica ou a mais nova do cache), para trazer as mensagens recentes anteriores a ela.
+   * (âncora técnica mais recente entre cache e banco ou a mais nova do cache), para trazer
+   * as mensagens recentes anteriores a ela.
    */
   async findRecentSyncAnchor(userId: string, chatJid: string): Promise<SyncAnchor | null> {
-    const chatHash = this.jidHash(chatJid);
-    const technical = await this.messages.getAnchor(userId, chatHash);
-    const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(userId, chatHash));
+    await this.reconcilePendingAnchors(userId, [chatJid]);
+    const related = this.relatedChatJids(userId, chatJid);
+    const hashes = Array.from(new Set(related.map((jid) => this.jidHash(jid))));
+    const entries = await this.listRelatedEntries(userId, hashes);
+    const technical = await this.newestTechnicalAnchorForChat(userId, chatJid);
     // listChat devolve do mais novo para o mais antigo. Ignora placeholders de reação/edição
     // antigos e mensagens apagadas quando há uma mensagem real alternativa, como findSyncAnchor.
     let candidate: SyncAnchor | null = null;
@@ -2367,7 +2672,7 @@ export class Store {
       return { ...technical, source: "anchor" };
     }
     if (!technicalIsPlaceholder && technical) return { ...technical, source: "anchor" };
-    return this.findPersistedAnchorForChat(userId, chatJid, chatHash, entries);
+    return null;
   }
 
   private async connectedToken(userId: string): Promise<string | null> {
@@ -2770,6 +3075,9 @@ export class Store {
       const persisted = await this.readPersistedAnchor(userId, hash);
       if (persisted) addCandidate(persisted);
     }
+    for (const pending of await this.readPendingAnchorsForHashes(userId, related.map((jid) => this.jidHash(jid)))) {
+      addCandidate(pending);
+    }
     return { related, latest, contentIds, revokedIds };
   }
 
@@ -2824,6 +3132,8 @@ export class Store {
     const account = await this.getAccount(userId);
     const token = this.connectedTokenFor(account);
     if (!token) return { requested: false, pending: null };
+    // Sincroniza a âncora mais nova do cache para o banco antes de buscar pelo id.
+    await this.reconcilePendingAnchors(userId, [chat.jid]);
     const lookup = await this.findLatestKnownMessage(userId, chat.jid);
     const latest = lookup.latest;
     if (!latest) return { requested: false, pending: null };
@@ -2897,6 +3207,8 @@ export class Store {
     }
     const token = await this.connectedToken(userId);
     if (!token) return { status: "disconnected" };
+    // Repara o banco se o cache tiver uma âncora técnica mais nova (inclusive de outra máquina).
+    await this.reconcilePendingAnchors(userId, [chat.jid]);
     const chatHash = this.jidHash(chat.jid);
     let anchor: SyncAnchor | null = null;
     let missingBeforeNote: string | null = null;
@@ -3720,7 +4032,23 @@ export class Store {
     return result.rows.length;
   }
 
+  /** Apaga âncoras pendentes antigas (conversas que nunca foram criadas). */
+  async pruneOldPendingSyncAnchors(retentionDays = PENDING_ANCHOR_RETENTION_DAYS): Promise<number> {
+    const days = Number.isFinite(retentionDays) && retentionDays > 0 ? retentionDays : PENDING_ANCHOR_RETENTION_DAYS;
+    const cutoff = new Date(Date.now() - days * 24 * HOUR_MS).toISOString();
+    try {
+      const result = await this.db.query<{ chat_hash: string }>(
+        "DELETE FROM pending_sync_anchors WHERE updated_at < $1 RETURNING chat_hash",
+        [cutoff],
+      );
+      return result.rows.length;
+    } catch {
+      return 0;
+    }
+  }
+
   async purgeExpired(): Promise<number> {
+    await this.pruneOldPendingSyncAnchors();
     return this.messages.purgeExpired(Date.now());
   }
 
@@ -4004,13 +4332,18 @@ export class Store {
         );
         return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7})`;
       });
-      await this.db.query(
-        `INSERT INTO chats (user_id, jid_hash, jid_enc, name, is_group, permission, last_message_at)
-         VALUES ${rows.join(", ")}
-         ON CONFLICT (user_id, jid_hash) DO UPDATE SET name = EXCLUDED.name
-         WHERE EXCLUDED.name IS NOT NULL AND EXCLUDED.name <> ''`,
-        values,
-      );
+      await this.db.transaction(async (tx) => {
+        // Serializa com a gravação de âncoras pendentes para não perdê-las na corrida com o INSERT.
+        await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
+        await tx.query(
+          `INSERT INTO chats (user_id, jid_hash, jid_enc, name, is_group, permission, last_message_at)
+           VALUES ${rows.join(", ")}
+           ON CONFLICT (user_id, jid_hash) DO UPDATE SET name = EXCLUDED.name
+           WHERE EXCLUDED.name IS NOT NULL AND EXCLUDED.name <> ''`,
+          values,
+        );
+      });
+      await this.reconcilePendingAnchors(userId, chunk.map(([jid]) => jid), { pendingOnly: true });
     }
   }
 
@@ -4029,10 +4362,14 @@ export class Store {
     const phoneJid = normalizeChatJid(`${phone}@s.whatsapp.net`);
     const phoneHash = this.jidHash(phoneJid);
     const lidHash = this.jidHash(lidChat.jid);
+    const relatedHashes = Array.from(
+      new Set(this.relatedChatJids(userId, phoneJid, lidChat.jid).map((jid) => this.jidHash(jid))),
+    ).sort();
+    const redisAnchors = await Promise.all(relatedHashes.map((hash) => this.readRedisAnchor(userId, hash)));
     await this.copyCachedMessages(userId, lidHash, phoneHash);
     await this.db.transaction(async (tx) => {
       const userResult = await tx.query<{ permission_mode: PermissionMode }>(
-        "SELECT permission_mode FROM users WHERE id = $1 FOR SHARE",
+        "SELECT permission_mode FROM users WHERE id = $1 FOR UPDATE",
         [userId],
       );
       const mode: PermissionMode = userResult.rows[0]?.permission_mode ?? "except_blocked";
@@ -4047,6 +4384,13 @@ export class Store {
          ORDER BY jid_hash FOR UPDATE`,
         [userId, phoneHash, lidHash],
       );
+      const pendingPlaceholders = relatedHashes.map((_, i) => `$${i + 2}`).join(", ");
+      const pendingRows = await tx.query<PendingAnchorRow>(
+        `SELECT chat_hash, anchor_enc
+         FROM pending_sync_anchors WHERE user_id = $1 AND chat_hash IN (${pendingPlaceholders})
+         ORDER BY chat_hash FOR UPDATE`,
+        [userId, ...relatedHashes],
+      );
       const phoneRow = rows.rows.find((row) => row.jid_hash === phoneHash);
       const lidRow = rows.rows.find((row) => row.jid_hash === lidHash);
       const lastMessageAt = latestTimestamp(
@@ -4057,35 +4401,15 @@ export class Store {
         ? phoneRow.permission
         : lidRow?.permission ?? lidChat.permission;
       const readable = canRead(mode, { jid: phoneJid, isGroup: false, permission });
-      let anchorEnc: string | null = null;
-      if (readable) {
-        const phoneAnchor = this.parsePersistedAnchor(phoneRow?.sync_anchor_enc);
-        const lidAnchor = this.parsePersistedAnchor(lidRow?.sync_anchor_enc);
-        const candidates = [phoneAnchor, lidAnchor].filter((a): a is TechnicalAnchor => a !== null);
-        const latest = candidates.reduce<TechnicalAnchor | null>(
-          (current, candidate) => (!current || candidate.sentAtMs > current.sentAtMs ? candidate : current),
-          null,
-        );
-        if (latest) {
-          const sameAnchor = candidates.find(
-            (candidate) =>
-              !latest.senderJid &&
-              candidate.waId === latest.waId &&
-              candidate.sentAtMs === latest.sentAtMs &&
-              Boolean(candidate.senderJid),
-          );
-          const senderJid = latest.senderJid ?? sameAnchor?.senderJid;
-          anchorEnc = encryptText(
-            this.key,
-            JSON.stringify({
-              id: latest.waId,
-              fromMe: latest.fromMe,
-              ts: latest.sentAtMs,
-              ...(senderJid ? { sender: senderJid } : {}),
-            }),
-          );
-        }
-      }
+      const latest = readable
+        ? this.newestAnchor([
+            this.parsePersistedAnchor(phoneRow?.sync_anchor_enc),
+            this.parsePersistedAnchor(lidRow?.sync_anchor_enc),
+            ...pendingRows.rows.map((row) => this.parsePersistedAnchor(row.anchor_enc)),
+            ...redisAnchors,
+          ])
+        : null;
+      const anchorEnc = latest ? this.encodePersistedAnchor(latest) : null;
       if (phoneRow) {
         await tx.query(
           "UPDATE chats SET name = $3, permission = $4, last_message_at = $5, sync_anchor_enc = $6 WHERE user_id = $1 AND jid_hash = $2",
@@ -4107,6 +4431,7 @@ export class Store {
         "DELETE FROM chats WHERE user_id = $1 AND jid_hash = $2",
         [userId, lidHash],
       );
+      await this.deletePendingRows(tx, userId, relatedHashes);
     });
   }
 
