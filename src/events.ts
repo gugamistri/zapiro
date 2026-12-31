@@ -1347,10 +1347,22 @@ export interface ParsedHistoryMessage extends ParsedMessage {
   altChatJid: string | null;
 }
 
+export interface ParsedHistoryConversation {
+  chatJid: string;
+  /** O outro identificador da mesma conversa 1:1 (@lid <-> telefone), quando conhecido. */
+  altChatJid: string | null;
+  isGroup: boolean;
+  name: string | null;
+  /** Última atividade da conversa segundo o celular (conversationTimestamp/lastMsgTimestamp), em ms. */
+  lastActivityMs: number | null;
+}
+
 export interface ParsedHistorySync {
   /** Tipo do lote (ex.: RECENT, FULL, INITIAL_BOOTSTRAP), quando informado. */
   syncType: string | null;
   messages: ParsedHistoryMessage[];
+  /** Conversas do lote, inclusive as que trazem só metadados de última atividade. */
+  conversations: ParsedHistoryConversation[];
   /** Mapeamentos @lid -> telefone informados no lote (normalizados). */
   lidToPhone: Map<string, string>;
   /** Push names do lote, indexados por JID normalizado (baixa prioridade em memória). */
@@ -1401,12 +1413,13 @@ export function parseHistorySyncEvent(event: Record<string, unknown>, nowMs = Da
   const syncType = syncTypeRaw == null ? null : String(syncTypeRaw);
   const conversations = pickLoose(data, "conversations");
   const out: ParsedHistoryMessage[] = [];
+  const parsedConversations: ParsedHistoryConversation[] = [];
   const lidToPhone = new Map<string, string>();
   const pushNames = new Map<string, string>();
-  if (!Array.isArray(conversations)) return { syncType, messages: out, lidToPhone, pushNames };
+  if (!Array.isArray(conversations)) return { syncType, messages: out, conversations: parsedConversations, lidToPhone, pushNames };
   // Lotes só de status (INITIAL_STATUS_V3 = 1) não trazem conversas úteis.
   if (syncType && (/STATUS/i.test(syncType) || syncType === "1")) {
-    return { syncType, messages: out, lidToPhone, pushNames };
+    return { syncType, messages: out, conversations: parsedConversations, lidToPhone, pushNames };
   }
 
   const phoneToLid = new Map<string, string>();
@@ -1456,10 +1469,19 @@ export function parseHistorySyncEvent(event: Record<string, unknown>, nowMs = Da
       const conversationName =
         str(pickLoose(conversation, "name")).trim() || str(pickLoose(conversation, "displayName")).trim() || null;
       const pushnameForChat = pushNames.get(chatJid) ?? pushNames.get(rawId) ?? null;
+      const activityCandidates = [
+        pickLoose(conversation, "conversationTimestamp"),
+        pickLoose(conversation, "lastMsgTimestamp"),
+      ]
+        .map(historyTimestampMs)
+        .filter((value): value is number => value != null && value <= nowMs + MAX_FUTURE_SKEW_MS);
+      const lastActivityMs = activityCandidates.length > 0
+        ? Math.min(Math.max(...activityCandidates), nowMs)
+        : null;
+      const messagesBefore = out.length;
 
       const items = pickLoose(conversation, "messages");
-      if (!Array.isArray(items)) continue;
-      for (const rawItem of items) {
+      for (const rawItem of Array.isArray(items) ? items : []) {
         try {
           const item = asRecord(rawItem);
           if (!item) continue;
@@ -1557,9 +1579,13 @@ export function parseHistorySyncEvent(event: Record<string, unknown>, nowMs = Da
           // Uma mensagem malformada não derruba o lote.
         }
       }
+      // Conversas sem mensagens só entram na lista quando trazem metadado de atividade.
+      if (lastActivityMs != null || out.length > messagesBefore) {
+        parsedConversations.push({ chatJid, altChatJid, isGroup, name: conversationName, lastActivityMs });
+      }
     } catch {
       // Uma conversa malformada não derruba o lote.
     }
   }
-  return { syncType, messages: out, lidToPhone, pushNames };
+  return { syncType, messages: out, conversations: parsedConversations, lidToPhone, pushNames };
 }

@@ -594,7 +594,13 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
       if (denied) return denied;
       try {
         const messages = await store.listMessages(userId, chat_id, limit ?? 20, transcribe_audio !== false);
-        return textResult({ chat_id, messages, ...(await retentionMeta()) });
+        const recentGap = await store.recentHistoryGap(userId, chat_id);
+        return textResult({
+          chat_id,
+          messages,
+          ...(recentGap.suspected ? { recent_gap_suspected: true, note: recentGap.note } : {}),
+          ...(await retentionMeta()),
+        });
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : "Não foi possível ler.");
       }
@@ -1082,8 +1088,20 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
             return errorResult("Chat bloqueado ou inexistente.");
           case "disconnected":
             return textResult({ chat_id, synced: false, status: "disconnected", note: "O WhatsApp não está conectado. Peça ao usuário para reconectar o WhatsApp no painel do Zapiro.", ...meta });
-          case "no_anchor":
-            return textResult({ chat_id, synced: false, status: "no_anchor", imported_count: 0, messages: [], note: "Ainda não há uma mensagem de referência desta conversa para pedir o histórico: isso acontece quando o Zapiro ainda não conhece nenhuma mensagem dessa conversa desde que ela está liberada (por exemplo, uma conversa liberada sem nenhuma mensagem recebida depois da atualização, ou uma conversa que foi bloqueada). A referência das conversas liberadas é mantida mesmo depois que as mensagens saem da memória temporária. É preciso que chegue pelo menos uma mensagem nova nessa conversa (ou reconectar o WhatsApp lendo o QR code) antes de sincronizar.", ...meta });
+          case "no_anchor": {
+            const recentGap = await store.recentHistoryGap(userId, chat_id);
+            const baseNote = "Ainda não há uma mensagem de referência desta conversa para pedir o histórico: isso acontece quando o Zapiro ainda não conhece nenhuma mensagem dessa conversa desde que ela está liberada (por exemplo, uma conversa liberada sem nenhuma mensagem recebida depois da atualização, ou uma conversa que foi bloqueada). A referência das conversas liberadas é mantida mesmo depois que as mensagens saem da memória temporária. É preciso que chegue pelo menos uma mensagem nova nessa conversa (ou reconectar o WhatsApp lendo o QR code) antes de sincronizar.";
+            return textResult({
+              chat_id,
+              synced: false,
+              status: "no_anchor",
+              imported_count: 0,
+              messages: [],
+              note: recentGap.suspected && recentGap.note ? `${baseNote} ${recentGap.note}` : baseNote,
+              ...(recentGap.suspected ? { recent_gap_suspected: true } : {}),
+              ...meta,
+            });
+          }
           case "request_failed":
             return textResult({ chat_id, synced: false, status: "request_failed", imported_count: 0, messages: [], note: "Não foi possível pedir o histórico ao celular agora. Tente novamente em instantes.", ...meta });
           case "pending":
@@ -1096,6 +1114,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
               ttl_minutes: 60,
               note: result.note ?? "O pedido foi enviado, mas o celular não respondeu em 10 segundos. Se as mensagens chegarem logo depois, elas aparecem em get_messages.",
               ...(result.gapDetected ? { gap_detected: true } : {}),
+              ...(result.recentGapSuspected ? { recent_gap_suspected: true } : {}),
               ...meta,
             });
           default:
@@ -1109,6 +1128,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
               ttl_minutes: 60,
               note: result.note ?? "Mensagens além da retenção do usuário ficam só em memória temporária por 1 hora. Para ir mais para trás, chame sync_chat_history de novo.",
               ...(result.gapDetected ? { gap_detected: true } : {}),
+              ...(result.recentGapSuspected ? { recent_gap_suspected: true } : {}),
               ...meta,
             });
         }

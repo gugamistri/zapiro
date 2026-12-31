@@ -168,7 +168,8 @@ describe("âncora técnica em RAM", () => {
     await ctx.store.ingestHistorySyncEvent(user.id, sync([
       { ID: GROUP, name: "Família", messages: [hmsg("g-old", GROUP, { hoursAgo: 80, text: "grupo secreto", participant: BOB })] },
     ]));
-    expect(await cachedIds(user.id, GROUP)).toEqual([]);
+    // A mensagem mais nova além da retenção fica 1h no cache para ser alcançável pela âncora.
+    expect(await cachedIds(user.id, GROUP)).toEqual(["g-old"]);
     expect(await ctx.cache.getAnchor(user.id, ctx.store.jidHash(GROUP))).toMatchObject({ waId: "g-old" });
     expect(anchorDump()).not.toContain("secreto");
 
