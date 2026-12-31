@@ -1572,6 +1572,16 @@ export class Store {
       const alt = altOf(chatJid, list);
       await this.rememberAnchor(userId, user, chatJid, anchor, alt);
       if (alt) await this.rememberAnchor(userId, user, alt, anchor, chatJid);
+      // Lote de reconexão/pareamento além da retenção: a mensagem mais nova vira a âncora,
+      // mas o conteúdo seria descartado e sync_chat_history (que busca anteriores à âncora)
+      // nunca a alcançaria. Guarda só essa mensagem por 1h no cache, sem criar conversa.
+      if (!isOnDemandBatch && newest.sentAt.getTime() < oldestAllowedMs) {
+        try {
+          await this.storeReconnectOlderNewest(userId, user, chatJid, alt, newest, nowMs);
+        } catch {
+          // Cache auxiliar: uma falha não interrompe a ingestão do lote.
+        }
+      }
     }
 
     const requests = this.activeOnDemandRequests(userId, nowMs);
@@ -2005,6 +2015,55 @@ export class Store {
         resolve(true);
       });
     });
+  }
+
+  /**
+   * Mensagem mais nova (e ancorável) de um lote de reconexão/pareamento além da retenção:
+   * guarda só ela, criptografada, por 1h, se for estritamente mais nova que o cache vivo
+   * da conversa e do alias e se a conversa/alias existentes forem legíveis. Nunca cria
+   * conversa nem marca onDemandChats (o cap extra vale só para esta gravação).
+   */
+  private async storeReconnectOlderNewest(
+    userId: string,
+    user: UserRow,
+    chatJid: string,
+    altChatJid: string | null,
+    message: ParsedMessage,
+    nowMs: number,
+  ): Promise<boolean> {
+    const related = this.relatedChatJids(userId, chatJid, altChatJid);
+    if (related.some((jid) => this.wasErased(userId, jid, null, message.waId, nowMs))) return false;
+    for (const jid of related) {
+      const chat = await this.getChat(userId, jid);
+      if (!chat) continue;
+      if (!canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
+        return false;
+      }
+    }
+    const sentAtMs = message.sentAt.getTime();
+    for (const jid of related) {
+      const chatHash = this.jidHash(jid);
+      const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(userId, chatHash));
+      if (entries.length > 0 && entries[0]!.sentAtMs >= sentAtMs) return false;
+    }
+    const expiresAtMs = nowMs + ON_DEMAND_OLDER_TTL_MS;
+    const payload = this.buildPayload(
+      message,
+      message.chatJid,
+      message.sentAt.toISOString(),
+      new Date(expiresAtMs).toISOString(),
+    );
+    return this.messages.put(
+      {
+        userId,
+        chatHash: this.jidHash(message.chatJid),
+        waId: message.waId,
+        payload: encryptText(this.key, JSON.stringify(payload)),
+        sentAtMs,
+        expiresAtMs,
+      },
+      this.config.messageCachePerChatCap + ON_DEMAND_EXTRA_CAP,
+    );
   }
 
   /**

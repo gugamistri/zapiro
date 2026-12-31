@@ -203,7 +203,8 @@ describe("HistorySync: metadados de conversa e last_message_at", () => {
       sync([{ ID: LIA, messages: [hmsg("old", LIA, { ts: oldTs })] }]),
     );
     expect(result.skippedOld).toBe(1);
-    expect(await cachedIds(user.id, LIA)).toEqual([]);
+    // A mensagem mais nova do lote vira âncora; o conteúdo dela fica 1h no cache para ser alcançável.
+    expect(await cachedIds(user.id, LIA)).toEqual(["old"]);
     const chat = await ctx.store.getChat(user.id, LIA);
     expect(new Date(chat!.last_message_at as string).getTime()).toBe(oldTs * 1000);
   });
@@ -361,5 +362,123 @@ describe("lacuna recente entre last_message_at e a mensagem mais nova", () => {
     expect(synced).toMatchObject({ synced: true, status: "synced" });
     expect(synced.recent_gap_suspected).toBeUndefined();
     expect(String(synced.note)).not.toMatch(/provavelmente não chegaram/);
+  });
+});
+
+
+describe("HistorySync de reconexão: mensagem mais nova além da retenção", () => {
+  it("guarda só a mensagem mais nova do lote, com expiração ~1h, e ela aparece em listMessages", async () => {
+    const user = await seedConnected("reconnect-old@example.com");
+    await ctx.store.upsertChat(user.id, { jid: LIA, isGroup: false, name: "Lia" });
+    const now = Date.now();
+    const result = await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, messages: [
+        hmsg("old-older", LIA, { ts: secsAgo(96, now), content: { conversation: "antiga demais" } }),
+        hmsg("old-newest", LIA, { ts: secsAgo(72, now), content: { conversation: "mais nova antiga" } }),
+      ] }]),
+      now,
+    );
+    expect(result.skippedOld).toBe(2);
+    expect(await cachedIds(user.id, LIA)).toEqual(["old-newest"]);
+    const entry = await ctx.cache.get(user.id, ctx.store.jidHash(LIA), "old-newest");
+    expect(entry).not.toBeNull();
+    expect(entry!.expiresAtMs).toBeGreaterThanOrEqual(now + HOUR);
+    expect(entry!.expiresAtMs).toBeLessThanOrEqual(now + HOUR + 5000);
+    expect(entry!.payload).not.toContain("mais nova antiga");
+    expect(await ctx.cache.get(user.id, ctx.store.jidHash(LIA), "old-older")).toBeNull();
+    const listed = await ctx.store.listMessages(user.id, LIA, 10, false);
+    expect(listed.map((m) => m.id)).toEqual(["old-newest"]);
+    expect(listed[0]?.text).toBe("mais nova antiga");
+  });
+
+  it("não guarda a mensagem antiga se o cache já tem uma mensagem mais nova", async () => {
+    const user = await seedConnected("reconnect-newer@example.com");
+    const now = Date.now();
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, messages: [hmsg("recent", LIA, { ts: secsAgo(1, now) })] }]),
+      now,
+    );
+    expect(await cachedIds(user.id, LIA)).toEqual(["recent"]);
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, messages: [hmsg("old", LIA, { ts: secsAgo(72, now) })] }]),
+      now,
+    );
+    expect(await cachedIds(user.id, LIA)).toEqual(["recent"]);
+  });
+
+  it("conversa bloqueada não guarda", async () => {
+    const user = await seedConnected("reconnect-blocked@example.com");
+    await ctx.store.upsertChat(user.id, { jid: BOB, isGroup: false });
+    await ctx.store.setChatPermission(user.id, BOB, "blocked");
+    const now = Date.now();
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: BOB, messages: [hmsg("bob-old", BOB, { ts: secsAgo(72, now) })] }]),
+      now,
+    );
+    expect(await cachedIds(user.id, BOB)).toEqual([]);
+  });
+
+  it("alias @lid conhecido bloqueado também impede guardar", async () => {
+    const user = await seedConnected("reconnect-alias-blocked@example.com");
+    const lid = "998877665544@lid";
+    await ctx.store.upsertChat(user.id, { jid: LIA, isGroup: false });
+    await ctx.store.upsertChat(user.id, { jid: lid, isGroup: false });
+    await ctx.store.setChatPermission(user.id, lid, "blocked");
+    const now = Date.now();
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, lidJID: lid, messages: [hmsg("lid-old", LIA, { ts: secsAgo(72, now) })] }]),
+      now,
+    );
+    expect(await cachedIds(user.id, LIA)).toEqual([]);
+    expect(await cachedIds(user.id, lid)).toEqual([]);
+  });
+
+  it("lote ON_DEMAND não guarda a mensagem antiga pela regra de reconexão", async () => {
+    const user = await seedConnected("reconnect-on-demand@example.com");
+    await ctx.store.upsertChat(user.id, { jid: LIA, isGroup: false });
+    const now = Date.now();
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, messages: [hmsg("od-old", LIA, { ts: secsAgo(72, now) })] }], "ON_DEMAND"),
+      now,
+    );
+    expect(await cachedIds(user.id, LIA)).toEqual([]);
+  });
+
+  it("mensagem antiga apagada pelo usuário não volta em lote de reconexão", async () => {
+    const user = await seedConnected("reconnect-erased@example.com");
+    await ctx.store.upsertChat(user.id, { jid: LIA, isGroup: false });
+    const now = Date.now();
+    const batch = sync([{ ID: LIA, messages: [hmsg("erased-old", LIA, { ts: secsAgo(72, now) })] }]);
+    await ctx.store.ingestHistorySyncEvent(user.id, batch, now);
+    expect(await cachedIds(user.id, LIA)).toEqual(["erased-old"]);
+    await ctx.store.clearMessageCache(user.id);
+    expect(await cachedIds(user.id, LIA)).toEqual([]);
+    await ctx.store.ingestHistorySyncEvent(user.id, batch, now);
+    expect(await cachedIds(user.id, LIA)).toEqual([]);
+  });
+
+  it("mensagem dentro da retenção continua pelo caminho normal", async () => {
+    const user = await seedConnected("reconnect-inside@example.com");
+    const now = Date.now();
+    const ts = secsAgo(2, now);
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, messages: [hmsg("inside", LIA, { ts, content: { conversation: "recente" } })] }]),
+      now,
+    );
+    expect(await cachedIds(user.id, LIA)).toEqual(["inside"]);
+    const entry = await ctx.cache.get(user.id, ctx.store.jidHash(LIA), "inside");
+    expect(entry).not.toBeNull();
+    expect(entry!.expiresAtMs).toBe(ts * 1000 + 24 * HOUR);
+    expect(entry!.expiresAtMs).toBeGreaterThan(now + 20 * HOUR);
+    const listed = await ctx.store.listMessages(user.id, LIA, 10, false);
+    expect(listed.map((m) => m.id)).toEqual(["inside"]);
+    expect(listed[0]?.text).toBe("recente");
   });
 });
