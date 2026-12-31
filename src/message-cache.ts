@@ -41,6 +41,8 @@ export interface MessageCache {
   /** Grava a âncora se não houver outra mais recente. */
   putAnchor(userId: string, chatHash: string, anchor: TechnicalAnchor, expiresAtMs: number): Promise<void>;
   getAnchor(userId: string, chatHash: string): Promise<TechnicalAnchor | null>;
+  /** Remove a âncora; com waId, só remove se a âncora atual apontar para esse waId. */
+  deleteAnchor(userId: string, chatHash: string, waId?: string): Promise<void>;
   /** Grava se ainda não existir (dedupe por waId na conversa). Retorna true se gravou. */
   put(entry: CacheWrite, perChatCap: number): Promise<boolean>;
   /** Substitui o payload de uma entrada existente, preservando sentAtMs e a expiração restante. */
@@ -132,6 +134,14 @@ export class MemoryMessageCache implements MessageCache {
       return null;
     }
     return { ...record.anchor };
+  }
+
+  async deleteAnchor(userId: string, chatHash: string, waId?: string): Promise<void> {
+    const key = anchorKey(userId, chatHash);
+    const record = this.anchors.get(key);
+    if (!record) return;
+    if (waId !== undefined && record.anchor.waId !== waId) return;
+    this.anchors.delete(key);
   }
 
   private alive(record: MemoryRecord, nowMs = this.now()): boolean {
@@ -290,6 +300,16 @@ export class RedisMessageCache implements MessageCache {
 
   async getAnchor(userId: string, chatHash: string): Promise<TechnicalAnchor | null> {
     return parseAnchor(await this.client.get(anchorKey(userId, chatHash)));
+  }
+
+  async deleteAnchor(userId: string, chatHash: string, waId?: string): Promise<void> {
+    const key = anchorKey(userId, chatHash);
+    if (waId !== undefined) {
+      const existing = parseAnchor(await this.client.get(key));
+      if (!existing || existing.waId !== waId) return;
+    }
+    await this.client.del(key);
+    await this.client.sRem(anchorIndexKey(userId), key);
   }
 
   private async dropFromIndexes(userId: string, chatHash: string, waIds: string[]): Promise<void> {

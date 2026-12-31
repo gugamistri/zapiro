@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS chats (
   is_group BOOLEAN NOT NULL,
   permission TEXT NOT NULL DEFAULT 'read',
   last_message_at TIMESTAMPTZ,
+  -- Referência técnica cifrada para pedir histórico sob demanda (id, direção e horário; nunca conteúdo).
+  sync_anchor_enc TEXT,
   PRIMARY KEY (user_id, jid_hash)
 );
 
@@ -44,7 +46,8 @@ CREATE TABLE IF NOT EXISTS chats (
 CREATE INDEX IF NOT EXISTS chats_user_group_recent_idx ON chats (user_id, is_group, last_message_at DESC NULLS LAST);
 CREATE INDEX IF NOT EXISTS chats_user_recent_idx ON chats (user_id, last_message_at DESC NULLS LAST);
 
--- Mensagens NÃO ficam no Postgres: vivem só no cache efêmero em memória (Redis), ver src/message-cache.ts.
+-- O conteúdo das mensagens NÃO fica no Postgres: vive só no cache efêmero em memória (Redis), ver src/message-cache.ts.
+-- No Postgres fica apenas a referência técnica cifrada da âncora de sincronização (chats.sync_anchor_enc).
 
 CREATE TABLE IF NOT EXISTS send_log (
   id TEXT PRIMARY KEY,

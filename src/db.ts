@@ -56,7 +56,8 @@ export interface MigrateOptions {
  * - troca `wa_accounts.phone`/`jid` por `phone_hash` + `phone_enc`;
  * - troca `chats.jid` por `jid_hash` + `jid_enc` (preservando permissões);
  * - troca `send_log.chat_jid` por `jid_hash`;
- * - adiciona `users.retention_hours` (1, 6 ou 24; padrão 24).
+ * - adiciona `users.retention_hours` (1, 6 ou 24; padrão 24);
+ * - adiciona `chats.sync_anchor_enc` (referência técnica cifrada para pedir histórico; nunca conteúdo).
  */
 export async function migrate(db: Db, options: MigrateOptions = {}): Promise<void> {
   await db.exec(schemaSql());
@@ -75,6 +76,9 @@ export async function migrate(db: Db, options: MigrateOptions = {}): Promise<voi
   await db.exec("DROP TABLE IF EXISTS messages");
   await db.exec("ALTER TABLE chats DROP COLUMN IF EXISTS preview_enc");
   await db.exec("ALTER TABLE chats DROP COLUMN IF EXISTS message_count");
+  // Referência técnica cifrada para pedir histórico (id, direção e horário; nunca conteúdo).
+  // Aditiva e idempotente; instalações existentes começam sem âncora persistida.
+  await db.exec("ALTER TABLE chats ADD COLUMN IF NOT EXISTS sync_anchor_enc TEXT");
 
   // Retenção em horas (1, 6, 24). Valores antigos em dias viram o teto de 24h.
   await db.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS retention_hours INTEGER NOT NULL DEFAULT 24");

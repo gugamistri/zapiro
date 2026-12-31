@@ -431,11 +431,11 @@ function noticeMessage(code?: string): { kind: "ok" | "warn" | "info"; text: str
     case "sync_history_disconnected":
       return { kind: "warn", text: "O WhatsApp não está conectado. Conecte o WhatsApp para sincronizar o histórico." };
     case "sync_history_no_anchor":
-      return { kind: "info", text: "Ainda não há conversas liberadas com uma mensagem de referência para sincronizar. Quando chegar uma mensagem nova, tente de novo." };
+      return { kind: "info", text: "Ainda não há conversas liberadas com uma mensagem de referência para sincronizar. A referência técnica das conversas liberadas é mantida mesmo depois que as mensagens saem da memória temporária; ela só falta quando nunca houve mensagem conhecida nessa conversa desde que foi liberada ou quando a conversa foi bloqueada. Quando chegar uma mensagem nova, tente de novo." };
     case "sync_history_failed":
       return { kind: "warn", text: "Não foi possível pedir a sincronização agora. Tente novamente em instantes." };
     case "cache_cleared":
-      return { kind: "ok", text: "Cache de mensagens apagado agora. Sua conexão e suas permissões foram mantidas." };
+      return { kind: "ok", text: "Conteúdo das mensagens em cache apagado agora. A referência técnica criptografada das conversas liberadas permanece, e sua conexão e suas permissões foram mantidas." };
     case "agent_revoked":
       return { kind: "ok", text: "Acesso do agente revogado imediatamente. Ele não pode mais consultar seu WhatsApp." };
     case "retention_updated":
@@ -1091,7 +1091,7 @@ function renderPrivacyTab(input: {
         </form>
         <div class="sync-history-info" data-sync-history-tooltip>
           <button type="button" class="sync-history-info-trigger" data-sync-history-tooltip-trigger aria-label="Entenda como funciona a sincronização de histórico" aria-expanded="false" aria-controls="sync-history-tooltip" aria-describedby="sync-history-tooltip">${ICONS.info}</button>
-          <div class="conn-popover sync-history-tooltip" id="sync-history-tooltip" role="tooltip" data-sync-history-tooltip-panel hidden>Pede ao seu celular as mensagens recentes das conversas liberadas, por exemplo logo depois de liberar uma conversa ou grupo. Usa apenas uma referência técnica (identificador e horário, sem conteúdo) guardada em memória. Nada é gravado em disco e vale o seu prazo de retenção.</div>
+          <div class="conn-popover sync-history-tooltip" id="sync-history-tooltip" role="tooltip" data-sync-history-tooltip-panel hidden>Pede ao seu celular as mensagens recentes das conversas liberadas, por exemplo logo depois de liberar uma conversa ou grupo. A referência técnica (identificador, direção e horário, sem conteúdo) da mensagem mais recente de cada conversa liberada fica guardada criptografada no banco para permitir buscar o histórico mesmo depois que as mensagens saem da memória temporária. Conversas bloqueadas não guardam essa referência. O conteúdo continua só na memória temporária, dentro do seu prazo de retenção.</div>
         </div>
       </div>
     </section>
@@ -1104,7 +1104,7 @@ function renderPrivacyTab(input: {
         </div>
       </div>
       <div class="danger-actions">
-        <form method="post" action="/settings/cache/clear" data-confirm-title="Limpar apenas o cache de mensagens?" data-confirm-body="Remove as mensagens em cache. A conexão e as permissões continuam." data-confirm-label="Limpar cache agora">
+        <form method="post" action="/settings/cache/clear" data-confirm-title="Limpar apenas o cache de mensagens?" data-confirm-body="Apaga o conteúdo das mensagens em cache. A referência técnica criptografada das conversas liberadas (identificador, direção e horário, sem conteúdo) permanece no banco para permitir buscar o histórico; a conexão e as permissões continuam." data-confirm-label="Limpar cache agora">
           <button class="btn btn-secondary" type="submit">${ICONS.trash} Limpar cache de mensagens</button>
         </form>
         <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio." data-confirm-label="Sim, desconectar e apagar tudo">

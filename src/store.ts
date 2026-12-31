@@ -418,6 +418,158 @@ export class Store {
     return this.config.messageEncryptionKey;
   }
 
+  private parsePersistedAnchor(blob: string | null | undefined): TechnicalAnchor | null {
+    if (!blob) return null;
+    try {
+      const raw = JSON.parse(decryptText(this.key, blob)) as Record<string, unknown>;
+      if (typeof raw.id !== "string" || !raw.id) return null;
+      if (typeof raw.fromMe !== "boolean") return null;
+      if (typeof raw.ts !== "number" || !Number.isFinite(raw.ts)) return null;
+      return { waId: raw.id, fromMe: raw.fromMe, sentAtMs: raw.ts };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Lê a referência técnica persistida (id, direção e horário; nunca conteúdo). Falha ou blob inválido = null. */
+  private async readPersistedAnchor(userId: string, chatHash: string): Promise<TechnicalAnchor | null> {
+    try {
+      const result = await this.db.query<{ sync_anchor_enc: string | null }>(
+        "SELECT sync_anchor_enc FROM chats WHERE user_id = $1 AND jid_hash = $2",
+        [userId, chatHash],
+      );
+      return this.parsePersistedAnchor(result.rows[0]?.sync_anchor_enc ?? null);
+    } catch {
+      return null;
+    }
+  }
+
+  /** JIDs relacionados da mesma conversa 1:1: o próprio, o alias do evento e o par conhecido em memória. */
+  private relatedChatJids(userId: string, chatJid: string, altChatJid?: string | null): string[] {
+    const out: string[] = [];
+    const add = (jid: string | null | undefined): void => {
+      if (!jid) return;
+      const normalized = normalizeChatJid(jid);
+      if (!normalized || out.includes(normalized)) return;
+      out.push(normalized);
+    };
+    add(chatJid);
+    add(altChatJid);
+    for (let i = 0; i < out.length; i += 1) {
+      add(this.identity.aliasOf(userId, out[i]));
+    }
+    return out;
+  }
+
+  private actionChatHashesForUser(
+    userId: string,
+    chatJid: string,
+    altChatJid: string | null | undefined,
+  ): string[] {
+    return Array.from(new Set(this.relatedChatJids(userId, chatJid, altChatJid).map((jid) => this.jidHash(jid))));
+  }
+
+  /**
+   * Grava a referência persistida de forma atômica: trava a linha da conversa e as linhas
+   * dos aliases conhecidos, relê o modo do usuário e as permissões sob o lock, e só grava
+   * se a conversa (e qualquer alias conhecido) continuar legível e se a nova referência for
+   * estritamente mais recente que a gravada (blob ilegível é sobrescrito). Se um alias
+   * conhecido estiver bloqueado, não grava e limpa a referência das duas linhas.
+   * Nunca cria linha de conversa só para guardar âncora.
+   */
+  private async writePersistedAnchor(
+    userId: string,
+    chatJid: string,
+    anchor: TechnicalAnchor,
+    altChatJid?: string | null,
+  ): Promise<void> {
+    try {
+      const related = this.relatedChatJids(userId, chatJid, altChatJid);
+      if (related.length === 0) return;
+      const hashes = related.map((jid) => this.jidHash(jid)).sort();
+      const placeholders = hashes.map((_, i) => `$${i + 2}`).join(", ");
+      const chatHash = this.jidHash(normalizeChatJid(chatJid));
+      await this.db.transaction(async (tx) => {
+        const userResult = await tx.query<{ permission_mode: PermissionMode }>(
+          "SELECT permission_mode FROM users WHERE id = $1 FOR SHARE",
+          [userId],
+        );
+        const mode = userResult.rows[0]?.permission_mode;
+        if (!mode) return;
+        const rows = await tx.query<{
+          jid_hash: string;
+          is_group: boolean;
+          permission: ChatPermission;
+          sync_anchor_enc: string | null;
+        }>(
+          `SELECT jid_hash, is_group, permission, sync_anchor_enc
+           FROM chats WHERE user_id = $1 AND jid_hash IN (${placeholders})
+           ORDER BY jid_hash FOR UPDATE`,
+          [userId, ...hashes],
+        );
+        let unreadable = false;
+        for (const row of rows.rows) {
+          // canRead decide só por modo e permissão; o JID não é necessário aqui.
+          if (!canRead(mode, { jid: "", isGroup: row.is_group, permission: row.permission })) {
+            unreadable = true;
+            break;
+          }
+        }
+        if (unreadable) {
+          if (rows.rows.length > 0) {
+            const rowHashes = rows.rows.map((row) => row.jid_hash);
+            const rowPlaceholders = rowHashes.map((_, i) => `$${i + 2}`).join(", ");
+            await tx.query(
+              `UPDATE chats SET sync_anchor_enc = NULL WHERE user_id = $1 AND jid_hash IN (${rowPlaceholders})`,
+              [userId, ...rowHashes],
+            );
+          }
+          return;
+        }
+        const primary = rows.rows.find((row) => row.jid_hash === chatHash);
+        if (!primary) return;
+        const existing = this.parsePersistedAnchor(primary.sync_anchor_enc);
+        if (existing && existing.sentAtMs >= anchor.sentAtMs) return;
+        const encrypted = encryptText(
+          this.key,
+          JSON.stringify({ id: anchor.waId, fromMe: anchor.fromMe, ts: anchor.sentAtMs }),
+        );
+        const readableSql = mode === "allowlist" ? "permission IN ('read', 'reply')" : "permission <> 'blocked'";
+        await tx.query(
+          `UPDATE chats SET sync_anchor_enc = $3
+           WHERE user_id = $1 AND jid_hash = $2 AND ${readableSql}
+             AND sync_anchor_enc IS NOT DISTINCT FROM $4`,
+          [userId, chatHash, encrypted, primary.sync_anchor_enc],
+        );
+      });
+    } catch {
+      // Referência é auxiliar: uma falha nunca interrompe a ingestão.
+    }
+  }
+
+  private async clearPersistedAnchorIfMatches(userId: string, chatHash: string, waId: string): Promise<boolean> {
+    try {
+      return await this.db.transaction(async (tx) => {
+        const result = await tx.query<{ sync_anchor_enc: string | null }>(
+          "SELECT sync_anchor_enc FROM chats WHERE user_id = $1 AND jid_hash = $2 FOR UPDATE",
+          [userId, chatHash],
+        );
+        const row = result.rows[0];
+        if (!row) return false;
+        const persisted = this.parsePersistedAnchor(row.sync_anchor_enc);
+        if (!persisted || persisted.waId !== waId) return false;
+        await tx.query(
+          "UPDATE chats SET sync_anchor_enc = NULL WHERE user_id = $1 AND jid_hash = $2 AND sync_anchor_enc IS NOT DISTINCT FROM $3",
+          [userId, chatHash, row.sync_anchor_enc],
+        );
+        return true;
+      });
+    } catch {
+      // Referência é auxiliar: uma falha nunca interrompe a ingestão.
+      return false;
+    }
+  }
+
   /** HMAC-SHA256 com chave do JID: chave de busca no Postgres, sem telefone em texto claro. */
   jidHash(jid: string): string {
     return keyedHash(this.key, "jid", jid);
@@ -600,11 +752,36 @@ export class Store {
   }
 
   async setChatPermission(userId: string, jid: string, permission: ChatPermission): Promise<boolean> {
-    const result = await this.db.query<{ jid_hash: string }>(
-      "UPDATE chats SET permission = $3 WHERE user_id = $1 AND jid_hash = $2 RETURNING jid_hash",
-      [userId, this.jidHash(jid), permission],
-    );
-    return result.rows.length > 0;
+    const normalizedJid = normalizeChatJid(jid);
+    const aliasHashes = this.relatedChatJids(userId, jid)
+      .filter((candidate) => candidate !== normalizedJid)
+      .map((candidate) => this.jidHash(candidate));
+    return this.db.transaction(async (tx) => {
+      const userResult = await tx.query<{ permission_mode: PermissionMode }>(
+        "SELECT permission_mode FROM users WHERE id = $1 FOR SHARE",
+        [userId],
+      );
+      const mode: PermissionMode = userResult.rows[0]?.permission_mode ?? "except_blocked";
+      const readableSql = mode === "allowlist" ? "$3 IN ('read', 'reply')" : "$3 <> 'blocked'";
+      const result = await tx.query<{ jid_hash: string; is_group: boolean }>(
+        `UPDATE chats SET permission = $3,
+           sync_anchor_enc = CASE WHEN ${readableSql} THEN sync_anchor_enc ELSE NULL END
+         WHERE user_id = $1 AND jid_hash = $2 RETURNING jid_hash, is_group`,
+        [userId, this.jidHash(jid), permission],
+      );
+      const row = result.rows[0];
+      if (!row) return false;
+      const readable = canRead(mode, { jid, isGroup: row.is_group, permission });
+      if (!readable && aliasHashes.length > 0) {
+        // Bloquear um identificador (@lid ou telefone) também apaga a referência do par conhecido.
+        const placeholders = aliasHashes.map((_, i) => `$${i + 2}`).join(", ");
+        await tx.query(
+          `UPDATE chats SET sync_anchor_enc = NULL WHERE user_id = $1 AND jid_hash IN (${placeholders})`,
+          [userId, ...aliasHashes],
+        );
+      }
+      return true;
+    });
   }
 
   async setBulkChatPermission(userId: string, jids: string[], permission: ChatPermission): Promise<number> {
@@ -632,14 +809,25 @@ export class Store {
         ? "AND is_group = FALSE"
         : "";
     const result = await this.db.query<{ jid_hash: string }>(
-      `UPDATE chats SET permission = $2 WHERE user_id = $1 ${scopeClause} RETURNING jid_hash`,
+      `UPDATE chats SET permission = $2,
+         sync_anchor_enc = CASE WHEN $2 = 'blocked' THEN NULL ELSE sync_anchor_enc END
+       WHERE user_id = $1 ${scopeClause} RETURNING jid_hash`,
       [userId, permission],
     );
     return result.rows.length;
   }
 
   async setPermissionMode(userId: string, mode: PermissionMode): Promise<void> {
-    await this.db.query("UPDATE users SET permission_mode = $2 WHERE id = $1", [userId, mode]);
+    await this.db.transaction(async (tx) => {
+      await tx.query("UPDATE users SET permission_mode = $2 WHERE id = $1", [userId, mode]);
+      // Referências persistidas só existem para conversas legíveis no modo atual;
+      // a troca de modo e a limpeza acontecem na mesma transação.
+      const clearSql = mode === "allowlist" ? "permission NOT IN ('read', 'reply')" : "permission = 'blocked'";
+      await tx.query(
+        `UPDATE chats SET sync_anchor_enc = NULL WHERE user_id = $1 AND ${clearSql}`,
+        [userId],
+      );
+    });
   }
 
   /** Retenção do cache efêmero em horas (1, 6 ou 24). Reduzir recalcula e apaga o excedente na hora. */
@@ -1030,13 +1218,24 @@ export class Store {
   ): Promise<void> {
     if (!targetId) return;
     const altChatJid = parsed.altChatJid ?? null;
+    const chatHashes = this.actionChatHashesForUser(userId, parsed.chatJid, altChatJid);
+    // Se a referência persistida ou a âncora técnica apontava para a mensagem revogada,
+    // deixa de usá-la (mesmo que o cache já tenha expirado), para não ancorar numa mensagem apagada.
+    for (const chatHash of chatHashes) {
+      await this.clearPersistedAnchorIfMatches(userId, chatHash, targetId);
+      try {
+        await this.messages.deleteAnchor(userId, chatHash, targetId);
+      } catch {
+        // Âncora é auxiliar: uma falha nunca interrompe a revogação.
+      }
+    }
     // Em conversas 1:1 o bloqueio pode estar no telefone ou no @lid da mesma pessoa.
     if (await this.isBlockedChat(userId, user, parsed.chatJid) || await this.isBlockedChat(userId, user, altChatJid)) {
       return;
     }
     const nowMs = Date.now();
     if (this.wasErased(userId, parsed.chatJid, altChatJid, targetId, nowMs)) return;
-    for (const chatHash of this.actionChatHashes(parsed.chatJid, altChatJid)) {
+    for (const chatHash of chatHashes) {
       const entry = await this.messages.get(userId, chatHash, targetId);
       if (!entry) continue;
       const decoded = this.decode(entry);
@@ -1166,6 +1365,10 @@ export class Store {
   async ingestParsed(userId: string, parsed: ParsedMessage): Promise<void> {
     // Status/listas de transmissão/canais não são conversas: nada é gravado (nem âncora).
     if (isBroadcastJid(parsed.chatJid)) return;
+    // Aprende o par @lid <-> telefone trazido pelo evento antes de qualquer checagem de alias.
+    if (!parsed.isGroup && parsed.altChatJid) {
+      this.identity.rememberPair(userId, parsed.chatJid, parsed.altChatJid);
+    }
     // Ações (edição/revogação/voto) são tratadas antes de upsertChat/rememberAnchor:
     // não criam conversa, não viram âncora e não atualizam preview/last_message_at.
     if (parsed.revokeTargetId) {
@@ -1218,15 +1421,20 @@ export class Store {
       }
     }
     const existingDecodedForAnchor = existingEntry ? this.decode(existingEntry) : null;
-    if (!parsed.undecryptable && existingDecodedForAnchor?.text !== "[mensagem apagada]") {
-      // Âncora técnica (ID + direção + horário, sem conteúdo) mesmo para conversas bloqueadas,
-      // para permitir sincronizar o histórico na hora em que a conversa for liberada.
+    const parsedIsPlaceholder = parsed.text === "[mensagem apagada]"
+      || parsed.text.startsWith("[mensagem não descriptografada");
+    if (!parsed.undecryptable && !parsedIsPlaceholder && existingDecodedForAnchor?.text !== "[mensagem apagada]") {
+      // Âncora técnica (ID + direção + horário, sem conteúdo) também em memória temporária
+      // para conversas bloqueadas, para permitir sincronizar o histórico na hora em que a
+      // conversa for liberada. A referência persistida no banco só vale para conversas liberadas.
       // Undecryptable e mensagem apagada não viram âncora.
-      await this.rememberAnchor(userId, user, parsed.chatJid, {
-        waId: parsed.waId,
-        fromMe: parsed.fromMe,
-        sentAtMs: parsed.sentAt.getTime(),
-      });
+      await this.rememberAnchor(
+        userId,
+        user,
+        parsed.chatJid,
+        { waId: parsed.waId, fromMe: parsed.fromMe, sentAtMs: parsed.sentAt.getTime() },
+        altChatJid,
+      );
     }
     // Mensagens de conversas bloqueadas não entram no cache (economia de memória temporária e privacidade).
     const chat = await this.getChat(userId, parsed.chatJid);
@@ -1292,9 +1500,13 @@ export class Store {
    * Só entram mensagens dentro da retenção configurada pelo usuário (1h, 6h ou no máximo 24h),
    * com expiração = envio + retenção (uma mensagem de 20h atrás expira em 4h, não ganha 24h novas).
    * As mesmas regras de privacidade da ingestão ao vivo valem aqui (ingestParsed): conversas
-   * bloqueadas ou não liberadas são registradas, mas suas mensagens não entram no cache.
+   * bloqueadas ou não liberadas são registradas, mas suas mensagens não entram no cache e não
+   * guardam a referência persistida (que só vale para conversas liberadas).
+   * Lotes sem nenhuma mensagem ancorável (undecryptable, "[mensagem apagada]" ou
+   * "[mensagem não descriptografada...") não persistem âncora.
    * O conteúdo das mensagens vai apenas para o cache efêmero em memória, criptografado; no banco
-   * ficam só os metadados de conversa (JID criptografado, nome, última atividade), como no ao vivo.
+   * ficam só os metadados de conversa (JID criptografado, nome, última atividade) e a referência
+   * técnica cifrada das conversas liberadas, como no ao vivo.
    */
   async ingestHistorySyncEvent(userId: string, event: Record<string, unknown>, nowMs = Date.now()): Promise<HistorySyncResult> {
     return this.withUserQueue(userId, () => this.ingestHistorySyncLocked(userId, event, nowMs));
@@ -1329,8 +1541,9 @@ export class Store {
         : list.map((m) => m.altChatJid).find((jid) => Boolean(jid))
           ?? (isLidJid(chatJid) ? lidToPhone.get(chatJid) ?? null : phoneToLid.get(chatJid) ?? null);
 
-    // Âncoras técnicas para todas as conversas do lote (inclusive bloqueadas e mensagens antigas):
-    // só ID + direção + horário, nunca conteúdo. Ações não viram âncora.
+    // Âncoras técnicas das conversas do lote (inclusive bloqueadas em memória temporária e
+    // mensagens antigas): só ID + direção + horário, nunca conteúdo. A referência persistida
+    // no banco só vale para conversas liberadas. Lotes sem mensagem ancorável não geram âncora.
     const allByChat = new Map<string, typeof messages>();
     for (const message of contentMessages) {
       const list = allByChat.get(message.chatJid);
@@ -1338,11 +1551,15 @@ export class Store {
       else allByChat.set(message.chatJid, [message]);
     }
     for (const [chatJid, list] of allByChat) {
-      const newest = list.reduce((a, b) => (b.sentAt.getTime() > a.sentAt.getTime() ? b : a));
+      const anchorable = list.filter(
+        (m) => !m.undecryptable && m.text !== "[mensagem apagada]" && !m.text.startsWith("[mensagem não descriptografada"),
+      );
+      if (anchorable.length === 0) continue;
+      const newest = anchorable.reduce((a, b) => (b.sentAt.getTime() > a.sentAt.getTime() ? b : a));
       const anchor = { waId: newest.waId, fromMe: newest.fromMe, sentAtMs: newest.sentAt.getTime() };
-      await this.rememberAnchor(userId, user, chatJid, anchor);
       const alt = altOf(chatJid, list);
-      if (alt) await this.rememberAnchor(userId, user, alt, anchor);
+      await this.rememberAnchor(userId, user, chatJid, anchor, alt);
+      if (alt) await this.rememberAnchor(userId, user, alt, anchor, chatJid);
     }
 
     const requests = this.activeOnDemandRequests(userId, nowMs);
@@ -1551,13 +1768,28 @@ export class Store {
     return Math.min(normalizeRetentionHours(user.retention_hours), 24) * HOUR_MS;
   }
 
-  /** Guarda só { waId, fromMe, sentAtMs } em memória, com validade = retenção do usuário (máx. 24h) a partir de agora. */
-  private async rememberAnchor(userId: string, user: UserRow, chatJid: string, anchor: TechnicalAnchor): Promise<void> {
+  /**
+   * Guarda só { waId, fromMe, sentAtMs } em memória temporária (validade = retenção do usuário,
+   * máx. 24h) e, para conversas legíveis, a mesma referência criptografada no Postgres.
+   * Conversas bloqueadas/não legíveis nunca guardam a referência persistida (e a coluna é limpa).
+   */
+  private async rememberAnchor(
+    userId: string,
+    user: UserRow,
+    chatJid: string,
+    anchor: TechnicalAnchor,
+    altChatJid?: string | null,
+  ): Promise<void> {
     if (!anchor.waId || !Number.isFinite(anchor.sentAtMs)) return;
     try {
       await this.messages.putAnchor(userId, this.jidHash(chatJid), anchor, Date.now() + this.anchorTtlMs(user));
     } catch {
       // Âncora é auxiliar: uma falha nunca interrompe a ingestão.
+    }
+    try {
+      await this.writePersistedAnchor(userId, chatJid, anchor, altChatJid);
+    } catch {
+      // Persistência da âncora é auxiliar: uma falha nunca interrompe a ingestão.
     }
   }
 
@@ -1768,16 +2000,54 @@ export class Store {
     }
     if (fallback) return fallback;
     const anchor = await this.messages.getAnchor(userId, chatHash);
-    if (!anchor) return null;
-    // Âncora técnica apontando para entrada que não pode ser âncora no cache
-    // (apagada, undecryptable, cópia editada ou placeholder legado) é ignorada.
-    for (const entry of entries) {
-      if (entry.waId !== anchor.waId) continue;
-      const decoded = this.decode(entry);
-      if (decoded && !this.isAnchorableMessage(decoded)) return null;
-      break;
+    if (anchor) {
+      // Âncora técnica apontando para entrada que não pode ser âncora no cache
+      // (apagada, cópia editada etc.) é ignorada; então tenta a referência persistida.
+      let invalid = false;
+      for (const entry of entries) {
+        if (entry.waId !== anchor.waId) continue;
+        const decoded = this.decode(entry);
+        if (decoded && !this.isAnchorableMessage(decoded)) invalid = true;
+        break;
+      }
+      if (!invalid) return { ...anchor, source: "anchor" };
     }
-    return { ...anchor, source: "anchor" };
+    return this.findPersistedAnchorForChat(userId, chatJid, chatHash, entries);
+  }
+
+  /** Referência persistida (só conversa legível); ignora se apontar para entrada no cache que não pode ser âncora. */
+  private async findPersistedAnchorForChat(
+    userId: string,
+    chatJid: string,
+    chatHash: string,
+    entries: CachedEntry[],
+  ): Promise<SyncAnchor | null> {
+    try {
+      const user = await this.getUser(userId);
+      if (!user) return null;
+      const chat = await this.getChat(userId, chatJid);
+      if (!chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
+        return null;
+      }
+      let persisted = await this.readPersistedAnchor(userId, chatHash);
+      if (!persisted && !chat.is_group) {
+        // Conversa 1:1 pode ter a referência gravada na linha do outro identificador (@lid <-> telefone).
+        const alias = this.identity.aliasOf(userId, chat.jid);
+        if (alias && !(await this.isBlockedChat(userId, user, alias))) {
+          persisted = await this.readPersistedAnchor(userId, this.jidHash(alias));
+        }
+      }
+      if (!persisted) return null;
+      for (const entry of entries) {
+        if (entry.waId !== persisted.waId) continue;
+        const decoded = this.decode(entry);
+        if (decoded && !this.isAnchorableMessage(decoded)) return null;
+        break;
+      }
+      return { ...persisted, source: "anchor" };
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1813,8 +2083,8 @@ export class Store {
       if (!technical || technicalIsPlaceholder || chosen.sentAtMs >= technical.sentAtMs) return chosen;
       return { ...technical, source: "anchor" };
     }
-    if (technicalIsPlaceholder) return null;
-    return technical ? { ...technical, source: "anchor" } : null;
+    if (!technicalIsPlaceholder && technical) return { ...technical, source: "anchor" };
+    return this.findPersistedAnchorForChat(userId, chatJid, chatHash, entries);
   }
 
   private async connectedToken(userId: string): Promise<string | null> {
@@ -3001,23 +3271,60 @@ export class Store {
     const phoneHash = this.jidHash(phoneJid);
     const lidHash = this.jidHash(lidChat.jid);
     await this.copyCachedMessages(userId, lidHash, phoneHash);
-    const phoneChat = await this.getChat(userId, phoneJid);
-    const lastMessageAt = latestTimestamp(phoneChat?.last_message_at, lidChat.last_message_at);
-    const permission = phoneChat && phoneChat.permission !== "read"
-      ? phoneChat.permission
-      : lidChat.permission;
     await this.db.transaction(async (tx) => {
-      if (phoneChat) {
+      const userResult = await tx.query<{ permission_mode: PermissionMode }>(
+        "SELECT permission_mode FROM users WHERE id = $1 FOR SHARE",
+        [userId],
+      );
+      const mode: PermissionMode = userResult.rows[0]?.permission_mode ?? "except_blocked";
+      const rows = await tx.query<{
+        jid_hash: string;
+        permission: ChatPermission;
+        last_message_at: Date | string | null;
+        sync_anchor_enc: string | null;
+      }>(
+        `SELECT jid_hash, permission, last_message_at, sync_anchor_enc
+         FROM chats WHERE user_id = $1 AND jid_hash IN ($2, $3)
+         ORDER BY jid_hash FOR UPDATE`,
+        [userId, phoneHash, lidHash],
+      );
+      const phoneRow = rows.rows.find((row) => row.jid_hash === phoneHash);
+      const lidRow = rows.rows.find((row) => row.jid_hash === lidHash);
+      const lastMessageAt = latestTimestamp(
+        phoneRow?.last_message_at ?? null,
+        lidRow?.last_message_at ?? lidChat.last_message_at,
+      );
+      const permission = phoneRow && phoneRow.permission !== "read"
+        ? phoneRow.permission
+        : lidRow?.permission ?? lidChat.permission;
+      const readable = canRead(mode, { jid: phoneJid, isGroup: false, permission });
+      let anchorEnc: string | null = null;
+      if (readable) {
+        const phoneAnchor = this.parsePersistedAnchor(phoneRow?.sync_anchor_enc);
+        const lidAnchor = this.parsePersistedAnchor(lidRow?.sync_anchor_enc);
+        const candidates = [phoneAnchor, lidAnchor].filter((a): a is TechnicalAnchor => a !== null);
+        const latest = candidates.reduce<TechnicalAnchor | null>(
+          (current, candidate) => (!current || candidate.sentAtMs > current.sentAtMs ? candidate : current),
+          null,
+        );
+        if (latest) {
+          anchorEnc = encryptText(
+            this.key,
+            JSON.stringify({ id: latest.waId, fromMe: latest.fromMe, ts: latest.sentAtMs }),
+          );
+        }
+      }
+      if (phoneRow) {
         await tx.query(
-          "UPDATE chats SET name = $3, permission = $4, last_message_at = $5 WHERE user_id = $1 AND jid_hash = $2",
-          [userId, phoneHash, name, permission, lastMessageAt],
+          "UPDATE chats SET name = $3, permission = $4, last_message_at = $5, sync_anchor_enc = $6 WHERE user_id = $1 AND jid_hash = $2",
+          [userId, phoneHash, name, permission, lastMessageAt, anchorEnc],
         );
       } else {
         await tx.query(
-          `INSERT INTO chats (user_id, jid_hash, jid_enc, name, is_group, permission, last_message_at)
-           VALUES ($1, $2, $3, $4, FALSE, $5, $6)
-           ON CONFLICT (user_id, jid_hash) DO UPDATE SET name = EXCLUDED.name, permission = EXCLUDED.permission, last_message_at = EXCLUDED.last_message_at`,
-          [userId, phoneHash, encryptText(this.key, phoneJid), name, permission, lastMessageAt],
+          `INSERT INTO chats (user_id, jid_hash, jid_enc, name, is_group, permission, last_message_at, sync_anchor_enc)
+           VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7)
+           ON CONFLICT (user_id, jid_hash) DO UPDATE SET name = EXCLUDED.name, permission = EXCLUDED.permission, last_message_at = EXCLUDED.last_message_at, sync_anchor_enc = EXCLUDED.sync_anchor_enc`,
+          [userId, phoneHash, encryptText(this.key, phoneJid), name, permission, lastMessageAt, anchorEnc],
         );
       }
       await tx.query(
