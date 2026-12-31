@@ -352,7 +352,6 @@ function isCsrfProtected(req: Request): boolean {
     path === "/logout" ||
     path.startsWith("/pair/") ||
     path.startsWith("/send-media/") ||
-    path === "/api/send-media" ||
     path === "/chats/permission" ||
     path === "/api/chats/permission" ||
     path === "/api/chats/bulk-permission" ||
@@ -458,10 +457,7 @@ export function createApp(deps: AppDeps): Express {
     if (req.method === "PUT" && /^\/media-upload\/[^/]+$/i.test(req.path)) {
       return { bucket: "media_upload", identity: ip };
     }
-    if (
-      req.method === "POST" &&
-      (/^\/send-media\/[^/]+$/i.test(req.path) || path === "/api/send-media")
-    ) {
+    if (req.method === "POST" && /^\/send-media\/[^/]+$/i.test(req.path)) {
       return { bucket: "media_send", identity: ip };
     }
     return null;
@@ -478,7 +474,6 @@ export function createApp(deps: AppDeps): Express {
     const path = req.path;
     if (req.method === "PUT" && /^\/media-upload\/[^/]+$/i.test(path)) return true;
     if (req.method === "POST" && /^\/send-media\/[^/]+$/i.test(path)) return true;
-    if (req.method === "POST" && securityPath(req) === "/api/send-media") return true;
     return false;
   };
   app.use((req, res, next) => {
@@ -1113,67 +1108,6 @@ export function createApp(deps: AppDeps): Express {
           await mediaUploads.restorePanelToken(token, record, remainingTtlMs).catch(() => undefined);
         }
       }
-    }
-  });
-
-  app.post("/api/send-media", async (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
-    const user = await resolveAppUser(store, auth, req);
-    if (!user) {
-      res.status(401).json({ error: "não autenticado" });
-      return;
-    }
-    const opaque = headerOrQuery(req, ["chat", "chat_id", "chatId"], ["x-zapiro-chat", "x-zapiro-chat-id", "x-chat-id"]);
-    if (!opaque) {
-      res.status(400).json({ error: "conversa inválida" });
-      return;
-    }
-    const jid = await store.resolveOpaqueChatId(user.id, opaque);
-    if (!jid) {
-      res.status(404).json({ error: "conversa não encontrada" });
-      return;
-    }
-    const chat = await store.getChat(user.id, jid);
-    if (!chat) {
-      res.status(404).json({ error: "Só é possível enviar para conversas que já existem no seu histórico." });
-      return;
-    }
-    if (chat.permission !== "reply") {
-      res.status(403).json({ error: "Envio bloqueado: libere este chat como Ler e responder no painel." });
-      return;
-    }
-    let bytes: Buffer | null = null;
-    try {
-      bytes = await readRawBodyLimited(req, MEDIA_SEND_LIMITS.pdfBytes);
-      if (bytes.length === 0) {
-        res.status(400).json({ error: "Arquivo vazio." });
-        return;
-      }
-      const caption = normalizeSendCaption(requestMediaCaption(req));
-      const declaredName = decodeMediaFileName(headerOrQuery(req, ["name", "filename"], ["x-zapiro-filename", "x-filename"]));
-      const sent = await sendOutgoingMedia(store, user.id, {
-        chatJid: chat.jid,
-        caption,
-        bytes,
-        declaredName,
-      });
-      res.status(200).json({ ok: true, message: "Arquivo enviado.", id: sent.id });
-    } catch (error) {
-      if (error instanceof RawBodyTooLargeError) {
-        sendBodyTooLarge(req, res, { error: "Este arquivo passa do limite de 5 MB para imagens ou 10 MB para PDF." });
-        return;
-      }
-      if (error instanceof SendBlockedError) {
-        res.status(error.code === "unknown_chat" ? 404 : 403).json({ error: error.message });
-        return;
-      }
-      if (error instanceof WuzapiError) {
-        res.status(502).json({ error: MEDIA_WUZAPI_FAILED_MESSAGE });
-        return;
-      }
-      res.status(400).json({ error: error instanceof Error ? error.message : "Não foi possível enviar o arquivo." });
-    } finally {
-      bytes?.fill(0);
     }
   });
 

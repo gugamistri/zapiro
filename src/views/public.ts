@@ -633,7 +633,7 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               </tr>
               <tr>
                 <td><strong>Mídia e áudios</strong></td>
-                <td>Nenhum arquivo de áudio, imagem, vídeo ou documento é persistido. O download ocorre só quando o assistente pede (tool <code>get_media</code>) e só em conversas liberadas. O processamento fica em memória temporária; vídeo pode usar arquivo temporário que é apagado ao terminar. No envio (tools <code>send_media</code> e <code>prepare_media_upload</code>, além do painel), a imagem ou o PDF não é guardado: é verificado, a imagem é reencodificada em memória temporária para remover EXIF/GPS (WebP vira JPEG) e descartado; o upload em duas etapas usa tmpfs temporário apagado em seguida. Os buffers são zerados. ${securityMediaTranscription(config)}</td>
+                <td>Nenhum arquivo de áudio, imagem, vídeo ou documento é persistido. O download ocorre só quando o assistente pede (tool <code>get_media</code>) e só em conversas liberadas. O processamento fica em memória temporária; vídeo pode usar arquivo temporário que é apagado ao terminar. No envio (tools <code>send_media</code> e <code>prepare_media_upload</code>), a imagem ou o PDF não é guardado: é verificado, a imagem é reencodificada em memória temporária para remover EXIF/GPS (WebP vira JPEG) e descartado; o upload em duas etapas usa tmpfs temporário apagado em seguida. Os buffers são zerados. ${securityMediaTranscription(config)}</td>
               </tr>
               <tr>
                 <td><strong>Autenticação do painel</strong></td>

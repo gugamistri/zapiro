@@ -7406,13 +7406,7 @@ button.conn-pill-btn:focus-visible {
   }
 }
 
-/* Envio de imagem/PDF (modal do painel e página de link temporário) */
-.send-media-open {
-  margin-top: 0.5rem;
-  width: 100%;
-  justify-content: center;
-  gap: 0.4rem;
-}
+/* Envio de imagem/PDF (página de link temporário) */
 .send-media-card {
   max-width: 560px;
   margin: 2rem auto;
