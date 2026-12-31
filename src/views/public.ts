@@ -145,7 +145,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         <article class="card">
           <div class="card-icon">${ICONS.clock}</div>
           <h3>Conteúdo sem salvar em disco</h3>
-          <p>O conteúdo das mensagens fica só na memória temporária por 1, 6 ou 24 horas, como você preferir, e depois some automaticamente. Só a referência técnica criptografada (identificador, direção e horário, sem conteúdo) das conversas liberadas fica no banco para buscar histórico depois; ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”.</p>
+          <p>O conteúdo das mensagens fica só na memória temporária por 1 hora, 6 horas, 24 horas (padrão) ou 7 dias, como você preferir, e depois some automaticamente. Quanto maior o prazo, mais conteúdo fica retido na memória temporária. Só a referência técnica criptografada (identificador, direção e horário, sem conteúdo) das conversas liberadas fica no banco para buscar histórico depois; ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”.</p>
         </article>
         <article class="card">
           <div class="card-icon">${ICONS.check}</div>
@@ -218,7 +218,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         <li class="card usage-item">
           <div class="card-icon">${ICONS.clock}</div>
           <h3>Puxar histórico mais antigo sob demanda</h3>
-          <p>Normalmente o assistente só vê as mensagens dentro da retenção que você escolheu (1, 6 ou 24 horas). Quando precisar de algo mais antigo, ele pode pedir mais histórico de uma conversa específica já liberada — e essas mensagens ficam disponíveis por 1 hora, só na memória temporária.</p>
+          <p>Normalmente o assistente só vê as mensagens dentro da retenção que você escolheu — 1 hora, 6 horas, 24 horas (padrão) ou 7 dias. Quando precisar de algo mais antigo, ele pode pedir mais histórico de uma conversa específica já liberada — e essas mensagens ficam disponíveis por 1 hora, só na memória temporária.</p>
           <p class="usage-prompt">“Preciso de mensagens mais antigas do grupo X, pode buscar o histórico anterior?”</p>
         </li>
         <li class="card usage-item">
@@ -309,7 +309,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
         </details>
         <details class="faq-item">
           <summary>Por quanto tempo as mensagens ficam guardadas?</summary>
-          <div class="faq-body">O conteúdo das mensagens fica só na memória temporária, sem salvar conteúdo em disco, por 1, 6 ou 24 horas, como você escolher. Depois, some automaticamente. Para permitir buscar histórico mesmo depois desse prazo, a referência técnica da mensagem mais recente (identificador, direção e horário, sem conteúdo) de cada conversa liberada fica guardada criptografada (AES-256-GCM) no banco; conversas bloqueadas não guardam essa referência. Ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”, e o conteúdo pode ser apagado quando você quiser em “Limpar apenas o cache de mensagens”.</div>
+          <div class="faq-body">O conteúdo das mensagens fica só na memória temporária, sem salvar conteúdo em disco, por 1 hora, 6 horas, 24 horas (padrão) ou 7 dias, como você escolher. Quanto maior o prazo, mais conteúdo fica guardado na memória temporária; depois, tudo expira automaticamente. Para permitir buscar histórico mesmo depois desse prazo, a referência técnica da mensagem mais recente (identificador, direção e horário, sem conteúdo) de cada conversa liberada fica guardada criptografada (AES-256-GCM) no banco; conversas bloqueadas não guardam essa referência. Ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”, e o conteúdo pode ser apagado quando você quiser em “Limpar apenas o cache de mensagens”.</div>
         </details>
         <details class="faq-item">
           <summary>Como enviar feedback?</summary>
@@ -358,7 +358,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
 }
 
 export function privacyPage(config: AppConfig, isLoggedIn = false): string {
-  const updated = "29 de dezembro de 2026";
+  const updated = "31 de dezembro de 2026";
   const body = `
     <div class="doc-wrap">
       <article class="doc-card">
@@ -465,9 +465,9 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
 
         <section class="doc-section">
           <h2>3. Retenção e expiração automática</h2>
-          <p>Você escolhe por quanto tempo o cache temporário em memória mantém as mensagens de texto, diretamente no painel: <strong>1 hora, 6 horas ou 24 horas (padrão e máximo)</strong>. Não é retenção zero: o texto fica disponível para as tools do agente durante esse prazo e depois expira sozinho.</p>
+          <p>Você escolhe por quanto tempo o cache temporário em memória mantém as mensagens de texto, diretamente no painel: <strong>1 hora, 6 horas, 24 horas (padrão) ou 7 dias</strong>. Não é retenção zero: o texto fica disponível para as tools do agente durante esse prazo e depois expira sozinho. Quanto maior o prazo escolhido, mais conteúdo de mensagens fica retido na memória temporária até expirar.</p>
           <ul>
-            <li>Ao reduzir o prazo (por exemplo, de 24 para 1 hora), a expiração das mensagens existentes é recalculada imediatamente e o excesso é excluído.</li>
+            <li>Ao alterar o prazo (por exemplo, de 24 horas para 7 dias ou de 24 horas para 1 hora), a expiração das mensagens existentes é recalculada imediatamente; ao reduzir, o excesso é excluído.</li>
             <li>Reiniciar o serviço de cache ou o servidor apaga todo o conteúdo do cache de mensagens; a referência técnica das conversas liberadas permanece no banco.</li>
             <li>Uma rotina automática do servidor remove mensagens expiradas a cada <strong>30 segundos</strong>.</li>
             <li>Você também pode clicar em <strong>Limpar apenas o cache de mensagens</strong> a qualquer momento para zerar o conteúdo salvo sem desconectar o número; a referência técnica das conversas liberadas permanece.</li>
@@ -629,7 +629,7 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               </tr>
               <tr>
                 <td><strong>Mensagens e referência de sincronização</strong></td>
-                <td>O conteúdo das mensagens fica somente na memória temporária (Redis sem persistência), criptografado com AES-256-GCM e TTL de 1, 6 ou 24 horas. No Postgres fica apenas a referência técnica criptografada (AES-256-GCM) da mensagem mais recente de cada conversa liberada (identificador, direção e horário, nunca conteúdo), usada para pedir histórico; conversas bloqueadas não guardam essa referência e ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”.</td>
+                <td>O conteúdo das mensagens fica somente na memória temporária (Redis sem persistência), criptografado com AES-256-GCM e TTL de 1 hora, 6 horas, 24 horas ou 7 dias. Prazos maiores mantêm mais conteúdo na memória temporária. No Postgres fica apenas a referência técnica criptografada (AES-256-GCM) da mensagem mais recente de cada conversa liberada (identificador, direção e horário, nunca conteúdo), usada para pedir histórico; conversas bloqueadas não guardam essa referência e ela é apagada ao bloquear a conversa ou em “Desconectar e apagar tudo”.</td>
               </tr>
               <tr>
                 <td><strong>Mídia e áudios</strong></td>

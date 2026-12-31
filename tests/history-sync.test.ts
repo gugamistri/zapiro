@@ -189,7 +189,7 @@ describe("parser do HistorySync", () => {
 });
 
 describe("ingestão do HistorySync", () => {
-  it.each([1, 6, 24] as RetentionHours[])("respeita a retenção de %ih e expira em sentAt + retenção", async (hours) => {
+  it.each([1, 6, 24, 168] as RetentionHours[])("respeita a retenção de %ih e expira em sentAt + retenção", async (hours) => {
     const user = await seedConnected("ret" + hours + "@example.com", hours);
     const now = Date.now();
     const insideAgo = hours - 0.5;
@@ -482,6 +482,69 @@ describe("HistorySync: privacidade ao apagar cache e contas já existentes", () 
     expect(await cachedIds(user.id, LIA)).toEqual(["r2"]);
   });
 
+  it("retenção de 7 dias mantém âncora e marcadores de apagadas por 168h", async () => {
+    const now = Date.now();
+    const user = await seedConnected("seven-ttl@example.com", 168);
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, messages: [hmsg("week-1", LIA, { ts: secsAgo(100, now) })] }]),
+      now,
+    );
+    const entry = await ctx.cache.get(user.id, ctx.store.jidHash(LIA), "week-1");
+    expect(entry?.expiresAtMs).toBe(secsAgo(100, now) * 1000 + 168 * HOUR);
+    const anchors = (ctx.cache as unknown as { anchors: Map<string, { expiresAtMs: number }> }).anchors;
+    const anchor = anchors.get(`wamcp:anc:${user.id}:${ctx.store.jidHash(LIA)}`);
+    expect(anchor?.expiresAtMs).toBeGreaterThanOrEqual(now + 168 * HOUR - 5000);
+    expect(anchor?.expiresAtMs).toBeLessThanOrEqual(now + 168 * HOUR + 5000);
+
+    await ctx.store.clearMessageCache(user.id);
+    const erased = (ctx.store as unknown as { erasedMessages: Map<string, Map<string, number>> }).erasedMessages.get(user.id);
+    const until = [...(erased?.values() ?? [])][0];
+    expect(until).toBeDefined();
+    expect(until!).toBeGreaterThanOrEqual(now + 168 * HOUR - 5000);
+    expect(until!).toBeLessThanOrEqual(now + 168 * HOUR + 5000);
+  });
+
+  it("marcador de mensagem apagada continua válido por 168h mesmo com retenção de 1h", async () => {
+    const now = Date.now();
+    const user = await seedConnected("one-hour-erased@example.com", 1);
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, messages: [hmsg("short-1", LIA, { ts: secsAgo(0.2, now) })] }]),
+      now,
+    );
+    await ctx.store.clearMessageCache(user.id);
+    const erased = (ctx.store as unknown as { erasedMessages: Map<string, Map<string, number>> }).erasedMessages.get(user.id);
+    const until = [...(erased?.values() ?? [])][0];
+    expect(until).toBeDefined();
+    expect(until!).toBeGreaterThanOrEqual(now + 168 * HOUR - 5000);
+    expect(until!).toBeLessThanOrEqual(now + 168 * HOUR + 5000);
+  });
+
+  it("estado de lacuna também segue a retenção de 168h", async () => {
+    const now = Date.now();
+    const user = await seedConnected("seven-gap@example.com", 168);
+    await ctx.store.ingestHistorySyncEvent(
+      user.id,
+      sync([{ ID: LIA, messages: [hmsg("anchor", LIA, { ts: secsAgo(2, now) })] }]),
+      now,
+    );
+    ctx.wuz.onHistoryRequest = async () => {
+      await ctx.store.ingestHistorySyncEvent(
+        user.id,
+        sync([{ ID: LIA, messages: [hmsg("old", LIA, { ts: secsAgo(20, now) })] }], { syncType: "ON_DEMAND" }),
+        now,
+      );
+    };
+    const result = await ctx.store.syncChatHistory(user.id, LIA, 50, 1000);
+    expect(result.status).toBe("synced");
+    expect(result.status === "synced" ? result.gapDetected : false).toBe(true);
+    const gaps = (ctx.store as unknown as { gapAnchors: Map<string, Map<string, { expiresAtMs: number }>> }).gapAnchors.get(user.id);
+    const state = gaps ? [...gaps.values()][0] : undefined;
+    expect(state?.expiresAtMs).toBeGreaterThanOrEqual(now + 168 * HOUR - 5000);
+    expect(state?.expiresAtMs).toBeLessThanOrEqual(now + 168 * HOUR + 5000);
+  });
+
   it("webhook aceita lote HistorySync acima de 15mb (até 64mb)", async () => {
     const user = await seedConnected("big@example.com");
     const payload = { type: "HistorySync", event: sync([{ ID: LIA, messages: [hmsg("b1", LIA)] }]), padding: "x".repeat(17 * 1024 * 1024) };
@@ -521,19 +584,21 @@ describe("HistorySync: privacidade ao apagar cache e contas já existentes", () 
   });
 });
 
-describe("limite de 24h explícito para o agente", () => {
-  it("MCP_INSTRUCTIONS e descrições das tools explicam a janela máxima de 24h", async () => {
-    expect(MCP_INSTRUCTIONS).toMatch(/no máximo, 24 horas/);
+describe("limite de 7 dias explícito para o agente", () => {
+  it("MCP_INSTRUCTIONS e descrições das tools explicam a janela máxima de 7 dias (168h)", async () => {
+    expect(MCP_INSTRUCTIONS).toMatch(/7 dias \(168 horas\)/);
+    expect(MCP_INSTRUCTIONS).toMatch(/max_retention_hours \(168\)/);
     expect(MCP_INSTRUCTIONS).toMatch(/retention_hours/);
     const user = await seedConnected("instr@example.com");
     const token = await oauthToken(user.email);
     const init = await mcp(token, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
-    expect(init.result.instructions).toMatch(/no máximo, 24 horas/);
+    expect(init.result.instructions).toMatch(/7 dias \(168 horas\)/);
+    expect(init.result.instructions).toMatch(/max_retention_hours \(168\)/);
     const tools = (await mcp(token, "tools/list")).result.tools as Array<{ name: string; description: string }>;
     expect(tools).toHaveLength(MCP_TOOL_NAMES.length);
-    for (const name of ["get_messages", "search_messages"]) {
+    for (const name of ["get_messages", "search_messages", "list_chats", "sync_chat_history"]) {
       const tool = tools.find((t) => t.name === name)!;
-      expect(tool.description).toMatch(/no máximo 24h/);
+      expect(tool.description).toMatch(/7 dias\/168h/);
       expect(tool.description).toContain("retention_hours");
     }
     expect(MCP_INSTRUCTIONS).not.toMatch(/\bRAM\b/);
@@ -543,19 +608,19 @@ describe("limite de 24h explícito para o agente", () => {
     }
   });
 
-  it.each([1, 6, 24] as RetentionHours[])("get_messages e search_messages devolvem retention_hours=%i e max_retention_hours=24", async (hours) => {
+  it.each([1, 6, 24, 168] as RetentionHours[])("get_messages e search_messages devolvem retention_hours=%i e max_retention_hours=168", async (hours) => {
     const user = await seedConnected("meta" + hours + "@example.com", hours);
     await ctx.store.ingestHistorySyncEvent(user.id, sync([{ ID: LIA, messages: [hmsg("m1", LIA, { ts: secsAgo(0.2), content: { conversation: "combinado amanhã" } })] }]));
     const token = await oauthToken(user.email);
     const got = await mcp(token, "tools/call", { name: "get_messages", arguments: { chat_id: LIA } });
     const gotBody = JSON.parse(got.result.content[0].text);
-    expect(gotBody).toMatchObject({ chat_id: LIA, retention_hours: hours, max_retention_hours: 24 });
+    expect(gotBody).toMatchObject({ chat_id: LIA, retention_hours: hours, max_retention_hours: 168 });
     expect(gotBody.messages.map((m: { id: string }) => m.id)).toEqual(["m1"]);
     const found = await mcp(token, "tools/call", { name: "search_messages", arguments: { query: "combinado" } });
     const foundBody = JSON.parse(found.result.content[0].text);
-    expect(foundBody).toMatchObject({ query: "combinado", retention_hours: hours, max_retention_hours: 24 });
+    expect(foundBody).toMatchObject({ query: "combinado", retention_hours: hours, max_retention_hours: 168 });
     expect(foundBody.hits).toHaveLength(1);
     const listed = await mcp(token, "tools/call", { name: "list_chats", arguments: {} });
-    expect(JSON.parse(listed.result.content[0].text)).toMatchObject({ retention_hours: hours, max_retention_hours: 24 });
+    expect(JSON.parse(listed.result.content[0].text)).toMatchObject({ retention_hours: hours, max_retention_hours: 168 });
   });
 });

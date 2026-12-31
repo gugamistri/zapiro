@@ -32,7 +32,7 @@ import {
 } from "./oauth.js";
 import { refreshConnection, startPhonePairing, startQrPairing } from "./pairing.js";
 import { canRead } from "./permissions.js";
-import type { AccountRow, ActiveAgentRow, ChatFilter, ChatPageResult, PrivacySummary, Store } from "./store.js";
+import { normalizeRetentionHours, type AccountRow, type ActiveAgentRow, type ChatFilter, type ChatPageResult, type PrivacySummary, type Store } from "./store.js";
 import { APP_JS_VERSION, STYLES_CSS_VERSION } from "./views/layout.js";
 import { landingPage, privacyPage, securityPage, termsPage } from "./views/public.js";
 import {
@@ -918,7 +918,7 @@ export function createApp(deps: AppDeps): Express {
       email: user.email,
       phone: connectedPhone,
       mode: full?.permission_mode ?? "except_blocked",
-      retention: full?.retention_hours ?? 24,
+      retention: normalizeRetentionHours(full?.retention_hours ?? 24),
       chats: [],
       chatPage,
       summary,
@@ -1511,8 +1511,7 @@ export function createApp(deps: AppDeps): Express {
     const user = await requireUser(req, res);
     if (!user) return;
     const raw = String(req.body.hours ?? req.body.days ?? "");
-    const hours: 1 | 6 | 24 = raw === "1" ? 1 : raw === "6" ? 6 : 24;
-    await store.setRetention(user.id, hours);
+    await store.setRetention(user.id, normalizeRetentionHours(raw));
     res.redirect("/?tab=privacidade&notice=retention_updated");
   });
 

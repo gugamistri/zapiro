@@ -353,6 +353,24 @@ describe("Conexão simplificada e privacidade compacta", () => {
     expect(html).not.toContain("Transparência: uso de API não oficial");
   });
 
+  it("permite escolher a retenção de 7 dias no painel e avisa que guarda mais conteúdo na memória temporária", async () => {
+    const user = await seedConnected("semana@example.com", "5511988887777");
+    const cookie = login("semana@example.com");
+    const before = await (await fetch(`${base}/?tab=privacidade`, { headers: { cookie } })).text();
+    expect(before).toContain('name="hours" value="168"');
+    expect(before).toContain("7 dias");
+    expect(before).toContain("Quanto maior o prazo, mais conteúdo de mensagens fica retido na memória temporária");
+    expect(before).not.toMatch(/\bRAM\b/);
+
+    const res = await postForm("/settings/retention", cookie, { hours: "168" });
+    expect(res.status).toBe(200);
+    expect((await store.getUser(user.id))?.retention_hours).toBe(168);
+    const after = await res.text();
+    expect(after).toContain("Prazo de retenção atualizado");
+    expect(after).toContain("Cache em memória: 7 dias");
+    expect(after).not.toMatch(/\bRAM\b/);
+  });
+
   it("troca erros internos do pareamento por mensagem genérica", async () => {
     await seedPairing("erro-upstream@example.com");
     const cookie = login("erro-upstream@example.com");
