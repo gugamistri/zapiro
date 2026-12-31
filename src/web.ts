@@ -815,8 +815,6 @@ function renderChatsTab(input: {
   const hasMore = input.chatPage?.hasMore ?? false;
   const nextOffset = input.chatPage?.nextOffset ?? scoped.length;
   const justConnected = Boolean(input.justConnected);
-  const replyChats = scoped.filter((chat) => chat.permission === "reply");
-  const hasReplyChat = replyChats.length > 0;
 
   const listHtml = scoped.length > 0
     ? scoped.map((chat) => renderChatListItem(chat, input.mode, selected?.jid === chat.jid)).join("")
@@ -874,7 +872,6 @@ function renderChatsTab(input: {
           <button type="button" class="chip" data-filter="read" aria-pressed="false">Só leitura</button>
           <button type="button" class="chip" data-filter="blocked" aria-pressed="false">Bloqueados</button>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm send-media-open" data-send-media-open ${hasReplyChat ? "" : "disabled"} aria-haspopup="dialog" aria-controls="send-media-modal">${ICONS.send}<span>Enviar arquivo</span></button>
         <span class="chat-sync-indicator" id="chat-sync-indicator" role="status" aria-live="polite" hidden>Sincronizando ${listNoun}…</span>
         <p class="sr-only" id="chat-results-status" role="status" aria-live="polite"></p>
       </div>
@@ -888,38 +885,6 @@ function renderChatsTab(input: {
         <button type="button" class="btn btn-secondary btn-sm chat-load-more" id="chat-load-more"${hasMore ? "" : " hidden"}>Carregar mais</button>
       </div>
     </aside>
-    <div class="modal-backdrop" id="send-media-modal" hidden>
-      <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="send-media-modal-title">
-        <h2 id="send-media-modal-title">Enviar arquivo</h2>
-        <p>Escolha uma conversa liberada como Ler e enviar e um arquivo: imagem JPEG, PNG ou WebP até 5 MB, ou PDF até 10 MB. Imagens são reencodificadas em memória temporária para remover EXIF/GPS e WebP é enviado como JPEG.</p>
-        <form data-send-media-form>
-          <div class="field">
-            <label for="send-media-chat">Conversa</label>
-            <select id="send-media-chat" name="chat" class="select" required>
-              ${replyChats.map((chat) => {
-                const label = chatDisplayLabel({ name: chat.name, jid: chat.jid, is_group: chat.is_group });
-                const masked = chat.is_group || isLidJid(chat.jid) ? "" : obfuscatePhone(chat.jid);
-                return `<option value="${esc(chat.opaqueId)}">${esc(label)}${masked ? ` · ${esc(masked)}` : ""}</option>`;
-              }).join("")}
-            </select>
-          </div>
-          <div class="field">
-            <label for="send-media-caption">Legenda (opcional)</label>
-            <textarea id="send-media-caption" name="caption" rows="2" maxlength="1024" placeholder="Legenda da imagem ou do PDF"></textarea>
-          </div>
-          <div class="field">
-            <label for="send-media-file">Arquivo</label>
-            <input id="send-media-file" type="file" name="file" accept=".jpg,.jpeg,.png,.webp,.pdf" required data-media-file>
-          </div>
-          <div class="send-media-preview" data-media-preview hidden></div>
-          <p class="small muted" data-send-media-status role="status" aria-live="polite"></p>
-          <div class="modal-actions">
-            <button type="button" class="btn btn-secondary btn-sm" data-send-media-close>Cancelar</button>
-            <button type="submit" class="btn btn-primary btn-sm" data-send-media-submit>Enviar</button>
-          </div>
-        </form>
-      </div>
-    </div>
   </div>`;
 }
 

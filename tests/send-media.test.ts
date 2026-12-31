@@ -986,30 +986,35 @@ describe("prepare_media_upload e página /send-media", () => {
     expect(expired.status).toBe(404);
   });
 
-  it("POST /send-media/:token rejeita sem CSRF e /api/send-media envia pelo painel com id opaco", async () => {
+  it("POST /send-media/:token rejeita sem CSRF e painel não tem botão de envio; /api/send-media responde 404", async () => {
     const user = await seedConnected("painel@example.com");
     const jid = "5511900000001@s.whatsapp.net";
     await addChat(user.id, jid, "reply", "João Painel");
     const cookie = cookieFor(user.email);
     const opaque = ctx.store.opaqueChatId(jid);
 
-    // Página do painel mostra o botão "Enviar arquivo" e só lista chats reply no modal.
+    // O painel não expõe mais botão nem modal de envio de arquivo.
     await addChat(user.id, "5511900000002@s.whatsapp.net", "read", "Somente Leitura");
     const panel = await fetch(`${ctx.base}/?tab=conversas`, { headers: { cookie } });
     const panelHtml = await panel.text();
-    expect(panelHtml).toContain("Enviar arquivo");
-    expect(panelHtml).toContain('data-send-media-open');
+    expect(panelHtml).not.toContain("data-send-media-open");
+    expect(panelHtml).not.toContain("send-media-modal");
+    expect(panelHtml).not.toContain("Enviar arquivo");
     expect(panelHtml).toContain("João Painel");
-    expect(panelHtml).not.toContain("Somente Leitura</option>");
 
-    const noCsrf = await fetch(`${ctx.base}/api/send-media?chat=${encodeURIComponent(opaque)}`, {
+    // O link preparado continua protegido por CSRF.
+    const token = await oauthToken(user.email);
+    const prepared = await callTool(token, "prepare_media_upload", { chat_id: jid });
+    expect(prepared.isError).toBe(false);
+    const linkPath = new URL(JSON.parse(prepared.text).url).pathname;
+    const noCsrf = await fetch(`${ctx.base}${linkPath}`, {
       method: "POST",
       headers: { cookie, "content-type": "application/pdf" },
       body: pdfFixture,
     });
     expect(noCsrf.status).toBe(403);
 
-    const sent = await fetch(`${ctx.base}/api/send-media?chat=${encodeURIComponent(opaque)}&caption=${encodeURIComponent("pelo painel")}`, {
+    const removed = await fetch(`${ctx.base}/api/send-media?chat=${encodeURIComponent(opaque)}`, {
       method: "POST",
       headers: {
         cookie,
@@ -1019,10 +1024,8 @@ describe("prepare_media_upload e página /send-media", () => {
       },
       body: pdfFixture,
     });
-    expect(sent.status).toBe(200);
-    expect(await sent.json()).toMatchObject({ ok: true, message: "Arquivo enviado." });
-    expect(ctx.wuz.mediaSent).toHaveLength(1);
-    expect(ctx.wuz.mediaSent[0]).toMatchObject({ kind: "document", fileName: "contrato.pdf", caption: "pelo painel" });
+    expect(removed.status).toBe(404);
+    expect(ctx.wuz.mediaSent).toHaveLength(0);
   });
 
   it("upload_id: não consome enquanto o painel não enviou e informa conclusão depois do envio", async () => {
@@ -1134,16 +1137,18 @@ describe("prepare_media_upload e página /send-media", () => {
     expect(result.text).not.toContain("segredo-upstream");
 
     const cookie = cookieFor(user.email);
-    const opaque = ctx.store.opaqueChatId(jid);
-    const panel = await fetch(`${ctx.base}/api/send-media?chat=${encodeURIComponent(opaque)}`, {
+    const prepared = await callTool(token, "prepare_media_upload", { chat_id: jid, caption: "erro upstream" });
+    expect(prepared.isError).toBe(false);
+    const linkPath = new URL(JSON.parse(prepared.text).url).pathname;
+    const linked = await fetch(`${ctx.base}${linkPath}`, {
       method: "POST",
       headers: { cookie, origin: new URL(ctx.base).origin, "content-type": "image/jpeg" },
       body: jpegFixture,
     });
-    expect(panel.status).toBe(502);
-    const panelJson = (await panel.json()) as { error: string };
-    expect(panelJson.error).toBe("Não foi possível enviar o arquivo pelo WhatsApp. Tente novamente.");
-    expect(JSON.stringify(panelJson)).not.toContain("segredo-upstream");
+    expect(linked.status).toBe(502);
+    const linkedJson = (await linked.json()) as { error: string };
+    expect(linkedJson.error).toBe("Não foi possível enviar o arquivo pelo WhatsApp. Tente novamente.");
+    expect(JSON.stringify(linkedJson)).not.toContain("segredo-upstream");
   });
 });
 
