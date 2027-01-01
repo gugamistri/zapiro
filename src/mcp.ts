@@ -581,7 +581,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     "get_messages",
     {
       title: "Ler mensagens",
-      description: "Lê mensagens recentes de uma conversa liberada. Limite de histórico: só há mensagens dentro da janela de retenção do usuário (1h, 6h, 24h, 3 dias/72h, 5 dias/120h ou 7 dias/168h), guardadas apenas em memória temporária; mensagens mais antigas só aparecem se sync_chat_history tiver sido chamada para aquela conversa (ficam 1h em memória temporária). A resposta traz retention_hours e max_retention_hours (168). Áudios são transcritos sob demanda e o arquivo é descartado em seguida. from é um nome legível (nunca @lid cru) e from_id é o identificador original; mentions/mentions_me/mentions_all indicam menções diretas ou gerais; se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
+      description: "Lê mensagens recentes de uma conversa liberada. Limite de histórico: só há mensagens dentro da janela de retenção do usuário (1h, 6h, 24h, 3 dias/72h, 5 dias/120h ou 7 dias/168h), guardadas apenas em memória temporária; mensagens mais antigas só aparecem se sync_chat_history tiver sido chamada para aquela conversa (ficam 1h em memória temporária). A resposta traz retention_hours e max_retention_hours (168). Quando messages vem vazio, a resposta traz empty_reason (outside_retention, memory_cleared, just_allowed ou no_cached_messages), empty_reason_text, suggest_sync e, se suggest_sync=true, sync_hint. Áudios são transcritos sob demanda e o arquivo é descartado em seguida. from é um nome legível (nunca @lid cru) e from_id é o identificador original; mentions/mentions_me/mentions_all indicam menções diretas ou gerais; se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
       inputSchema: z.object({
         chat_id: z.string().min(1),
         limit: z.number().int().min(1).max(50).optional(),
@@ -602,6 +602,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
         const notes = [recentGap.note, latestRequested ? LATEST_MESSAGE_REQUEST_NOTE : null].filter(
           (value): value is string => Boolean(value),
         );
+        const emptyExplanation = messages.length === 0 ? await store.explainEmptyChat(userId, chat_id) : null;
         return textResult({
           chat_id,
           messages,
@@ -609,6 +610,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
             ? { recent_gap_suspected: true, note: notes.length > 0 ? notes.join(" ") : recentGap.note }
             : {}),
           ...(latestRequested ? { latest_message_requested: true } : {}),
+          ...(emptyExplanation ?? {}),
           ...(await retentionMeta()),
         });
       } catch (error) {
@@ -621,7 +623,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     "search_messages",
     {
       title: "Buscar mensagens",
-      description: "Busca no histórico recente apenas dos chats liberados. Limite de histórico: a busca cobre só a janela de retenção do usuário (1h, 6h, 24h, 3 dias/72h, 5 dias/120h ou 7 dias/168h), guardada apenas em memória temporária; mensagens mais antigas só aparecem se sync_chat_history tiver sido chamada para aquela conversa (ficam 1h em memória temporária). A resposta traz retention_hours e max_retention_hours (168). Os resultados seguem as mesmas regras de get_messages: from é nome legível (nunca @lid cru), from_id é o identificador original, mentions/mentions_me/mentions_all indicam menções, e se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Nomes de participantes de grupos distantes podem aparecer como Participante desconhecido até o grupo ser lido ou uma mensagem ao vivo trazer o telefone. Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
+      description: "Busca no histórico recente apenas dos chats liberados. Limite de histórico: a busca cobre só a janela de retenção do usuário (1h, 6h, 24h, 3 dias/72h, 5 dias/120h ou 7 dias/168h), guardada apenas em memória temporária; mensagens mais antigas só aparecem se sync_chat_history tiver sido chamada para aquela conversa (ficam 1h em memória temporária). A resposta traz retention_hours e max_retention_hours (168). Quando hits vem vazio, a resposta traz empty_reason (no_match, outside_retention, memory_cleared, just_allowed ou no_cached_messages), empty_reason_text, suggest_sync e, se suggest_sync=true, sync_hint com orientação para usar list_chats e sync_chat_history. Os resultados seguem as mesmas regras de get_messages: from é nome legível (nunca @lid cru), from_id é o identificador original, mentions/mentions_me/mentions_all indicam menções, e se o texto disser 'use get_media', a mídia pode ser lida com get_media; se disser 'o Zapiro não consegue ler', não há como baixá-la (readable=false só indica que o conteúdo ainda não foi lido). Nomes de participantes de grupos distantes podem aparecer como Participante desconhecido até o grupo ser lido ou uma mensagem ao vivo trazer o telefone. Mensagens de mídia não apagadas trazem media_available e media_hint; use get_media com chat_id e message_id para ver ou transcrever quando media_available=true.",
       inputSchema: z.object({
         query: z.string().min(1),
         limit: z.number().int().min(1).max(50).optional(),
@@ -632,7 +634,8 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
       const denied = requireScope(WHATSAPP_READ_SCOPE);
       if (denied) return denied;
       const hits = await store.searchMessages(userId, query, limit ?? 20);
-      return textResult({ query, hits, ...(await retentionMeta()) });
+      const emptyExplanation = hits.length === 0 ? await store.explainEmptySearch(userId) : null;
+      return textResult({ query, hits, ...(emptyExplanation ?? {}), ...(await retentionMeta()) });
     }),
   );
 
