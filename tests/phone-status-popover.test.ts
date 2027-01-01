@@ -47,7 +47,7 @@ afterEach(async () => {
 });
 
 let phoneSeq = 0;
-async function seedConnected(email: string, retention?: 1 | 6 | 24 | 168) {
+async function seedConnected(email: string, retention?: 1 | 6 | 24 | 72 | 120 | 168) {
   phoneSeq += 1;
   const user = await ctx.store.ensureUser(email);
   await startPhonePairing(ctx.store, ctx.store.config, user.id, "55119999955" + String(phoneSeq).padStart(2, "0"));
@@ -190,7 +190,11 @@ describe("painel: pílula do número vira botão com popover", () => {
     expect(html).toContain('data-stat="queries">0<');
   });
 
-  it("mostra 7 dias no popover quando a retenção é 168h", async () => {
+  it("mostra 3 dias, 5 dias e 7 dias no popover conforme a retenção", async () => {
+    await seedConnected("three@example.com", 72);
+    expect(await panel("three@example.com")).toContain("Cache em memória: 3 dias");
+    await seedConnected("five@example.com", 120);
+    expect(await panel("five@example.com")).toContain("Cache em memória: 5 dias");
     await seedConnected("week@example.com", 168);
     const html = await panel("week@example.com");
     expect(html).toContain("Cache em memória: 7 dias");

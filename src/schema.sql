@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS users (
   clerk_user_id TEXT,
   permission_mode TEXT NOT NULL DEFAULT 'except_blocked',
   retention_days INTEGER NOT NULL DEFAULT 7,
-  -- Retenção do cache efêmero de mensagens, em horas (1, 6, 24 ou 168 = 7 dias).
+  -- Retenção do cache efêmero de mensagens, em horas (1, 6, 24, 72 = 3 dias, 120 = 5 dias ou 168 = 7 dias).
   retention_hours INTEGER NOT NULL DEFAULT 24,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

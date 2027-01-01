@@ -1,4 +1,4 @@
-import type { AppConfig, ChatPermission, PermissionMode } from "./config.js";
+import type { AppConfig, ChatPermission, PermissionMode, RetentionHours } from "./config.js";
 import { FEEDBACK_ERRORS, FEEDBACK_MAX_CHARS } from "./feedback.js";
 import { isTinyAsrTranscriptionUrl, localTranscriptionEnabled, mcpResourceUrl } from "./config.js";
 import { canRead } from "./permissions.js";
@@ -123,9 +123,22 @@ function formatAbsoluteTime(value: Date): string {
 }
 
 function retentionLabel(hours: number): string {
-  if (hours === 168) return "7 dias";
-  const h = hours === 1 || hours === 6 ? hours : 24;
-  return h === 1 ? "1 hora" : `${h} horas`;
+  switch (hours) {
+    case 1:
+      return "1 hora";
+    case 6:
+      return "6 horas";
+    case 24:
+      return "24 horas";
+    case 72:
+      return "3 dias";
+    case 120:
+      return "5 dias";
+    case 168:
+      return "7 dias";
+    default:
+      return "24 horas";
+  }
 }
 
 function phoneStatusPopover(connLabel: string, details: PhoneStatusDetails): string {
@@ -1023,7 +1036,7 @@ function renderPrivacyTab(input: {
       </button>
     </form>`;
 
-  const retentionCard = (hours: 1 | 6 | 24 | 168, title: string, desc: string) => `
+  const retentionCard = (hours: RetentionHours, title: string, desc: string) => `
     <form method="post" action="/settings/retention" style="display:contents;">
       <input type="hidden" name="hours" value="${hours}">
       <button type="submit" class="option-card${input.retention === hours ? " is-active" : ""}" style="text-align:left;width:100%;">
@@ -1151,6 +1164,8 @@ function renderPrivacyTab(input: {
         ${retentionCard(1, "1 hora", "Só o contexto da última hora.")}
         ${retentionCard(6, "6 horas", "Um turno de trabalho.")}
         ${retentionCard(24, "24 horas (padrão)", "Um dia completo.")}
+        ${retentionCard(72, "3 dias", "Três dias de contexto.")}
+        ${retentionCard(120, "5 dias", "Quase uma semana.")}
         ${retentionCard(168, "7 dias", "Uma semana: o máximo disponível.")}
       </div>
       <p class="small muted">Quanto maior o prazo, mais conteúdo de mensagens fica retido na memória temporária até expirar.</p>

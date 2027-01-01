@@ -353,22 +353,35 @@ describe("Conexão simplificada e privacidade compacta", () => {
     expect(html).not.toContain("Transparência: uso de API não oficial");
   });
 
-  it("permite escolher a retenção de 7 dias no painel e avisa que guarda mais conteúdo na memória temporária", async () => {
+  it("oferece 3, 5 e 7 dias no painel, aplica os valores e mantém inválido em 24h", async () => {
     const user = await seedConnected("semana@example.com", "5511988887777");
     const cookie = login("semana@example.com");
     const before = await (await fetch(`${base}/?tab=privacidade`, { headers: { cookie } })).text();
+    expect(before).toContain('name="hours" value="72"');
+    expect(before).toContain('name="hours" value="120"');
     expect(before).toContain('name="hours" value="168"');
+    expect(before).toContain("3 dias");
+    expect(before).toContain("5 dias");
     expect(before).toContain("7 dias");
+    expect(before).toContain("Três dias de contexto.");
+    expect(before).toContain("Quase uma semana.");
     expect(before).toContain("Quanto maior o prazo, mais conteúdo de mensagens fica retido na memória temporária");
     expect(before).not.toMatch(/\bRAM\b/);
 
-    const res = await postForm("/settings/retention", cookie, { hours: "168" });
-    expect(res.status).toBe(200);
-    expect((await store.getUser(user.id))?.retention_hours).toBe(168);
-    const after = await res.text();
-    expect(after).toContain("Prazo de retenção atualizado");
-    expect(after).toContain("Cache em memória: 7 dias");
-    expect(after).not.toMatch(/\bRAM\b/);
+    for (const [hours, label] of [[72, "3 dias"], [120, "5 dias"], [168, "7 dias"]] as const) {
+      const res = await postForm("/settings/retention", cookie, { hours: String(hours) });
+      expect(res.status).toBe(200);
+      expect((await store.getUser(user.id))?.retention_hours).toBe(hours);
+      const after = await res.text();
+      expect(after).toContain("Prazo de retenção atualizado");
+      expect(after).toContain(`Cache em memória: ${label}`);
+      expect(after).not.toMatch(/\bRAM\b/);
+    }
+
+    const bad = await postForm("/settings/retention", cookie, { hours: "48" });
+    expect(bad.status).toBe(200);
+    expect((await store.getUser(user.id))?.retention_hours).toBe(24);
+    expect(await bad.text()).toContain("Cache em memória: 24 horas");
   });
 
   it("troca erros internos do pareamento por mensagem genérica", async () => {

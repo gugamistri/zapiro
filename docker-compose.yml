@@ -129,6 +129,8 @@ services:
 
   # Cache efêmero de mensagens: somente memória, sem RDB/AOF, memória limitada (512 MB, LRU).
   # Sem volume e sem porta publicada; reiniciar o container apaga o cache.
+  # Se retenções acima de 24h (3, 5 ou 7 dias) forem comuns, aumente o limite de memória
+  # do Redis para 1 GB antes de cerca de 50 usuários ativos (ajuste --maxmemory abaixo).
   redis:
     image: redis:7-alpine
     restart: unless-stopped

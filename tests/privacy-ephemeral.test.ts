@@ -14,7 +14,7 @@ import {
   type MessageCache,
 } from "../src/message-cache.js";
 import { startPhonePairing } from "../src/pairing.js";
-import { normalizeRetentionHours, RETENTION_HOUR_OPTIONS, Store } from "../src/store.js";
+import { messageCapForRetention, normalizeRetentionHours, RETENTION_HOUR_OPTIONS, Store } from "../src/store.js";
 import { createTranscriber } from "../src/transcribe.js";
 import { disconnectAndWipe } from "../src/wipe.js";
 import { createWuzapiClient } from "../src/wuzapi.js";
@@ -110,6 +110,21 @@ describe("cache efêmero em memória", () => {
     expect(await cache.get("u1", "c1", "d")).toBeNull();
   });
 
+  it("trimChat remove as mais antigas acima do cap e devolve as removidas", async () => {
+    const now = 1_000_000;
+    const cache = new MemoryMessageCache(() => now);
+    for (const [i, id] of ["a", "b", "c", "d"].entries()) {
+      await cache.put(
+        { userId: "trim", chatHash: "c", waId: id, payload: "p", sentAtMs: now + i, expiresAtMs: now + 60_000 },
+        10,
+      );
+    }
+    const removed = await cache.trimChat("trim", "c", 2);
+    expect(removed.map((e) => e.waId).sort()).toEqual(["a", "b"]);
+    expect((await cache.listChat("trim", "c", 10)).map((e) => e.waId)).toEqual(["d", "c"]);
+    expect(await cache.listUser("trim")).toHaveLength(2);
+  });
+
   it("clearUser, retimeUser e isolamento por conta", async () => {
     const cache = new MemoryMessageCache();
     const now = Date.now();
@@ -131,20 +146,39 @@ describe("cache efêmero em memória", () => {
     expect(cfg.messageCachePerChatCap).toBe(50);
     expect(config().retentionDefaultHours).toBe(24);
     expect(config({ RETENTION_DEFAULT_HOURS: "168" }).retentionDefaultHours).toBe(168);
-    expect(config({ RETENTION_DEFAULT_HOURS: "72" }).retentionDefaultHours).toBe(24);
+    expect(config({ RETENTION_DEFAULT_HOURS: "72" }).retentionDefaultHours).toBe(72);
+    expect(config({ RETENTION_DEFAULT_HOURS: "120" }).retentionDefaultHours).toBe(120);
     expect(config({ RETENTION_DEFAULT_HOURS: "7" }).retentionDefaultHours).toBe(24);
+    expect(config({ RETENTION_DEFAULT_HOURS: "48" }).retentionDefaultHours).toBe(24);
   });
 
-  it("normaliza a retenção para 1, 6, 24 ou 168 horas (padrão 24)", () => {
-    expect(RETENTION_HOUR_OPTIONS).toEqual([1, 6, 24, 168]);
+  it("normaliza a retenção para 1, 6, 24, 72, 120 ou 168 horas (padrão 24)", () => {
+    expect(RETENTION_HOUR_OPTIONS).toEqual([1, 6, 24, 72, 120, 168]);
     expect(normalizeRetentionHours(1)).toBe(1);
     expect(normalizeRetentionHours("6")).toBe(6);
     expect(normalizeRetentionHours(24)).toBe(24);
+    expect(normalizeRetentionHours(72)).toBe(72);
+    expect(normalizeRetentionHours("120")).toBe(120);
     expect(normalizeRetentionHours(168)).toBe(168);
     expect(normalizeRetentionHours("168")).toBe(168);
-    expect(normalizeRetentionHours(72)).toBe(24);
     expect(normalizeRetentionHours("7")).toBe(24);
+    expect(normalizeRetentionHours("48")).toBe(24);
     expect(normalizeRetentionHours(null)).toBe(24);
+  });
+
+  it("escala o cap por conversa com a retenção: base 200 vira 200/600/1000/1400", () => {
+    expect(messageCapForRetention(200, 1)).toBe(200);
+    expect(messageCapForRetention(200, 6)).toBe(200);
+    expect(messageCapForRetention(200, 24)).toBe(200);
+    expect(messageCapForRetention(200, 72)).toBe(600);
+    expect(messageCapForRetention(200, 120)).toBe(1000);
+    expect(messageCapForRetention(200, 168)).toBe(1400);
+    expect(messageCapForRetention(100, 1)).toBe(100);
+    expect(messageCapForRetention(100, 24)).toBe(100);
+    expect(messageCapForRetention(100, 72)).toBe(300);
+    expect(messageCapForRetention(100, 120)).toBe(500);
+    expect(messageCapForRetention(100, 168)).toBe(700);
+    expect(messageCapForRetention(200, 168, 200)).toBe(1600);
   });
 });
 
@@ -324,7 +358,7 @@ describe("Postgres sem telefones em texto claro", () => {
     await db.close();
   });
 
-  it("migração preserva 24h e 168h existentes, normaliza inválidos para 24h e não alarga usuários antigos", async () => {
+  it("migração preserva 24h, 72h, 120h e 168h existentes, normaliza inválidos para 24h e não alarga usuários antigos", async () => {
     const db = await createPgliteDb();
     await db.exec(`
       CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, clerk_user_id TEXT,
@@ -333,11 +367,17 @@ describe("Postgres sem telefones em texto claro", () => {
         retention_hours INTEGER NOT NULL DEFAULT 24,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
     `);
-    await db.query("INSERT INTO users (id, email, retention_days, retention_hours) VALUES ('u24', 'u24@example.com', 7, 24), ('u168', 'u168@example.com', 7, 168), ('ubad', 'ubad@example.com', 7, 72)");
+    await db.query("INSERT INTO users (id, email, retention_days, retention_hours) VALUES ('u24', 'u24@example.com', 7, 24), ('u72', 'u72@example.com', 7, 72), ('u120', 'u120@example.com', 7, 120), ('u168', 'u168@example.com', 7, 168), ('ubad', 'ubad@example.com', 7, 48)");
     await migrate(db);
     await migrate(db); // idempotente
     const rows = await db.query<{ id: string; retention_hours: number }>("SELECT id, retention_hours FROM users ORDER BY id");
-    expect(Object.fromEntries(rows.rows.map((row) => [row.id, row.retention_hours]))).toEqual({ u168: 168, u24: 24, ubad: 24 });
+    expect(Object.fromEntries(rows.rows.map((row) => [row.id, row.retention_hours]))).toEqual({
+      u120: 120,
+      u168: 168,
+      u24: 24,
+      u72: 72,
+      ubad: 24,
+    });
     await db.close();
   });
 });
@@ -454,6 +494,86 @@ describe.skipIf(!hasRedis)("cache Redis somente RAM", () => {
     await new Promise((r) => setTimeout(r, 300));
     expect((await cache.listChat("idx", "c", 10)).map((e) => e.waId)).toEqual(["1"]);
     expect((await cache.listUser("idx", 10)).map((e) => e.waId)).toEqual(["1"]);
+  });
+
+  it("trimChat remove as mais antigas acima do cap e limpa os índices", async () => {
+    const now = Date.now();
+    for (const [i, id] of ["a", "b", "c", "d"].entries()) {
+      await cache.put(
+        { userId: "trim", chatHash: "c", waId: id, payload: "v1.x", sentAtMs: now + i, expiresAtMs: now + 60_000 },
+        10,
+      );
+    }
+    const removed = await cache.trimChat("trim", "c", 2);
+    expect(removed.map((e) => e.waId).sort()).toEqual(["a", "b"]);
+    expect((await cache.listChat("trim", "c", 10)).map((e) => e.waId)).toEqual(["d", "c"]);
+    expect((await cache.listUser("trim")).map((e) => e.waId)).toEqual(["d", "c"]);
+  });
+});
+
+describe("retime Redis sem teto de mensagens", () => {
+  it("retimeUser processa todas as mensagens vivas mesmo com mais de 100.000", async () => {
+    const values = new Map<string, string>();
+    const userSets = new Map<string, Set<string>>();
+    const chatZsets = new Map<string, Map<string, number>>();
+    const client = {
+      async sMembers(key: string) {
+        return [...(userSets.get(key) ?? [])];
+      },
+      async mGet(keys: string[]) {
+        return keys.map((key) => values.get(key) ?? null);
+      },
+      async set(key: string, value: string) {
+        values.set(key, value);
+        return "OK";
+      },
+      async del(keys: string | string[]) {
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const key of list) values.delete(key);
+        return list.length;
+      },
+      async sRem(key: string, members: string | string[]) {
+        const set = userSets.get(key);
+        if (!set) return 0;
+        const list = Array.isArray(members) ? members : [members];
+        let removed = 0;
+        for (const member of list) if (set.delete(member)) removed += 1;
+        return removed;
+      },
+      async zRem(key: string, members: string | string[]) {
+        const zset = chatZsets.get(key);
+        if (!zset) return 0;
+        const list = Array.isArray(members) ? members : [members];
+        let removed = 0;
+        for (const member of list) if (zset.delete(member)) removed += 1;
+        return removed;
+      },
+      async pExpireAt() {
+        return true;
+      },
+    };
+    const redisCache = new (RedisMessageCache as unknown as new (client: unknown) => MessageCache)(client);
+    const userId = "all";
+    const chatHash = "c";
+    const now = Date.now();
+    const total = 100_001;
+    const keys: string[] = [];
+    const zset = new Map<string, number>();
+    for (let i = 0; i < total; i += 1) {
+      const waId = "m" + i;
+      const sentAtMs = i === 0 ? now - 2 * 3600_000 : now - i;
+      const key = `wamcp:msg:m:${userId}:${chatHash}:${waId}`;
+      keys.push(key);
+      zset.set(waId, sentAtMs);
+      values.set(key, JSON.stringify({ p: "v1.x", s: sentAtMs, e: now + 3600_000 }));
+    }
+    userSets.set(`wamcp:msg:u:${userId}`, new Set(keys));
+    chatZsets.set(`wamcp:msg:z:${userId}:${chatHash}`, zset);
+
+    expect(await redisCache.retimeUser(userId, 3600_000, now)).toBe(1);
+    expect(values.has(`wamcp:msg:m:${userId}:${chatHash}:m0`)).toBe(false);
+    expect(values.size).toBe(total - 1);
+    expect(await redisCache.listUser(userId)).toHaveLength(total - 1);
   });
 });
 

@@ -347,6 +347,48 @@ describe("tool sync_chat_history", () => {
     expect(read.content[0]!.text).toContain("três dias atrás");
   });
 
+  it("storeOlderOnDemand com retenção de 7 dias não corta uma conversa já com 1400 mensagens", async () => {
+    const user = await seedConnected("tool-sync-older-cap@example.com");
+    await ctx.store.setRetention(user.id, 168);
+    await ctx.store.upsertChat(user.id, { jid: LIA, isGroup: false });
+    const now = Date.now();
+    const hash = ctx.store.jidHash(LIA);
+    for (let i = 0; i < 1400; i += 1) {
+      const sentAtMs = now - (1400 - i) * 1000;
+      await ctx.cache.put(
+        {
+          userId: user.id,
+          chatHash: hash,
+          waId: "live-" + i,
+          payload: "v1.cripto",
+          sentAtMs,
+          expiresAtMs: sentAtMs + 168 * HOUR,
+        },
+        1400,
+      );
+    }
+    const fullUser = await ctx.store.getUser(user.id);
+    const oldMessage = {
+      waId: "old-extra",
+      chatJid: LIA,
+      senderJid: LIA,
+      senderName: "Lia",
+      fromMe: false,
+      isGroup: false,
+      kind: "text" as const,
+      text: "mensagem antiga",
+      sentAt: new Date(now - 200 * HOUR),
+      media: null,
+    };
+    const stored = await (ctx.store as unknown as {
+      storeOlderOnDemand: (userId: string, user: unknown, message: unknown, nowMs: number) => Promise<boolean>;
+    }).storeOlderOnDemand(user.id, fullUser, oldMessage, now);
+    expect(stored).toBe(true);
+    const entries = await ctx.cache.listChat(user.id, hash, 2000);
+    expect(entries).toHaveLength(1401);
+    expect(entries.some((entry) => entry.waId === "old-extra")).toBe(true);
+  });
+
   it("retenção de 7 dias: mensagens até 168h seguem a retenção; além de 168h sob demanda ou na reconexão ficam 1h", async () => {
     const user = await seedConnected("tool-sync-week@example.com");
     await ctx.store.setRetention(user.id, 168);
