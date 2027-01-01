@@ -64,6 +64,8 @@ export interface MessageCache {
   retimeAnchors(userId: string, ttlMs: number, nowMs: number): Promise<void>;
   /** Remove entradas vencidas remanescentes (o Redis já expira sozinho). */
   purgeExpired(nowMs: number): Promise<number>;
+  /** Início do processo do cache (Redis), quando detectável; null se não houver como saber. */
+  startedAtMs?(): Promise<number | null>;
   ping(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -139,7 +141,12 @@ export class MemoryMessageCache implements MessageCache {
   readonly kind = "memory" as const;
   private readonly records = new Map<string, MemoryRecord>();
   private readonly anchors = new Map<string, { userId: string; anchor: TechnicalAnchor; expiresAtMs: number }>();
-  constructor(private readonly now: () => number = () => Date.now()) {}
+  private readonly processStartedAtMs = Date.now() - Math.floor(process.uptime() * 1000);
+
+  constructor(
+    private readonly now: () => number = () => Date.now(),
+    private readonly startedAt: (() => number | null) | null = null,
+  ) {}
 
   async putAnchor(userId: string, chatHash: string, anchor: TechnicalAnchor, expiresAtMs: number): Promise<void> {
     if (expiresAtMs <= this.now()) return;
@@ -302,6 +309,16 @@ export class MemoryMessageCache implements MessageCache {
       }
     }
     return removed;
+  }
+
+  async startedAtMs(): Promise<number | null> {
+    try {
+      // Sem Redis, o cache vive no processo: o início é o do próprio processo.
+      const value = this.startedAt ? this.startedAt() : this.processStartedAtMs;
+      return Number.isFinite(value) ? value : null;
+    } catch {
+      return null;
+    }
   }
 
   async ping(): Promise<boolean> {
@@ -547,6 +564,19 @@ export class RedisMessageCache implements MessageCache {
   async purgeExpired(): Promise<number> {
     // O Redis remove sozinho as chaves vencidas (PX). Índices órfãos são limpos nas leituras.
     return 0;
+  }
+
+  async startedAtMs(): Promise<number | null> {
+    try {
+      const info = await this.client.info("server");
+      const match = /^uptime_in_seconds:(\d+)\s*$/m.exec(info);
+      if (!match) return null;
+      const seconds = Number(match[1]);
+      if (!Number.isFinite(seconds) || seconds < 0) return null;
+      return Date.now() - seconds * 1000;
+    } catch {
+      return null;
+    }
   }
 
   async ping(): Promise<boolean> {

@@ -377,6 +377,21 @@ export type ChatHistorySyncResult =
       note?: string;
     };
 
+export type EmptyReadReason =
+  | "outside_retention"
+  | "memory_cleared"
+  | "just_allowed"
+  | "no_match"
+  | "no_cached_messages";
+
+/** Explicação em PT-BR para leituras vazias (get_messages e search_messages). */
+export interface EmptyReadExplanation {
+  empty_reason: EmptyReadReason;
+  empty_reason_text: string;
+  suggest_sync: boolean;
+  sync_hint?: string;
+}
+
 /**
  * Nome que é só um telefone não é gravado: a UI já mostra a máscara 4+4 a
  * partir do JID. Usado tanto pelo upsert individual quanto pela importação em
@@ -3858,6 +3873,187 @@ export class Store {
       if (hits.length >= limit) break;
     }
     return hits;
+  }
+
+  private async cacheStartedAtMs(): Promise<number | null> {
+    try {
+      return typeof this.messages.startedAtMs === "function" ? await this.messages.startedAtMs() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Última atividade legível da conversa (própria e aliases @lid/telefone), sem ler conteúdo. */
+  private async lastReadableActivityMs(userId: string, user: UserRow, chat: ChatRow): Promise<number | null> {
+    const normalized = normalizeChatJid(chat.jid) || chat.jid;
+    const related = this.relatedChatJids(userId, chat.jid);
+    let latest: number | null = null;
+    for (const jid of related) {
+      const row = jid === normalized ? chat : await this.getChat(userId, jid);
+      if (!row) continue;
+      if (!canRead(user.permission_mode, { jid: row.jid, isGroup: row.is_group, permission: row.permission })) continue;
+      const ms = row.last_message_at ? new Date(row.last_message_at).getTime() : NaN;
+      if (Number.isFinite(ms)) latest = Math.max(latest ?? ms, ms);
+    }
+    return latest;
+  }
+
+  /** Existe âncora técnica (cache ou banco/pendente) sem ler o conteúdo das mensagens. */
+  private async hasKnownAnchorForChat(userId: string, chatJid: string): Promise<boolean> {
+    try {
+      const user = await this.getUser(userId);
+      if (!user) return false;
+      const related = this.relatedChatJids(userId, chatJid);
+      const hashes = Array.from(new Set(related.map((jid) => this.jidHash(jid))));
+      let persistedAllowed = true;
+      for (const jid of related) {
+        const row = jid === (normalizeChatJid(chatJid) || chatJid) ? await this.getChat(userId, chatJid) : await this.getChat(userId, jid);
+        if (!row) continue;
+        if (!canRead(user.permission_mode, { jid: row.jid, isGroup: row.is_group, permission: row.permission })) {
+          persistedAllowed = false;
+          break;
+        }
+      }
+      if (!persistedAllowed) return false;
+      // Âncoras em memória também só contam se todos os identificadores relacionados forem legíveis.
+      const memoryAnchors = await Promise.all(hashes.map((hash) => this.readRedisAnchor(userId, hash)));
+      if (memoryAnchors.some((anchor) => anchor !== null)) return true;
+      const persistedAnchors = await Promise.all(hashes.map((hash) => this.readPersistedAnchor(userId, hash)));
+      if (persistedAnchors.some((anchor) => anchor !== null)) return true;
+      const pendingAnchors = await this.readPendingAnchorsForHashes(userId, hashes);
+      return pendingAnchors.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private buildEmptyExplanation(
+    reason: EmptyReadReason,
+    text: string,
+    suggestSync: boolean,
+    hintStyle: "chat" | "search",
+  ): EmptyReadExplanation {
+    const explanation: EmptyReadExplanation = {
+      empty_reason: reason,
+      empty_reason_text: text,
+      suggest_sync: suggestSync,
+    };
+    if (suggestSync) {
+      explanation.sync_hint = hintStyle === "chat"
+        ? "Chame sync_chat_history com o chat_id desta conversa para pedir o histórico ao celular."
+        : "Use list_chats para ver as conversas liberadas e chame sync_chat_history com o chat_id da conversa desejada.";
+    }
+    return explanation;
+  }
+
+  private async explainEmptyChatCore(
+    userId: string,
+    user: UserRow,
+    chat: ChatRow,
+    hintStyle: "chat" | "search",
+  ): Promise<EmptyReadExplanation> {
+    const hours = normalizeRetentionHours(user.retention_hours);
+    const nowMs = Date.now();
+    const lastActivityMs = await this.lastReadableActivityMs(userId, user, chat);
+    const hasAnchor = await this.hasKnownAnchorForChat(userId, chat.jid);
+    const search = hintStyle === "search";
+    const newMessageNote = hintStyle === "chat"
+      ? "É preciso chegar uma mensagem nova nesta conversa para que o Zapiro volte a conhecê-la."
+      : "É preciso chegar uma mensagem nova na conversa desejada para que o Zapiro volte a conhecê-la.";
+
+    if (lastActivityMs !== null && lastActivityMs < nowMs - hours * HOUR_MS) {
+      const base = search
+        ? `A mensagem mais recente das conversas liberadas é anterior à janela de retenção (${hours} ${hours === 1 ? "hora" : "horas"}), então não há mensagens na memória temporária.`
+        : `A última mensagem desta conversa é anterior à janela de retenção (${hours} ${hours === 1 ? "hora" : "horas"}), então não há mensagens na memória temporária.`;
+      return this.buildEmptyExplanation(
+        "outside_retention",
+        hasAnchor ? base : `${base} ${newMessageNote}`,
+        hasAnchor,
+        hintStyle,
+      );
+    }
+
+    const cacheStartedAtMs = await this.cacheStartedAtMs();
+    if (cacheStartedAtMs !== null && lastActivityMs !== null && cacheStartedAtMs > lastActivityMs) {
+      const base = search
+        ? "A memória temporária foi reiniciada depois da mensagem mais recente das conversas liberadas, então as mensagens anteriores se perderam."
+        : "A memória temporária foi reiniciada depois da última mensagem desta conversa, então as mensagens anteriores se perderam.";
+      return this.buildEmptyExplanation(
+        "memory_cleared",
+        hasAnchor ? base : `${base} ${newMessageNote}`,
+        hasAnchor,
+        hintStyle,
+      );
+    }
+
+    if (!hasAnchor) {
+      return this.buildEmptyExplanation(
+        "just_allowed",
+        search
+          ? `As conversas liberadas foram liberadas há pouco ou o Zapiro ainda não conhece nenhuma mensagem delas. ${newMessageNote}`
+          : `Esta conversa foi liberada há pouco ou o Zapiro ainda não conhece nenhuma mensagem dela. ${newMessageNote}`,
+        false,
+        hintStyle,
+      );
+    }
+
+    return this.buildEmptyExplanation(
+      "no_cached_messages",
+      search
+        ? "Não há mensagens das conversas liberadas na memória temporária no momento."
+        : "Não há mensagens desta conversa na memória temporária no momento.",
+      true,
+      hintStyle,
+    );
+  }
+
+  /** Explica por que get_messages veio vazio, olhando só a conversa e seus aliases. */
+  async explainEmptyChat(userId: string, chatJid: string): Promise<EmptyReadExplanation> {
+    const user = await this.getUser(userId);
+    const chat = user ? await this.getChat(userId, chatJid) : null;
+    if (!user || !chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
+      throw new Error("Chat bloqueado ou inexistente.");
+    }
+    return this.explainEmptyChatCore(userId, user, chat, "chat");
+  }
+
+  /** Explica por que search_messages veio vazio, sem expor dados de outras contas. */
+  /**
+   * Explica por que search_messages veio vazio. Só considera mensagens em memória de
+   * conversas liberadas: mensagens que sobraram de conversas bloqueadas não contam.
+   */
+  async explainEmptySearch(userId: string): Promise<EmptyReadExplanation> {
+    const user = await this.getUser(userId);
+    const noReadable = () => this.buildEmptyExplanation(
+      "no_cached_messages",
+      "Não há conversas liberadas com mensagens na memória temporária. Use list_chats para ver as conversas liberadas.",
+      false,
+      "search",
+    );
+    if (!user) return noReadable();
+    const chats = await this.readableChats(userId);
+    if (chats.length === 0) return noReadable();
+    const readableHashes = new Set(chats.map((chat) => this.jidHash(chat.jid)));
+    const entries = await this.messages.listUser(userId);
+    if (entries.some((entry) => readableHashes.has(entry.chatHash))) {
+      return this.buildEmptyExplanation(
+        "no_match",
+        "Nenhuma mensagem na memória temporária contém esse termo.",
+        false,
+        "search",
+      );
+    }
+    let latestChat: ChatRow | null = null;
+    let latestActivityMs: number | null = null;
+    for (const chat of chats) {
+      const activityMs = await this.lastReadableActivityMs(userId, user, chat);
+      if (activityMs !== null && (latestActivityMs === null || activityMs > latestActivityMs)) {
+        latestActivityMs = activityMs;
+        latestChat = chat;
+      }
+    }
+    if (!latestChat) latestChat = chats[0]!;
+    return this.explainEmptyChatCore(userId, user, latestChat, "search");
   }
 
   async sendMessage(userId: string, chatJid: string, text: string, replyToId?: string): Promise<{ id: string }> {
