@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   normalizeRetentionHours,
   RETENTION_HOUR_OPTIONS,
@@ -280,6 +280,9 @@ export const LATEST_MESSAGE_REQUEST_NOTE =
 /** Máximo de conversas por clique no botão "Sincronizar histórico agora". */
 export const SYNC_BUTTON_MAX_CHATS = 20;
 const SYNC_BUTTON_SPACING_MS = 250;
+/** Recuperação após perda da memória temporária: pedidos de histórico por minuto no servidor e por hora por conta. */
+const RECOVERY_SERVER_REQUESTS_PER_MINUTE = 20;
+const RECOVERY_USER_REQUESTS_PER_HOUR = 30;
 /** Margem no limite por conversa para acomodar mensagens antigas pedidas sob demanda. */
 export const ON_DEMAND_EXTRA_CAP = 200;
 /**
@@ -432,6 +435,16 @@ export class Store {
   private readonly erasedMessages = new Map<string, Map<string, number>>();
   /** Pedidos de HistorySync sob demanda ativos, por conta. Só em memória temporária. */
   private readonly onDemandRequests = new Map<string, OnDemandRequest[]>();
+  /** Recuperação automática depois que a memória temporária perde os dados. Só em memória do processo. */
+  private readonly cacheRecovery = {
+    epoch: null as string | null,
+    pending: false,
+    running: null as Promise<void> | null,
+    doneUsers: new Set<string>(),
+    requestedChats: new Set<string>(),
+    userRuns: new Map<string, number[]>(),
+    serverRuns: [] as number[],
+  };
   /**
    * Âncoras de lotes antigos que abriram uma possível lacuna, por conta e hash de conversa.
    * Fica só em memória temporária do processo: enquanto não houver mensagem real no cache
@@ -3680,6 +3693,141 @@ export class Store {
     if (["image", "video", "document", "sticker", "audio"].includes(message.kind)) return true;
     if (message.text.startsWith("[")) return true;
     return false;
+  }
+
+
+  /**
+   * Detecta que a memória temporária perdeu os dados: o marcador de época gravado no cache
+   * sumiu (Redis recriado/reiniciado, ou processo reiniciado sem Redis) ou mudou.
+   * Sem migração: o marcador vive só no próprio cache, nunca no banco.
+   */
+  async checkCacheEpoch(): Promise<boolean> {
+    const cache = this.messages;
+    if (typeof cache.readEpochMarker !== "function" || typeof cache.ensureEpochMarker !== "function") return false;
+    const state = this.cacheRecovery;
+    try {
+      const marker = await cache.readEpochMarker();
+      if (marker !== null && marker === state.epoch) return state.pending;
+      if (marker !== null && state.epoch === null) {
+        // Processo novo, cache intacto: só adota o marcador existente.
+        state.epoch = marker;
+        return false;
+      }
+      const fresh = randomUUID();
+      const current = marker === null ? await cache.ensureEpochMarker(fresh) : marker;
+      state.epoch = current;
+      state.pending = true;
+      state.doneUsers.clear();
+      state.requestedChats.clear();
+      return true;
+    } catch {
+      return state.pending;
+    }
+  }
+
+  /** Passa pelas contas e repõe o histórico das conversas liberadas, com limites de taxa. */
+  async recoverLostCache(): Promise<void> {
+    const state = this.cacheRecovery;
+    if (state.running) return state.running;
+    state.running = (async () => {
+      const pending = await this.checkCacheEpoch();
+      if (!pending) return;
+      let users: Array<{ user_id: string }>;
+      try {
+        const result = await this.db.query<{ user_id: string }>(
+          "SELECT DISTINCT user_id FROM chats WHERE sync_anchor_enc IS NOT NULL UNION SELECT DISTINCT user_id FROM pending_sync_anchors",
+        );
+        users = result.rows;
+      } catch {
+        return;
+      }
+      let allDone = true;
+      for (const row of users) {
+        if (state.doneUsers.has(row.user_id)) continue;
+        const done = await this.recoverUserCache(row.user_id);
+        if (done) state.doneUsers.add(row.user_id);
+        else allDone = false;
+      }
+      if (allDone) state.pending = false;
+    })().finally(() => {
+      state.running = null;
+    });
+    return state.running;
+  }
+
+  /** Dispara a recuperação sem bloquear a leitura que a chamou. */
+  scheduleCacheRecovery(): void {
+    void this.recoverLostCache().catch(() => undefined);
+  }
+
+  private takeRecoveryBudget(userId: string, nowMs: number): boolean {
+    const state = this.cacheRecovery;
+    const hourAgo = nowMs - HOUR_MS;
+    const minuteAgo = nowMs - 60_000;
+    state.serverRuns = state.serverRuns.filter((t) => t > minuteAgo);
+    const userRuns = (state.userRuns.get(userId) ?? []).filter((t) => t > hourAgo);
+    state.userRuns.set(userId, userRuns);
+    if (state.serverRuns.length >= RECOVERY_SERVER_REQUESTS_PER_MINUTE) return false;
+    if (userRuns.length >= RECOVERY_USER_REQUESTS_PER_HOUR) return false;
+    state.serverRuns.push(nowMs);
+    userRuns.push(nowMs);
+    return true;
+  }
+
+  /** Devolve true quando a conta terminou (ou não precisa), false quando ficou para depois por limite de taxa. */
+  private async recoverUserCache(userId: string): Promise<boolean> {
+    const user = await this.getUser(userId);
+    if (!user) return true;
+    const token = await this.connectedToken(userId);
+    if (!token) return true;
+    const hours = normalizeRetentionHours(user.retention_hours);
+    const oldestAllowedMs = Date.now() - hours * HOUR_MS;
+    const chats = await this.listRecentChats(userId, 500);
+    const seen = new Set<string>();
+    let deferred = false;
+    for (const chat of chats) {
+      if (!canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) continue;
+      const related = this.relatedChatJids(userId, chat.jid);
+      const hashes = Array.from(new Set(related.map((jid) => this.jidHash(jid)))).sort();
+      const key = hashes.join("|");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const requestedKey = userId + ":" + key;
+      if (this.cacheRecovery.requestedChats.has(requestedKey)) continue;
+      let aliasBlocked = false;
+      for (const jid of related) {
+        const row = await this.getChat(userId, jid);
+        if (row && !canRead(user.permission_mode, { jid: row.jid, isGroup: row.is_group, permission: row.permission })) aliasBlocked = true;
+      }
+      if (aliasBlocked) continue;
+      const activity = await this.lastReadableActivityMs(userId, user, chat);
+      if (activity === null || activity < oldestAllowedMs) continue;
+      let cached = 0;
+      for (const hash of hashes) cached += (await this.messages.listChat(userId, hash, 1)).length;
+      if (cached > 0) continue;
+      const anchor = await this.findRecentSyncAnchor(userId, chat.jid);
+      if (!anchor) continue;
+      if (!this.takeRecoveryBudget(userId, Date.now())) {
+        deferred = true;
+        break;
+      }
+      this.cacheRecovery.requestedChats.add(requestedKey);
+      const count = Math.min(200, this.perChatCap(hours, userId, this.jidHash(chat.jid)));
+      const request = this.registerOnDemandRequest(userId, chat.jid, null, false, anchor);
+      try {
+        await this.wuzapi.requestHistorySync(token, this.requestFor(chat.jid, anchor, count));
+      } catch {
+        this.removeOnDemandRequest(userId, request);
+      }
+      // A âncora é a mensagem mais recente conhecida; o pedido de histórico traz só as anteriores a ela.
+      try {
+        await this.requestLatestMissingMessage(userId, chat.jid);
+      } catch {
+        // melhor esforço
+      }
+      await new Promise((resolve) => setTimeout(resolve, SYNC_BUTTON_SPACING_MS));
+    }
+    return !deferred;
   }
 
   async listMessages(userId: string, chatJid: string, limit: number, transcribeAudio: boolean): Promise<Array<Record<string, unknown>>> {

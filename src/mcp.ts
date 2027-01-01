@@ -563,6 +563,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     async ({ limit }) => tracked("list_chats", undefined, async () => {
       const denied = requireScope(WHATSAPP_READ_SCOPE);
       if (denied) return denied;
+      store.scheduleCacheRecovery();
       const chats = await store.readableChats(userId);
       const sliced = await Promise.all(chats.slice(0, limit ?? 20).map(async (chat) => ({
         chat_id: chat.jid,
@@ -593,6 +594,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
       const denied = requireScope(WHATSAPP_READ_SCOPE);
       if (denied) return denied;
       try {
+        store.scheduleCacheRecovery();
         const messages = await store.listMessages(userId, chat_id, limit ?? 20, transcribe_audio !== false);
         const recentGap = await store.recentHistoryGap(userId, chat_id);
         let latestRequested = false;
@@ -633,6 +635,7 @@ export function createWhatsAppMcpServer(store: Store, userId: string, publicBase
     async ({ query, limit }) => tracked("search_messages", undefined, async () => {
       const denied = requireScope(WHATSAPP_READ_SCOPE);
       if (denied) return denied;
+      store.scheduleCacheRecovery();
       const hits = await store.searchMessages(userId, query, limit ?? 20);
       const emptyExplanation = hits.length === 0 ? await store.explainEmptySearch(userId) : null;
       return textResult({ query, hits, ...(emptyExplanation ?? {}), ...(await retentionMeta()) });
