@@ -42,6 +42,7 @@ async function main() {
     }
     try {
       await store.purgeExpired();
+      await store.recoverLostCache();
       if (Date.now() - lastMcpLogPrune >= 24 * 3600_000) {
         lastMcpLogPrune = Date.now();
         await store.pruneOldMcpCallLogs();

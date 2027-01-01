@@ -66,6 +66,13 @@ export interface MessageCache {
   purgeExpired(nowMs: number): Promise<number>;
   /** Início do processo do cache (Redis), quando detectável; null se não houver como saber. */
   startedAtMs?(): Promise<number | null>;
+  /**
+   * Marcador de época: existe enquanto o cache mantém os dados. Some quando o Redis
+   * é recriado/reiniciado (sem persistência) ou quando o processo reinicia sem Redis.
+   */
+  readEpochMarker?(): Promise<string | null>;
+  /** Grava o marcador só se ainda não existir; devolve o valor vigente. */
+  ensureEpochMarker?(value: string): Promise<string>;
   ping(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -321,6 +328,17 @@ export class MemoryMessageCache implements MessageCache {
     }
   }
 
+  private epochMarker: string | null = null;
+
+  async readEpochMarker(): Promise<string | null> {
+    return this.epochMarker;
+  }
+
+  async ensureEpochMarker(value: string): Promise<string> {
+    if (this.epochMarker === null) this.epochMarker = value;
+    return this.epochMarker;
+  }
+
   async ping(): Promise<boolean> {
     return true;
   }
@@ -333,6 +351,8 @@ export class MemoryMessageCache implements MessageCache {
 // ---------------------------------------------------------------------------
 
 type RedisConn = import("redis").RedisClientType;
+
+const EPOCH_MARKER_KEY = "zapiro:cache-epoch";
 
 export class RedisMessageCache implements MessageCache {
   readonly kind = "redis" as const;
@@ -585,6 +605,15 @@ export class RedisMessageCache implements MessageCache {
     } catch {
       return false;
     }
+  }
+
+  async readEpochMarker(): Promise<string | null> {
+    return await this.client.get(EPOCH_MARKER_KEY);
+  }
+
+  async ensureEpochMarker(value: string): Promise<string> {
+    await this.client.set(EPOCH_MARKER_KEY, value, { NX: true });
+    return (await this.client.get(EPOCH_MARKER_KEY)) ?? value;
   }
 
   async close(): Promise<void> {
