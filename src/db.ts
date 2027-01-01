@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { RETENTION_HOUR_OPTIONS } from "./config.js";
 import { encryptText, keyedHash } from "./crypto.js";
 
 export interface QueryResult<T> {
@@ -56,7 +57,7 @@ export interface MigrateOptions {
  * - troca `wa_accounts.phone`/`jid` por `phone_hash` + `phone_enc`;
  * - troca `chats.jid` por `jid_hash` + `jid_enc` (preservando permissões);
  * - troca `send_log.chat_jid` por `jid_hash`;
- * - adiciona `users.retention_hours` (1, 6, 24 ou 168; padrão 24);
+ * - adiciona `users.retention_hours` (1, 6, 24, 72, 120 ou 168; padrão 24);
  * - adiciona `chats.sync_anchor_enc` (referência técnica cifrada para pedir histórico; nunca conteúdo);
  * - adiciona `pending_sync_anchors` para âncoras que chegaram antes de a conversa existir.
  */
@@ -91,10 +92,13 @@ export async function migrate(db: Db, options: MigrateOptions = {}): Promise<voi
   await db.exec("CREATE INDEX IF NOT EXISTS pending_sync_anchors_updated_idx ON pending_sync_anchors (updated_at)");
   await db.exec("DELETE FROM pending_sync_anchors WHERE updated_at < NOW() - INTERVAL '30 days'");
 
-  // Retenção em horas (1, 6, 24 ou 168 = 7 dias). Usuários existentes não são
-  // alargados: valores antigos em dias continuam sem conversão (padrão 24h).
+  // Retenção em horas (1, 6, 24, 72 = 3 dias, 120 = 5 dias ou 168 = 7 dias).
+  // Usuários existentes não são alargados: valores antigos em dias continuam sem
+  // conversão (padrão 24h).
   await db.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS retention_hours INTEGER NOT NULL DEFAULT 24");
-  await db.exec("UPDATE users SET retention_hours = 24 WHERE retention_hours NOT IN (1, 6, 24, 168)");
+  await db.exec(
+    `UPDATE users SET retention_hours = 24 WHERE retention_hours NOT IN (${RETENTION_HOUR_OPTIONS.join(", ")})`,
+  );
 
   const legacyAccountsPhone = await hasColumn(db, "wa_accounts", "phone");
   const legacyAccountsJid = await hasColumn(db, "wa_accounts", "jid");

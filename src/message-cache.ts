@@ -51,8 +51,10 @@ export interface MessageCache {
   replace(userId: string, chatHash: string, waId: string, payload: string): Promise<boolean>;
   /** Mensagens vivas da conversa, das mais recentes para as mais antigas. */
   listChat(userId: string, chatHash: string, limit: number): Promise<CachedEntry[]>;
-  /** Mensagens vivas da conta, das mais recentes para as mais antigas. */
-  listUser(userId: string, limit: number): Promise<CachedEntry[]>;
+  /** Mensagens vivas da conta, das mais recentes para as mais antigas. Sem limite, devolve todas. */
+  listUser(userId: string, limit?: number): Promise<CachedEntry[]>;
+  /** Remove as mensagens mais antigas da conversa acima do limite e retorna as removidas. */
+  trimChat(userId: string, chatHash: string, cap: number): Promise<CachedEntry[]>;
   get(userId: string, chatHash: string, waId: string): Promise<CachedEntry | null>;
   /** Remove todas as mensagens da conta. Retorna quantas estavam vivas. */
   clearUser(userId: string): Promise<number>;
@@ -218,8 +220,18 @@ export class MemoryMessageCache implements MessageCache {
     return this.sorted((r) => r.userId === userId && r.chatHash === chatHash).slice(0, limit);
   }
 
-  async listUser(userId: string, limit: number): Promise<CachedEntry[]> {
-    return this.sorted((r) => r.userId === userId).slice(0, limit);
+  async listUser(userId: string, limit?: number): Promise<CachedEntry[]> {
+    const entries = this.sorted((r) => r.userId === userId);
+    return limit === undefined ? entries : entries.slice(0, limit);
+  }
+
+  async trimChat(userId: string, chatHash: string, cap: number): Promise<CachedEntry[]> {
+    const chat = this.sorted((r) => r.userId === userId && r.chatHash === chatHash);
+    const extra = chat.slice(Math.max(1, cap));
+    for (const entry of extra) {
+      this.records.delete(messageKey(userId, entry.chatHash, entry.waId));
+    }
+    return extra;
   }
 
   async replace(userId: string, chatHash: string, waId: string, payload: string): Promise<boolean> {
@@ -434,10 +446,28 @@ export class RedisMessageCache implements MessageCache {
     return entries.slice(0, limit);
   }
 
-  async listUser(userId: string, limit: number): Promise<CachedEntry[]> {
+  async listUser(userId: string, limit?: number): Promise<CachedEntry[]> {
     const keys = await this.client.sMembers(userKeysKey(userId));
     const entries = await this.loadKeys(userId, keys);
-    return entries.slice(0, limit);
+    return limit === undefined ? entries : entries.slice(0, limit);
+  }
+
+  async trimChat(userId: string, chatHash: string, cap: number): Promise<CachedEntry[]> {
+    const index = chatIndexKey(userId, chatHash);
+    const ids = await this.client.zRange(index, 0, -1);
+    if (ids.length === 0) return [];
+    const entries = await this.loadKeys(
+      userId,
+      ids.map((waId) => messageKey(userId, chatHash, waId)),
+    );
+    // zRange devolve do mais antigo para o mais novo: o excedente são os primeiros.
+    entries.sort((a, b) => a.sentAtMs - b.sentAtMs);
+    const keep = Math.max(1, cap);
+    const extra = entries.length > keep ? entries.slice(0, entries.length - keep) : [];
+    if (extra.length === 0) return [];
+    await this.client.del(extra.map((entry) => messageKey(userId, chatHash, entry.waId)));
+    await this.dropFromIndexes(userId, chatHash, extra.map((entry) => entry.waId));
+    return extra;
   }
 
   async replace(userId: string, chatHash: string, waId: string, payload: string): Promise<boolean> {
@@ -477,7 +507,7 @@ export class RedisMessageCache implements MessageCache {
   }
 
   async retimeUser(userId: string, ttlMs: number, nowMs: number): Promise<number> {
-    const entries = await this.listUser(userId, 100_000);
+    const entries = await this.listUser(userId);
     let removed = 0;
     const chatExpiry = new Map<string, number>();
     let userExpiry = 0;

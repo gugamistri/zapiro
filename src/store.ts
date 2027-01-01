@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import type { AppConfig, ChatPermission, PermissionMode, RetentionHours } from "./config.js";
+import {
+  normalizeRetentionHours,
+  RETENTION_HOUR_OPTIONS,
+  type AppConfig,
+  type ChatPermission,
+  type PermissionMode,
+  type RetentionHours,
+} from "./config.js";
 import { decryptText, encryptText, keyedHash, opaqueId, randomId, sha256Hex } from "./crypto.js";
 import type { Db, DbTransaction } from "./db.js";
 import {
@@ -52,13 +59,7 @@ import { transcribeAndDiscard, type Transcriber } from "./transcribe.js";
 import { chatDisplayLabel, obfuscatePhone } from "./views/layout.js";
 import { isDownloadableMedia, type MediaDescriptor, type WuzapiClient } from "./wuzapi.js";
 
-export { LID_NEGATIVE_TTL_MS };
-export const RETENTION_HOUR_OPTIONS: readonly RetentionHours[] = [1, 6, 24, 168];
-
-export function normalizeRetentionHours(value: unknown): RetentionHours {
-  const n = Number(value);
-  return n === 1 ? 1 : n === 6 ? 6 : n === 24 ? 24 : n === 168 ? 168 : 24;
-}
+export { LID_NEGATIVE_TTL_MS, RETENTION_HOUR_OPTIONS, normalizeRetentionHours };
 
 /** Linha de telemetria de uma chamada MCP. Nunca contém conteúdo, busca, nomes, telefones ou JIDs. */
 export interface McpCallLogEntry {
@@ -249,6 +250,16 @@ interface CachedMessage {
 const USER_COLUMNS = "id, email, clerk_user_id, permission_mode, retention_hours";
 const CHAT_COLUMNS = "user_id, jid_hash, jid_enc, name, is_group, permission, last_message_at";
 const HOUR_MS = 60 * 60 * 1000;
+
+/**
+ * Limite efetivo de mensagens por conversa: a base vale para até 24h e escala
+ * em degraus inteiros de 24h (3× para 72h, 5× para 120h, 7× para 168h), somando
+ * o extra fixo opcional (mensagens trazidas sob demanda).
+ */
+export function messageCapForRetention(base: number, hours: RetentionHours, extra = 0): number {
+  const multiplier = Math.max(1, Math.ceil(hours / 24));
+  return base * multiplier + extra;
+}
 /** Marcadores de mensagens apagadas são só identificadores e duram sempre a retenção máxima (168h). */
 const ERASED_MARKER_TTL_MS = 168 * HOUR_MS;
 /** Validade de um pedido de HistorySync sob demanda aguardando o webhook. */
@@ -1142,7 +1153,7 @@ export class Store {
     });
   }
 
-  /** Retenção do cache efêmero em horas (1, 6, 24 ou 168). Reduzir recalcula e apaga o excedente na hora. */
+  /** Retenção do cache efêmero em horas (1, 6, 24, 72, 120 ou 168). Reduzir recalcula e apaga o excedente na hora. */
   async setRetention(userId: string, hours: RetentionHours): Promise<number> {
     const normalized = normalizeRetentionHours(hours);
     const ttlMs = normalized * HOUR_MS;
@@ -1152,11 +1163,22 @@ export class Store {
       this.gapAnchors.delete(userId);
       const nowMs = Date.now();
       this.pendingUnavailable.delete(userId);
-      const before = await this.messages.listUser(userId, 1_000_000);
-      const removed = await this.messages.retimeUser(userId, ttlMs, nowMs);
+      const before = await this.messages.listUser(userId);
+      const removedByTime = await this.messages.retimeUser(userId, ttlMs, nowMs);
       await this.messages.retimeAnchors(userId, ttlMs, nowMs);
+      // Reduzir a retenção também reduz o cap por conversa: apara o excedente mais antigo.
+      let removedByCap = 0;
+      for (const chatHash of new Set(before.map((entry) => entry.chatHash))) {
+        const trimmed = await this.messages.trimChat(
+          userId,
+          chatHash,
+          this.perChatCap(normalized, userId, chatHash),
+        );
+        removedByCap += trimmed.length;
+      }
+      const removed = removedByTime + removedByCap;
       if (removed > 0) {
-        const alive = new Set((await this.messages.listUser(userId, 1_000_000)).map((e) => this.erasedKey(e.chatHash, e.waId)));
+        const alive = new Set((await this.messages.listUser(userId)).map((e) => this.erasedKey(e.chatHash, e.waId)));
         this.rememberErased(userId, before.filter((e) => !alive.has(this.erasedKey(e.chatHash, e.waId))), nowMs);
       }
       return removed;
@@ -1166,7 +1188,7 @@ export class Store {
   async clearMessageCache(userId: string): Promise<number> {
     return this.withUserQueue(userId, async () => {
       const nowMs = Date.now();
-      const before = await this.messages.listUser(userId, 1_000_000);
+      const before = await this.messages.listUser(userId);
       const removed = await this.messages.clearUser(userId);
       this.onDemandRequests.delete(userId);
       this.onDemandChats.delete(userId);
@@ -1262,7 +1284,7 @@ export class Store {
       }
     }
     const includeMessageCache = options.includeMessageCache !== false;
-    const cached = includeMessageCache ? await this.messages.listUser(userId, 100_000) : [];
+    const cached = includeMessageCache ? await this.messages.listUser(userId) : [];
     const activeAgentsCount = options.activeAgentsCount !== undefined
       ? options.activeAgentsCount
       : (await this.listActiveAgents(userId)).length;
@@ -1634,7 +1656,7 @@ export class Store {
         sentAtMs,
         expiresAtMs,
       },
-      this.perChatCap(userId, chatHash),
+      this.perChatCap(hours, userId, chatHash),
     );
   }
 
@@ -1802,7 +1824,7 @@ export class Store {
         sentAtMs: parsed.sentAt.getTime(),
         expiresAtMs,
       },
-      this.perChatCap(userId, chatHash),
+      this.perChatCap(hours, userId, chatHash),
     );
   }
 
@@ -1885,7 +1907,7 @@ export class Store {
 
   /**
    * Importa o histórico recente que o WhatsApp envia logo após o pareamento (evento HistorySync).
-   * Só entram mensagens dentro da retenção configurada pelo usuário (1h, 6h, 24h ou 7 dias/168h),
+   * Só entram mensagens dentro da retenção configurada pelo usuário (1h, 6h, 24h, 3 dias/72h, 5 dias/120h ou 7 dias/168h),
    * com expiração = envio + retenção (uma mensagem de 20h atrás expira em 4h com retenção de 24h;
    * não ganha o prazo inteiro de novo).
    * As mesmas regras de privacidade da ingestão ao vivo valem aqui (ingestParsed): conversas
@@ -2032,6 +2054,7 @@ export class Store {
               [chatHash, ...gapHashes],
               batchNewestMs,
               r.anchor.sentAtMs,
+              hours,
             );
             if (hasBetween) continue;
             r.gapDetected = true;
@@ -2179,18 +2202,23 @@ export class Store {
   /** Contas/conversas que receberam mensagens antigas sob demanda (até expirarem). Só em memória. */
   private readonly onDemandChats = new Map<string, Map<string, number>>();
 
-  private perChatCap(userId: string, chatHash?: string): number {
-    const base = this.config.messageCachePerChatCap;
+  private perChatCap(hours: RetentionHours, userId: string, chatHash?: string): number {
     const chats = this.onDemandChats.get(userId);
-    if (!chats) return base;
-    const now = Date.now();
-    for (const [hash, until] of chats) if (until <= now) chats.delete(hash);
-    if (chats.size === 0) {
-      this.onDemandChats.delete(userId);
-      return base;
+    let onDemand = false;
+    if (chats) {
+      const now = Date.now();
+      for (const [hash, until] of chats) if (until <= now) chats.delete(hash);
+      if (chats.size === 0) {
+        this.onDemandChats.delete(userId);
+      } else {
+        onDemand = chatHash === undefined || chats.has(chatHash);
+      }
     }
-    if (chatHash !== undefined && !chats.has(chatHash)) return base;
-    return base + ON_DEMAND_EXTRA_CAP;
+    return messageCapForRetention(
+      this.config.messageCachePerChatCap,
+      hours,
+      onDemand ? ON_DEMAND_EXTRA_CAP : 0,
+    );
   }
 
   /** Esquece pedidos sob demanda, marcas de sincronização e o diretório de identidade em memória. */
@@ -2247,7 +2275,7 @@ export class Store {
 
   /**
    * Guarda só { waId, fromMe, sentAtMs } em memória temporária (validade = retenção do usuário:
-   * 1h, 6h, 24h ou 7 dias/168h) e, para conversas legíveis, a mesma referência criptografada no Postgres.
+   * 1h, 6h, 24h, 3 dias/72h, 5 dias/120h ou 7 dias/168h) e, para conversas legíveis, a mesma referência criptografada no Postgres.
    * Conversas bloqueadas/não legíveis nunca guardam a referência persistida (e a coluna é limpa).
    */
   private async rememberAnchor(
@@ -2334,10 +2362,11 @@ export class Store {
     chatHashes: string[],
     afterMs: number,
     beforeMs: number,
+    hours: RetentionHours,
   ): Promise<boolean> {
     if (beforeMs <= afterMs) return false;
     for (const chatHash of Array.from(new Set(chatHashes))) {
-      const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(userId, chatHash));
+      const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(hours, userId, chatHash));
       for (const entry of entries) {
         if (entry.sentAtMs <= afterMs || entry.sentAtMs >= beforeMs) continue;
         const decoded = this.decode(entry);
@@ -2442,9 +2471,10 @@ export class Store {
       }
     }
     const sentAtMs = message.sentAt.getTime();
+    const hours = normalizeRetentionHours(user.retention_hours);
     for (const jid of related) {
       const chatHash = this.jidHash(jid);
-      const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(userId, chatHash));
+      const entries = await this.messages.listChat(userId, chatHash, this.perChatCap(hours, userId, chatHash));
       if (entries.length > 0 && entries[0]!.sentAtMs >= sentAtMs) return false;
     }
     const expiresAtMs = nowMs + ON_DEMAND_OLDER_TTL_MS;
@@ -2463,7 +2493,7 @@ export class Store {
         sentAtMs,
         expiresAtMs,
       },
-      this.config.messageCachePerChatCap + ON_DEMAND_EXTRA_CAP,
+      messageCapForRetention(this.config.messageCachePerChatCap, hours, ON_DEMAND_EXTRA_CAP),
     );
   }
 
@@ -2493,6 +2523,7 @@ export class Store {
       message.sentAt.toISOString(),
       new Date(expiresAtMs).toISOString(),
     );
+    const hours = normalizeRetentionHours(user.retention_hours);
     return this.messages.put(
       {
         userId,
@@ -2502,9 +2533,9 @@ export class Store {
         sentAtMs: message.sentAt.getTime(),
         expiresAtMs,
       },
-      // Margem extra: as mensagens antigas são as mais velhas da conversa e não podem ser
-      // descartadas pelo limite por conversa logo ao entrar.
-      this.config.messageCachePerChatCap + ON_DEMAND_EXTRA_CAP,
+      // Margem extra fixa sobre o cap escalado: as mensagens antigas são as mais velhas da
+      // conversa e não podem ser descartadas pelo limite por conversa logo ao entrar.
+      messageCapForRetention(this.config.messageCachePerChatCap, hours, ON_DEMAND_EXTRA_CAP),
     );
   }
 
@@ -2525,11 +2556,11 @@ export class Store {
     }
   }
 
-  private async listRelatedEntries(userId: string, hashes: string[]): Promise<CachedEntry[]> {
+  private async listRelatedEntries(userId: string, hashes: string[], hours: RetentionHours): Promise<CachedEntry[]> {
     const seen = new Set<string>();
     const entries: CachedEntry[] = [];
     for (const hash of hashes) {
-      const list = await this.messages.listChat(userId, hash, this.perChatCap(userId, hash));
+      const list = await this.messages.listChat(userId, hash, this.perChatCap(hours, userId, hash));
       for (const entry of list) {
         const key = `${entry.chatHash}:${entry.waId}`;
         if (seen.has(key)) continue;
@@ -2606,9 +2637,11 @@ export class Store {
    */
   async findSyncAnchor(userId: string, chatJid: string): Promise<SyncAnchor | null> {
     await this.reconcilePendingAnchors(userId, [chatJid]);
+    const user = await this.getUser(userId);
+    const hours = normalizeRetentionHours(user?.retention_hours);
     const related = this.relatedChatJids(userId, chatJid);
     const hashes = Array.from(new Set(related.map((jid) => this.jidHash(jid))));
-    const entries = await this.listRelatedEntries(userId, hashes);
+    const entries = await this.listRelatedEntries(userId, hashes, hours);
     // listChat devolve do mais novo para o mais antigo: percorre de trás para frente
     // procurando a mensagem real de conteúdo mais antiga. Entradas antigas gravadas como
     // kind "other"/"[mensagem]" (reações/edições antigas) só são usadas se não houver alternativa.
@@ -2641,9 +2674,11 @@ export class Store {
    */
   async findRecentSyncAnchor(userId: string, chatJid: string): Promise<SyncAnchor | null> {
     await this.reconcilePendingAnchors(userId, [chatJid]);
+    const user = await this.getUser(userId);
+    const hours = normalizeRetentionHours(user?.retention_hours);
     const related = this.relatedChatJids(userId, chatJid);
     const hashes = Array.from(new Set(related.map((jid) => this.jidHash(jid))));
-    const entries = await this.listRelatedEntries(userId, hashes);
+    const entries = await this.listRelatedEntries(userId, hashes, hours);
     const technical = await this.newestTechnicalAnchorForChat(userId, chatJid);
     // listChat devolve do mais novo para o mais antigo. Ignora placeholders de reação/edição
     // antigos e mensagens apagadas quando há uma mensagem real alternativa, como findSyncAnchor.
@@ -2735,10 +2770,14 @@ export class Store {
    * mensagens antigas trazidas sob demanda, ou âncora técnica/persistida). Conversas
    * bloqueadas nunca sinalizam lacuna.
    */
-  async recentHistoryGap(userId: string, chatJid: string): Promise<{ suspected: boolean; note: string | null }> {
+  async recentHistoryGap(
+    userId: string,
+    chatJid: string,
+    known?: { user?: UserRow; chat?: ChatRow },
+  ): Promise<{ suspected: boolean; note: string | null }> {
     try {
-      const user = await this.getUser(userId);
-      const chat = user ? await this.getChat(userId, chatJid) : null;
+      const user = known?.user ?? (await this.getUser(userId));
+      const chat = known?.chat ?? (user ? await this.getChat(userId, chatJid) : null);
       if (!user || !chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
         return { suspected: false, note: null };
       }
@@ -2755,7 +2794,8 @@ export class Store {
           if (Number.isFinite(lastMs)) lastActivityMs = Math.max(lastActivityMs ?? lastMs, lastMs);
         }
         const hash = this.jidHash(jid);
-        const entries = await this.messages.listChat(userId, hash, this.perChatCap(userId, hash));
+        // Só a mensagem mais recente importa; listChat compensa membros órfãos do índice.
+        const entries = await this.messages.listChat(userId, hash, 1);
         for (const entry of entries) {
           if (Number.isFinite(entry.sentAtMs)) {
             newestKnownMs = Math.max(newestKnownMs ?? entry.sentAtMs, entry.sentAtMs);
@@ -3015,7 +3055,7 @@ export class Store {
     return own ? withAlternate(own) : null;
   }
 
-  private async findLatestKnownMessage(userId: string, chatJid: string): Promise<{
+  private async findLatestKnownMessage(userId: string, chatJid: string, hours: RetentionHours): Promise<{
     related: string[];
     latest: TechnicalAnchor | null;
     contentIds: Set<string>;
@@ -3047,7 +3087,7 @@ export class Store {
     };
     for (const jid of related) {
       const hash = this.jidHash(jid);
-      const entries = await this.messages.listChat(userId, hash, this.perChatCap(userId, hash));
+      const entries = await this.messages.listChat(userId, hash, this.perChatCap(hours, userId, hash));
       for (const entry of entries) {
         const decoded = this.decode(entry);
         if (!decoded) continue;
@@ -3134,7 +3174,8 @@ export class Store {
     if (!token) return { requested: false, pending: null };
     // Sincroniza a âncora mais nova do cache para o banco antes de buscar pelo id.
     await this.reconcilePendingAnchors(userId, [chat.jid]);
-    const lookup = await this.findLatestKnownMessage(userId, chat.jid);
+    const hours = normalizeRetentionHours(user.retention_hours);
+    const lookup = await this.findLatestKnownMessage(userId, chat.jid, hours);
     const latest = lookup.latest;
     if (!latest) return { requested: false, pending: null };
     if (lookup.contentIds.has(latest.waId)) return { requested: false, pending: null };
@@ -3207,6 +3248,7 @@ export class Store {
     }
     const token = await this.connectedToken(userId);
     if (!token) return { status: "disconnected" };
+    const hours = normalizeRetentionHours(user.retention_hours);
     // Repara o banco se o cache tiver uma âncora técnica mais nova (inclusive de outra máquina).
     await this.reconcilePendingAnchors(userId, [chat.jid]);
     const chatHash = this.jidHash(chat.jid);
@@ -3233,6 +3275,7 @@ export class Store {
           [chatHash, ...gap.chatHashes],
           gap.oldBoundaryMs,
           gap.anchor.sentAtMs,
+          hours,
         );
         if (hasBetween) {
           this.clearGapAnchor(userId, gap);
@@ -3278,9 +3321,14 @@ export class Store {
     // Garante que a importação em segundo plano terminou antes de ler o cache.
     if (arrived || latestRequest.pending?.fulfilled) await this.withUserQueue(userId, async () => undefined);
     // Devolve tudo o que está vivo na conversa (inclusive o que foi trazido além da retenção).
-    const messages = await this.listMessages(userId, chat.jid, this.config.messageCachePerChatCap + ON_DEMAND_EXTRA_CAP, false);
+    const messages = await this.listMessages(
+      userId,
+      chat.jid,
+      messageCapForRetention(this.config.messageCachePerChatCap, hours, ON_DEMAND_EXTRA_CAP),
+      false,
+    );
     const gapDetected = request.gapDetected || reusedGapAnchor;
-    const recentGap = await this.recentHistoryGap(userId, chat.jid);
+    const recentGap = await this.recentHistoryGap(userId, chat.jid, { user, chat });
     const notes: string[] = [];
     if (missingBeforeNote) notes.push(missingBeforeNote);
     const gapNote = request.gapNote ?? (reusedGapAnchor ? SYNC_GAP_REUSED_NOTE : undefined);
@@ -3294,7 +3342,7 @@ export class Store {
       importedOlder: request.importedOlder,
       anchorSource: anchor.source,
       messages,
-      retentionHours: normalizeRetentionHours(user.retention_hours),
+      retentionHours: hours,
       ...(gapDetected ? { gapDetected: true } : {}),
       ...(recentGap.suspected ? { recentGapSuspected: true } : {}),
       ...(latestRequested ? { latestMessageRequested: true } : {}),
@@ -3324,7 +3372,10 @@ export class Store {
 
   /** Quantidade de mensagens vivas no cache efêmero de uma conversa (usado por list_chats). */
   async cachedCount(userId: string, jid: string): Promise<number> {
-    const entries = await this.messages.listChat(userId, this.jidHash(jid), this.config.messageCachePerChatCap);
+    const user = await this.getUser(userId);
+    const hours = normalizeRetentionHours(user?.retention_hours);
+    const hash = this.jidHash(jid);
+    const entries = await this.messages.listChat(userId, hash, this.perChatCap(hours, userId, hash));
     return entries.length;
   }
 
@@ -3785,7 +3836,7 @@ export class Store {
     const allowed = new Map(chats.map((chat) => [this.jidHash(chat.jid), chat]));
     const ctx = await this.presentationContext(userId, account);
     // Varre todo o cache vivo da conta: após o HistorySync, vários dias de várias conversas passam de 500 mensagens.
-    const entries = await this.messages.listUser(userId, limit > 100_000 ? limit : 100_000);
+    const entries = await this.messages.listUser(userId);
     const needle = query.trim().toLowerCase();
     const hits: Array<Record<string, unknown>> = [];
     for (const entry of entries) {
@@ -4366,7 +4417,9 @@ export class Store {
       new Set(this.relatedChatJids(userId, phoneJid, lidChat.jid).map((jid) => this.jidHash(jid))),
     ).sort();
     const redisAnchors = await Promise.all(relatedHashes.map((hash) => this.readRedisAnchor(userId, hash)));
-    await this.copyCachedMessages(userId, lidHash, phoneHash);
+    const user = await this.getUser(userId);
+    const hours = normalizeRetentionHours(user?.retention_hours);
+    await this.copyCachedMessages(userId, lidHash, phoneHash, hours);
     await this.db.transaction(async (tx) => {
       const userResult = await tx.query<{ permission_mode: PermissionMode }>(
         "SELECT permission_mode FROM users WHERE id = $1 FOR UPDATE",
@@ -4436,9 +4489,18 @@ export class Store {
   }
 
   /** Copia mensagens vivas do cache de um JID para outro (self-chat @lid -> telefone). */
-  private async copyCachedMessages(userId: string, fromHash: string, toHash: string): Promise<void> {
+  private async copyCachedMessages(userId: string, fromHash: string, toHash: string, hours: RetentionHours): Promise<void> {
     if (fromHash === toHash) return;
-    const entries = await this.messages.listChat(userId, fromHash, this.config.messageCachePerChatCap);
+    const originCap = this.perChatCap(hours, userId, fromHash);
+    const entries = await this.messages.listChat(userId, fromHash, originCap);
+    // Se a origem tem o extra sob demanda, o destino precisa da mesma marca para o put
+    // não cortar o histórico no cap base (nem derrubar o extra na próxima gravação).
+    const marked = this.onDemandChats.get(userId);
+    const until = marked?.get(fromHash);
+    if (marked && until !== undefined) {
+      marked.set(toHash, Math.max(marked.get(toHash) ?? 0, until));
+    }
+    const writeCap = Math.max(originCap, this.perChatCap(hours, userId, toHash));
     for (const entry of entries) {
       await this.messages.put(
         {
@@ -4449,7 +4511,7 @@ export class Store {
           sentAtMs: entry.sentAtMs,
           expiresAtMs: entry.expiresAtMs,
         },
-        this.config.messageCachePerChatCap,
+        writeCap,
       );
     }
   }
