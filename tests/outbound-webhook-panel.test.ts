@@ -307,8 +307,8 @@ describe("painel do webhook de saída", () => {
     expect(tested.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_test_sent");
     const call = calls[1]!;
     const timestamp = call.headers["X-Zapiro-Timestamp"]!;
-    const expectedNew = `v1=${createHmac("sha256", newSecret).update(`${timestamp}.${call.body}`).digest("hex")}`;
-    const expectedOld = `v1=${createHmac("sha256", oldSecret).update(`${timestamp}.${call.body}`).digest("hex")}`;
+    const expectedNew = `t=${timestamp},v1=${createHmac("sha256", newSecret).update(`${timestamp}.${call.body}`).digest("hex")}`;
+    const expectedOld = `t=${timestamp},v1=${createHmac("sha256", oldSecret).update(`${timestamp}.${call.body}`).digest("hex")}`;
     expect(call.headers["X-Zapiro-Signature"]).toBe(expectedNew);
     expect(call.headers["X-Zapiro-Signature"]).not.toBe(expectedOld);
     expect(timingSafeEqual(Buffer.from(call.headers["X-Zapiro-Signature"]!), Buffer.from(expectedNew))).toBe(true);

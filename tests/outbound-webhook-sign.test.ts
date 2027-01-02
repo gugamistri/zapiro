@@ -20,12 +20,13 @@ describe("segredo, assinatura e payload do webhook de saída", () => {
     expect(masked).not.toContain(secret.slice(6, 20));
   });
 
-  it("assina v1= com HMAC-SHA256 de timestamp + ponto + corpo bruto e confere com timingSafeEqual", () => {
+  it("assina t=<segundos>,v1= com HMAC-SHA256 de t + ponto + corpo bruto e confere com timingSafeEqual", () => {
     const secret = generateOutboundWebhookSecret();
     const timestamp = "1767270000";
     const body = JSON.stringify({ event: "webhook.test", delivery_id: "abc" });
     const signature = signOutboundWebhook(secret, timestamp, body);
-    const expected = `v1=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`;
+    const expected = `t=${timestamp},v1=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`;
+    expect(signature).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
     expect(signature).toBe(expected);
     const a = Buffer.from(signature);
     const b = Buffer.from(expected);
