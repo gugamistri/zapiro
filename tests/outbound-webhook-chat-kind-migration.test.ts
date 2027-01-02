@@ -16,6 +16,7 @@ describe("migração de outbound_webhooks.chat_kind", () => {
     db = await createPgliteDb();
     await db.exec(schemaSql());
     // Simula instalação antiga: tabela sem a coluna chat_kind.
+    await db.exec("DROP TABLE IF EXISTS outbound_webhook_tags");
     await db.exec("DROP TABLE outbound_webhooks");
     await db.exec(`CREATE TABLE outbound_webhooks (
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

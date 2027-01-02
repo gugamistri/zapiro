@@ -200,11 +200,30 @@ function jidAliases(state: UserIdentityState, rawJid: string | null | undefined)
   return out;
 }
 
+export type IdentityPairListener = (userId: string, lidJid: string, phoneJid: string) => void;
+
 export class IdentityCache {
   private readonly users = new Map<string, UserIdentityState>();
 
+  constructor(private readonly onPair?: IdentityPairListener) {}
+
   forgetUser(userId: string): void {
     this.users.delete(userId);
+  }
+
+  /**
+   * Único ponto que grava pares no diretório em memória. Avisa o Store para que
+   * pares relevantes para tags sejam persistidos em chat_tag_aliases.
+   */
+  private setPair(state: UserIdentityState, userId: string, lidJid: string, phoneJid: string): void {
+    if (!lidJid || !phoneJid || lidJid === phoneJid) return;
+    state.pairs.set(lidJid, phoneJid);
+    state.pairs.set(phoneJid, lidJid);
+    try {
+      this.onPair?.(userId, lidJid, phoneJid);
+    } catch {
+      // Aviso auxiliar nunca pode interromper o aprendizado de identidade.
+    }
   }
 
   /** Remove diretórios de contas sem atividade há mais que o TTL (memória temporária do processo). */
@@ -249,8 +268,7 @@ export class IdentityCache {
       return;
     }
     const state = this.state(userId);
-    state.pairs.set(lid, phone);
-    state.pairs.set(phone, lid);
+    this.setPair(state, userId, lid, phone);
     const phoneDigitsValue = phoneFromJid(phone);
     if (phoneDigitsValue) {
       state.knownPhones.add(phoneDigitsValue);
@@ -346,8 +364,7 @@ export class IdentityCache {
     if (digits && digits.length >= 10) {
       state.ownerPhone = digits;
       state.knownPhones.add(digits);
-      state.pairs.set(normalizeChatJid(`${digits}@s.whatsapp.net`), normalizedLid);
-      state.pairs.set(normalizedLid, normalizeChatJid(`${digits}@s.whatsapp.net`));
+      this.setPair(state, userId, normalizedLid, normalizeChatJid(`${digits}@s.whatsapp.net`));
       state.lidNegativeAt.delete(digits);
     }
     state.ownerLid = normalizedLid;
@@ -380,8 +397,7 @@ export class IdentityCache {
     const state = this.state(userId);
     const phoneJid = normalizeChatJid(`${digits}@s.whatsapp.net`);
     state.knownPhones.add(digits);
-    state.pairs.set(phoneJid, normalizedLid);
-    state.pairs.set(normalizedLid, phoneJid);
+    this.setPair(state, userId, normalizedLid, phoneJid);
     state.lidNegativeAt.delete(digits);
     if (state.ownerPhone === digits) {
       state.ownerLid = normalizedLid;
