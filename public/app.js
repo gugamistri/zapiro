@@ -588,6 +588,23 @@
     selectCheck: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
   };
 
+  const TAG_COLORS = {
+    slate: { bg: "#E2E8F0", fg: "#1E293B" },
+    blue: { bg: "#DBEAFE", fg: "#1E3A8A" },
+    teal: { bg: "#CCFBF1", fg: "#115E59" },
+    green: { bg: "#DCFCE7", fg: "#14532D" },
+    amber: { bg: "#FEF3C7", fg: "#78350F" },
+    orange: { bg: "#FFEDD5", fg: "#7C2D12" },
+    rose: { bg: "#FFE4E6", fg: "#881337" },
+    violet: { bg: "#EDE9FE", fg: "#4C1D95" },
+  };
+  const TAG_HEX_RE = /^#[0-9a-fA-F]{6}$/;
+
+  const tagFilterChips = Array.from(document.querySelectorAll("[data-tag-filter-id]"));
+  const tagMatchButtons = Array.from(document.querySelectorAll("[data-tag-match]"));
+  const tagFilterClear = document.querySelector("[data-tag-filter-clear]");
+  const tagFilterStatus = document.querySelector("[data-tag-filter-status]");
+
   let activeFilter = "all";
   let counts = { all: Number(shell.getAttribute("data-panel-total")) || 0, reply: 0, read: 0, blocked: 0 };
   let currentTotal = counts.all;
@@ -598,6 +615,9 @@
   let requestController = null;
   let debounceTimer = null;
   const selectedIds = new Set();
+  const selectedTagIds = new Set();
+  const chatTagsById = new Map();
+  const tagFilterState = { match: "any" };
 
   /* Constrói um SVG estático (markup fixo do bundle, nunca texto do usuário). */
   function svgNode(markup) {
@@ -681,6 +701,75 @@
     }
   }
 
+  /* ---------------- Chips de tags nas linhas ---------------- */
+
+  function buildTagChipElement(tag) {
+    const chip = document.createElement("span");
+    const rawKey = tag && typeof tag.colorKey === "string" ? tag.colorKey : "slate";
+    const key = rawKey === "custom" || Object.prototype.hasOwnProperty.call(TAG_COLORS, rawKey) ? rawKey : "slate";
+    chip.className = "tag-chip chat-tag-chip tag-chip-" + key;
+    const name = tag && tag.name != null ? String(tag.name) : "";
+    chip.textContent = name;
+    chip.title = name;
+    const fallback = TAG_COLORS[key] || TAG_COLORS.slate;
+    const bg = tag && typeof tag.bg === "string" && TAG_HEX_RE.test(tag.bg) ? tag.bg.toUpperCase() : fallback.bg;
+    const fg = tag && typeof tag.fg === "string" && TAG_HEX_RE.test(tag.fg) ? tag.fg.toUpperCase() : fallback.fg;
+    chip.style.backgroundColor = bg;
+    chip.style.color = fg;
+    return chip;
+  }
+
+  function buildChatTagsRow(tags) {
+    if (!Array.isArray(tags) || tags.length === 0) return null;
+    const row = document.createElement("span");
+    row.className = "chat-tag-row";
+    row.setAttribute("aria-label", "Tags: " + tags.map((tag) => (tag && tag.name != null ? String(tag.name) : "")).join(", "));
+    tags.slice(0, 3).forEach((tag) => row.appendChild(buildTagChipElement(tag)));
+    if (tags.length > 3) {
+      const more = document.createElement("span");
+      more.className = "chat-tag-more";
+      more.textContent = "+" + (tags.length - 3);
+      more.title = tags.slice(3).map((tag) => (tag && tag.name != null ? String(tag.name) : "")).join(", ");
+      row.appendChild(more);
+    }
+    return row;
+  }
+
+  function parseJsonArrayAttr(element, attr) {
+    try {
+      const parsed = JSON.parse(element.getAttribute(attr) || "[]");
+      return Array.isArray(parsed) ? parsed.map((value) => String(value)) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function tagsForChatItem(element) {
+    return parseJsonArrayAttr(element, "data-chat-tags");
+  }
+
+  function assistantTagsForChatItem(element) {
+    return parseJsonArrayAttr(element, "data-chat-assistant-tags");
+  }
+
+  function setChatItemTags(item, tags) {
+    const list = Array.isArray(tags) ? tags.filter((tag) => tag && typeof tag === "object") : [];
+    const tagIds = list.map((tag) => String(tag.id || ""));
+    const assistantTagIds = list
+      .filter((tag) => tag.linkCreatedBy === "assistant")
+      .map((tag) => String(tag.id || ""));
+    item.setAttribute("data-chat-tags", JSON.stringify(tagIds));
+    item.setAttribute("data-chat-assistant-tags", JSON.stringify(assistantTagIds));
+    const chatId = item.getAttribute("data-chat-id") || "";
+    if (chatId) chatTagsById.set(chatId, { tags: tagIds, assistantTags: assistantTagIds });
+    const meta = item.querySelector(".chat-meta");
+    if (!meta) return;
+    const existing = meta.querySelector(".chat-tag-row");
+    if (existing) existing.remove();
+    const row = buildChatTagsRow(list);
+    if (row) meta.appendChild(row);
+  }
+
   /* ---------------- Renderização de itens (mesma estrutura do SSR) ---------------- */
 
   function buildChatItem(item) {
@@ -690,12 +779,14 @@
     li.setAttribute("data-chat-label", item.label);
     li.setAttribute("data-chat-group", item.isGroup ? "1" : "0");
     li.setAttribute("data-chat-perm", item.permission);
+    const itemTags = Array.isArray(item.tags) ? item.tags : [];
     li.setAttribute(
       "data-chat-search",
       [
         item.label,
         item.showPhoneSubline ? item.maskedPhone : "",
         item.isGroup ? "grupo" : "individual",
+        ...itemTags.map((tag) => (tag && tag.name != null ? String(tag.name) : "")),
       ].filter(Boolean).join(" ").toLowerCase(),
     );
 
@@ -776,6 +867,7 @@
     row.appendChild(avatar);
     row.appendChild(meta);
     li.appendChild(row);
+    setChatItemTags(li, itemTags);
     if (selectedIds.has(item.id)) li.classList.add("is-checked");
     return li;
   }
@@ -784,17 +876,24 @@
     const li = document.createElement("li");
     li.className = "empty-state";
     const isGroups = scope === "grupos";
+    const hasTagFilter = selectedTagIds.size > 0;
     const filtered = activeFilter !== "all" || Boolean(searchInput && searchInput.value && searchInput.value.trim());
     li.appendChild(svgNode(isGroups ? STATIC_SVGS.users : STATIC_SVGS.chat));
     const title = document.createElement("strong");
-    title.textContent = filtered
-      ? (isGroups ? "Nenhum grupo encontrado" : "Nenhum contato encontrado")
-      : (isGroups ? "Nenhum grupo sincronizado" : "Nenhum contato sincronizado");
     const hint = document.createElement("span");
     hint.className = "small";
-    hint.textContent = filtered
-      ? "Tente outra busca ou outro filtro de permissão."
-      : (isGroups ? "Importando seus grupos — eles aparecem aqui em instantes." : "Importando suas conversas — elas aparecem aqui em instantes.");
+    if (hasTagFilter) {
+      title.textContent = "Nenhuma conversa encontrada com essas tags.";
+      hint.textContent = "Tente outras tags ou limpe o filtro.";
+    } else if (filtered) {
+      title.textContent = isGroups ? "Nenhum grupo encontrado" : "Nenhum contato encontrado";
+      hint.textContent = "Tente outra busca ou outro filtro de permissão.";
+    } else {
+      title.textContent = isGroups ? "Nenhum grupo sincronizado" : "Nenhum contato sincronizado";
+      hint.textContent = isGroups
+        ? "Importando seus grupos — eles aparecem aqui em instantes."
+        : "Importando suas conversas — elas aparecem aqui em instantes.";
+    }
     li.appendChild(title);
     li.appendChild(hint);
     return li;
@@ -843,6 +942,10 @@
       limit: String(pageSize),
       offset: String(offset),
     });
+    if (selectedTagIds.size > 0) {
+      params.set("tags", Array.from(selectedTagIds).join(","));
+      params.set("tags_match", tagFilterState.match);
+    }
 
     try {
       const res = await fetch("/api/chats?" + params.toString(), {
@@ -914,6 +1017,61 @@
     });
   });
 
+  function updateTagFilterUi() {
+    tagFilterChips.forEach((chip) => {
+      const id = chip.getAttribute("data-tag-filter-id") || "";
+      const active = selectedTagIds.has(id);
+      chip.classList.toggle("is-active", active);
+      chip.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    tagMatchButtons.forEach((button) => {
+      const active = (button.getAttribute("data-tag-match") || "any") === tagFilterState.match;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    if (tagFilterClear) tagFilterClear.disabled = selectedTagIds.size === 0;
+  }
+
+  function handleTagFilterChange() {
+    updateTagFilterUi();
+    if (selectedIds.size > 0) {
+      clearSelection();
+      if (tagFilterStatus) tagFilterStatus.textContent = "Seleção limpa porque o filtro mudou.";
+    } else if (tagFilterStatus) {
+      tagFilterStatus.textContent = "";
+    }
+    fetchPage(0, false);
+  }
+
+  tagFilterChips.forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const id = chip.getAttribute("data-tag-filter-id") || "";
+      if (!id) return;
+      if (selectedTagIds.has(id)) selectedTagIds.delete(id);
+      else selectedTagIds.add(id);
+      handleTagFilterChange();
+    });
+  });
+
+  tagMatchButtons.forEach((button) => {
+    button.addEventListener("click", () => {
+      const next = button.getAttribute("data-tag-match") === "all" ? "all" : "any";
+      if (next === tagFilterState.match) return;
+      tagFilterState.match = next;
+      if (selectedTagIds.size > 0) handleTagFilterChange();
+      else updateTagFilterUi();
+    });
+  });
+
+  if (tagFilterClear) {
+    tagFilterClear.addEventListener("click", () => {
+      if (selectedTagIds.size === 0) return;
+      selectedTagIds.clear();
+      handleTagFilterChange();
+    });
+  }
+  updateTagFilterUi();
+
   if (loadMoreBtn) loadMoreBtn.addEventListener("click", () => { void loadNextPage(); });
 
   if (footerEl && typeof IntersectionObserver === "function") {
@@ -955,6 +1113,14 @@
 
   const bulkBar = document.getElementById("bulk-bar");
   const bulkCount = document.getElementById("bulk-count");
+  const bulkTagsSheet = document.querySelector("[data-bulk-tags-sheet]");
+  const bulkTagsApply = bulkTagsSheet ? bulkTagsSheet.querySelector("[data-bulk-tags-apply]") : null;
+  const bulkTagsTooMany = bulkTagsSheet ? bulkTagsSheet.querySelector("[data-bulk-tags-too-many]") : null;
+  const bulkTagsStatusEl = bulkTagsSheet ? bulkTagsSheet.querySelector("[data-bulk-tags-status]") : null;
+  const bulkTagsErrorEl = bulkTagsSheet ? bulkTagsSheet.querySelector("[data-bulk-tags-error]") : null;
+  const bulkTagsSummary = bulkTagsSheet ? bulkTagsSheet.querySelector("[data-bulk-tags-summary]") : null;
+  const bulkTagsRows = bulkTagsSheet ? Array.from(bulkTagsSheet.querySelectorAll("[data-bulk-tag-row]")) : [];
+  let bulkTagsLastOpener = null;
   const checks = () => Array.from(document.querySelectorAll("[data-chat-check]"));
   const itemOf = (input) => input.closest(".chat-item");
   let bulkBusy = false;
@@ -995,6 +1161,7 @@
       visibleBtn.classList.toggle("is-active", allVisibleSelected);
       visibleBtn.setAttribute("aria-pressed", allVisibleSelected ? "true" : "false");
     }
+    if (bulkTagsSheet && !bulkTagsSheet.hidden) refreshBulkTagsSheet();
   }
 
   function clearSelection() {
@@ -1030,6 +1197,7 @@
 
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape" || selectedIds.size === 0 || bulkBusy) return;
+      if (bulkTagsSheet && !bulkTagsSheet.hidden) return;
       if (settingsModal && !settingsModal.hidden) return;
       if (modal && !modal.hidden) return;
       clearSelection();
@@ -1084,6 +1252,287 @@
     });
   }
 
+  /* ---------------- Atribuição de tags em massa ---------------- */
+
+  const BULK_TAGS_MAX = 50;
+  const BULK_TAGS_TOO_MANY_TEXT = "Envie no máximo 50 conversas por vez.";
+
+  function setBulkTagsFeedback(kind, message) {
+    const target = kind === "status" ? bulkTagsStatusEl : kind === "error" ? bulkTagsErrorEl : null;
+    if (bulkTagsStatusEl) {
+      bulkTagsStatusEl.textContent = kind === "status" ? message : "";
+      bulkTagsStatusEl.hidden = kind !== "status" || !message;
+    }
+    if (bulkTagsErrorEl) {
+      bulkTagsErrorEl.textContent = kind === "error" ? message : "";
+      bulkTagsErrorEl.hidden = kind !== "error" || !message;
+    }
+    if (target && message) target.scrollIntoView({ block: "nearest" });
+  }
+
+  function setBulkTagMode(row, mode) {
+    const value = mode === "add" || mode === "remove" ? mode : "keep";
+    row.dataset.bulkTagMode = value;
+    row.querySelectorAll("[data-bulk-tag-mode]").forEach((button) => {
+      const active = button.getAttribute("data-bulk-tag-mode") === value;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  function refreshBulkTagsSheet() {
+    if (!bulkTagsSheet) return;
+    const selectedList = Array.from(selectedIds);
+    const selectedEntries = selectedList.map((id) => chatTagsById.get(id));
+    const count = selectedList.length;
+    if (bulkTagsSummary) {
+      bulkTagsSummary.textContent = count === 0
+        ? "Nenhuma conversa selecionada."
+        : count === 1
+          ? "1 conversa selecionada."
+          : count + " conversas selecionadas.";
+    }
+    const tooMany = count > BULK_TAGS_MAX;
+    if (bulkTagsTooMany) {
+      bulkTagsTooMany.textContent = BULK_TAGS_TOO_MANY_TEXT;
+      bulkTagsTooMany.hidden = !tooMany;
+    }
+    if (bulkTagsApply) bulkTagsApply.disabled = tooMany || count === 0;
+    bulkTagsRows.forEach((row) => {
+      const tagId = row.getAttribute("data-tag-id") || "";
+      const inChats = selectedEntries.filter((entry) => entry && entry.tags.includes(tagId)).length;
+      const stateEl = row.querySelector("[data-bulk-tag-state]");
+      if (stateEl) {
+        stateEl.textContent = count === 0
+          ? ""
+          : inChats === count
+            ? "Em todas as conversas selecionadas"
+            : inChats > 0
+              ? "Em algumas conversas selecionadas"
+              : "Não está nas conversas selecionadas";
+      }
+      const assistantEl = row.querySelector("[data-bulk-tag-assistant]");
+      if (assistantEl) {
+        const linkAssistant = selectedEntries.some((entry) => entry && entry.assistantTags.includes(tagId));
+        const tagAssistant = row.getAttribute("data-tag-created-by") === "assistant";
+        assistantEl.textContent = linkAssistant
+          ? "Vínculo criado pelo assistente"
+          : tagAssistant
+            ? "Criada pelo assistente"
+            : "";
+        assistantEl.hidden = !linkAssistant && !tagAssistant;
+      }
+    });
+  }
+
+  function closeBulkTagsSheet(restoreFocus = true) {
+    if (!bulkTagsSheet || bulkTagsSheet.hidden) return;
+    bulkTagsSheet.hidden = true;
+    bulkTagsSheet.classList.remove("is-open");
+    if (restoreFocus && bulkTagsLastOpener && typeof bulkTagsLastOpener.focus === "function") {
+      bulkTagsLastOpener.focus();
+    }
+  }
+
+  function openBulkTagsSheet(opener) {
+    if (!bulkTagsSheet) return;
+    document.dispatchEvent(new window.Event("zapiro:close-tooltips"));
+    bulkTagsLastOpener = opener || (bulkBar ? bulkBar.querySelector("[data-bulk-tags]") : null);
+    setBulkTagsFeedback("", "");
+    bulkTagsRows.forEach((row) => setBulkTagMode(row, "keep"));
+    bulkTagsSheet.hidden = false;
+    bulkTagsSheet.classList.add("is-open");
+    refreshBulkTagsSheet();
+    const focusTarget = bulkTagsSheet.querySelector("[data-bulk-tags-close]") || bulkTagsApply;
+    if (focusTarget && typeof focusTarget.focus === "function") {
+      try { focusTarget.focus({ preventScroll: true }); } catch { focusTarget.focus(); }
+    }
+  }
+
+  if (bulkBar) {
+    bulkBar.querySelector("[data-bulk-tags]")?.addEventListener("click", (event) => {
+      event.preventDefault();
+      openBulkTagsSheet(event.currentTarget);
+    });
+  }
+
+  if (bulkTagsSheet) {
+    bulkTagsSheet.querySelectorAll("[data-bulk-tags-close]").forEach((button) => {
+      button.addEventListener("click", () => closeBulkTagsSheet());
+    });
+
+    bulkTagsRows.forEach((row) => {
+      row.querySelectorAll("[data-bulk-tag-mode]").forEach((button) => {
+        button.addEventListener("click", () => {
+          setBulkTagMode(row, button.getAttribute("data-bulk-tag-mode") || "keep");
+        });
+      });
+    });
+
+    const createTagButton = bulkTagsSheet.querySelector("[data-bulk-tags-new]");
+    if (createTagButton) {
+      createTagButton.addEventListener("click", () => {
+        const tagsById = {};
+        selectedIds.forEach((id) => {
+          const entry = chatTagsById.get(id);
+          tagsById[id] = {
+            tags: entry ? Array.from(entry.tags) : [],
+            assistantTags: entry ? Array.from(entry.assistantTags) : [],
+          };
+        });
+        try {
+          window.sessionStorage.setItem("zapiro.bulkTagsDraft", JSON.stringify({ ids: Array.from(selectedIds), tagsById }));
+        } catch {
+          // Armazenamento bloqueado: segue sem preservar a seleção.
+        }
+        closeBulkTagsSheet(false);
+        const newButton = document.querySelector("#chat-tags [data-tag-new]");
+        if (newButton) {
+          newButton.click();
+          newButton.scrollIntoView({ block: "nearest" });
+        }
+      });
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || bulkTagsSheet.hidden) return;
+      event.preventDefault();
+      closeBulkTagsSheet();
+    });
+
+    if (bulkTagsApply) {
+      bulkTagsApply.addEventListener("click", async () => {
+        const ids = Array.from(selectedIds);
+        if (ids.length === 0 || bulkTagsSheet.getAttribute("aria-busy") === "true") return;
+        if (ids.length > BULK_TAGS_MAX) {
+          if (bulkTagsTooMany) {
+            bulkTagsTooMany.textContent = BULK_TAGS_TOO_MANY_TEXT;
+            bulkTagsTooMany.hidden = false;
+          }
+          if (bulkTagsApply) bulkTagsApply.disabled = true;
+          return;
+        }
+        const add = [];
+        const remove = [];
+        bulkTagsRows.forEach((row) => {
+          const mode = row.dataset.bulkTagMode || "keep";
+          const tagId = row.getAttribute("data-tag-id") || "";
+          if (!tagId) return;
+          if (mode === "add") add.push(tagId);
+          else if (mode === "remove") remove.push(tagId);
+        });
+        if (add.length === 0 && remove.length === 0) {
+          setBulkTagsFeedback("error", "Informe tags para adicionar ou remover.");
+          return;
+        }
+        bulkTagsSheet.setAttribute("aria-busy", "true");
+        if (bulkTagsApply) bulkTagsApply.disabled = true;
+        setBulkTagsFeedback("", "");
+        try {
+          const res = await fetch("/api/chats/tags", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({ chats: ids, add, remove }),
+          });
+          if (res.status === 401) {
+            const destination = scope === "grupos"
+              ? "/?tab=grupos&notice=tags_session_renewed#chat-tags"
+              : "/?tab=conversas&notice=tags_session_renewed#chat-tags";
+            window.location.assign("/login?next=" + encodeURIComponent(destination));
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(
+              data && typeof data.error === "string"
+                ? data.error
+                : "Não foi possível atualizar as tags agora. Tente novamente em instantes.",
+            );
+          }
+          const updatedCount = Number(data.updated || 0);
+          const message = typeof data.message === "string" && data.message
+            ? data.message
+            : "Tags atualizadas em " + updatedCount + " conversa(s).";
+          const hasTextQuery = Boolean(searchInput && searchInput.value && searchInput.value.trim());
+          if (selectedTagIds.size > 0 || hasTextQuery) {
+            clearSelection();
+            await fetchPage(0, false);
+          } else if (Array.isArray(data.chats)) {
+            data.chats.forEach((update) => {
+              if (!update || typeof update.id !== "string") return;
+              const item = chatItems().find((el) => el.getAttribute("data-chat-id") === update.id);
+              if (item) setChatItemTags(item, update.tags);
+            });
+          }
+          setBulkTagsFeedback("status", message);
+          bulkTagsRows.forEach((row) => setBulkTagMode(row, "keep"));
+          refreshBulkTagsSheet();
+        } catch (error) {
+          setBulkTagsFeedback(
+            "error",
+            error instanceof Error
+              ? error.message
+              : "Não foi possível atualizar as tags agora. Tente novamente em instantes.",
+          );
+        } finally {
+          bulkTagsSheet.removeAttribute("aria-busy");
+          if (bulkTagsApply) bulkTagsApply.disabled = selectedIds.size > BULK_TAGS_MAX || selectedIds.size === 0;
+        }
+      });
+    }
+  }
+
+  function readBulkTagsDraft() {
+    let raw;
+    try {
+      raw = window.sessionStorage.getItem("zapiro.bulkTagsDraft");
+      window.sessionStorage.removeItem("zapiro.bulkTagsDraft");
+    } catch {
+      return null;
+    }
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function restoreBulkTagsDraft() {
+    const draft = readBulkTagsDraft();
+    if (!draft) return;
+    const ids = [];
+    const seen = new Set();
+    const rawIds = Array.isArray(draft.ids) ? draft.ids : [];
+    for (const value of rawIds) {
+      if (typeof value !== "string" || !value.trim() || seen.has(value)) continue;
+      seen.add(value);
+      ids.push(value);
+    }
+    if (ids.length === 0) return;
+    const notice = new URLSearchParams(window.location.search).get("notice");
+    if (notice === "tags_session_renewed") return;
+    const tagsById = draft.tagsById && typeof draft.tagsById === "object" && !Array.isArray(draft.tagsById)
+      ? draft.tagsById
+      : {};
+    ids.forEach((id) => {
+      selectedIds.add(id);
+      const entry = Object.prototype.hasOwnProperty.call(tagsById, id) ? tagsById[id] : null;
+      if (!entry || typeof entry !== "object") return;
+      const tags = Array.isArray(entry.tags)
+        ? entry.tags.filter((tagId) => typeof tagId === "string" && tagId)
+        : [];
+      const assistantTags = Array.isArray(entry.assistantTags)
+        ? entry.assistantTags.filter((tagId) => typeof tagId === "string" && tagId)
+        : [];
+      chatTagsById.set(id, { tags, assistantTags });
+    });
+    syncBulkBar();
+    if (notice === "tag_created") openBulkTagsSheet();
+  }
+
   /* ---------------- Sincronização em segundo plano ---------------- */
 
   function updateConnPill(phoneMasked) {
@@ -1135,7 +1584,7 @@
 
   function idleOnFirstPage() {
     return !loading && !requestController && !bulkBusy
-      && selectedIds.size === 0 && activeFilter === "all"
+      && selectedIds.size === 0 && activeFilter === "all" && selectedTagIds.size === 0
       && !(searchInput && searchInput.value ? searchInput.value : "").trim()
       && nextOffset <= pageSize;
   }
@@ -1229,6 +1678,15 @@
     });
   }
 
+  chatItems().forEach((item) => {
+    const id = item.getAttribute("data-chat-id") || "";
+    if (!id) return;
+    chatTagsById.set(id, {
+      tags: tagsForChatItem(item),
+      assistantTags: assistantTagsForChatItem(item),
+    });
+  });
+  restoreBulkTagsDraft();
   syncBulkBar();
   updateProgress();
   announceResults();

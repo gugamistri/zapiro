@@ -4,7 +4,7 @@ import { isTinyAsrTranscriptionUrl, localTranscriptionEnabled, mcpResourceUrl } 
 import { canRead } from "./permissions.js";
 import { COUNTRY_OPTIONS, findCountry, inferCountryCode, isLidJid, nationalPhonePart } from "./phone.js";
 import type { OutboundWebhookPanelData } from "./outbound-webhook.js";
-import type { ActiveAgentRow, AssistantTagActivityRecord, ChatListCounts, ChatPageResult, ChatRow, McpUsageSummary, PrivacySummary, TagOrigin } from "./store.js";
+import type { ActiveAgentRow, AssistantTagActivityRecord, ChatListCounts, ChatPageResult, ChatPageTag, ChatRow, McpUsageSummary, PrivacySummary, TagOrigin } from "./store.js";
 import {
   isTagColorKey,
   resolveTagColor,
@@ -804,8 +804,30 @@ function permIconHtml(permission: ChatPermission, readable: boolean): string {
 
 const SELECT_CHECK_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
 const BULK_CLOSE_ICON = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+const BULK_TAGS_ICON = `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z"/><circle cx="7" cy="7" r="1.1"/></svg>`;
 
-function renderChatListItem(chat: ChatRow & { opaqueId: string }, mode: PermissionMode, _selected: boolean): string {
+function renderChatTagChips(tags: ChatPageTag[] | undefined): string {
+  if (!tags || tags.length === 0) return "";
+  const shown = tags.slice(0, 3);
+  const extra = tags.length - shown.length;
+  const chips = shown.map((tag) => {
+    const color = resolveTagColor(tag.colorKey, tag.colorHex);
+    const cls = color.key === "custom"
+      ? "tag-chip tag-chip-custom chat-tag-chip"
+      : `tag-chip tag-chip-${color.key} chat-tag-chip`;
+    const style = color.key === "custom"
+      ? ` style="background:${esc(color.bg)};color:${esc(color.fg)}"`
+      : "";
+    return `<span class="${cls}" title="${esc(tag.name)}"${style}>${esc(tag.name)}</span>`;
+  }).join("");
+  const extraNames = tags.slice(3).map((tag) => tag.name).join(", ");
+  const more = extra > 0
+    ? `<span class="chat-tag-more" title="${esc(extraNames)}">+${extra}</span>`
+    : "";
+  return `<span class="chat-tag-row" aria-label="${esc(`Tags: ${tags.map((tag) => tag.name).join(", ")}`)}">${chips}${more}</span>`;
+}
+
+function renderChatListItem(chat: ChatRow & { opaqueId: string; tags?: ChatPageTag[] }, mode: PermissionMode, _selected: boolean): string {
   const label = chatDisplayLabel({ name: chat.name, jid: chat.jid, is_group: chat.is_group });
   // @lid não é telefone: não inventa uma máscara 4+4 para um identificador interno.
   const maskedPhone = chat.is_group || isLidJid(chat.jid) ? "" : obfuscatePhone(chat.jid);
@@ -815,10 +837,18 @@ function renderChatListItem(chat: ChatRow & { opaqueId: string }, mode: Permissi
   const time = formatShortTime(chat.last_message_at);
   const readable = canRead(mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission });
   const iso = chat.last_message_at ? new Date(chat.last_message_at).toISOString() : "";
-  const searchTokens = [label, showPhoneSubline ? maskedPhone : "", chat.is_group ? "grupo" : "individual"]
+  const tags = chat.tags ?? [];
+  const searchTokens = [
+    label,
+    showPhoneSubline ? maskedPhone : "",
+    chat.is_group ? "grupo" : "individual",
+    ...tags.map((tag) => tag.name),
+  ]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
+  const tagIds = JSON.stringify(tags.map((tag) => tag.id));
+  const assistantTagIds = JSON.stringify(tags.filter((tag) => tag.linkCreatedBy === "assistant").map((tag) => tag.id));
 
   // Linha limpa estilo WhatsApp: nome + horário em cima; número 4+4 à esquerda e ícone de permissão à direita embaixo.
   return `<li
@@ -827,7 +857,9 @@ function renderChatListItem(chat: ChatRow & { opaqueId: string }, mode: Permissi
       data-chat-label="${esc(label)}"
       data-chat-group="${chat.is_group ? "1" : "0"}"
       data-chat-perm="${esc(chat.permission)}"
-      data-chat-search="${esc(searchTokens)}">
+      data-chat-search="${esc(searchTokens)}"
+      data-chat-tags="${esc(tagIds)}"
+      data-chat-assistant-tags="${esc(assistantTagIds)}">
     <label class="chat-row" title="Selecionar ${esc(label)}">
       <input type="checkbox" data-chat-check="${esc(chat.opaqueId)}" aria-label="Selecionar ${esc(label)}">
       <span class="avatar avatar-${colorIdx}" aria-hidden="true">
@@ -844,6 +876,7 @@ function renderChatListItem(chat: ChatRow & { opaqueId: string }, mode: Permissi
           ${showPhoneSubline ? `<span class="chat-phone">${esc(maskedPhone)}</span>` : `<span class="chat-phone chat-phone-empty" aria-hidden="true"></span>`}
           ${permIconHtml(chat.permission, readable)}
         </span>
+        ${renderChatTagChips(tags)}
       </span>
     </label>
   </li>`;
@@ -1174,11 +1207,68 @@ function renderChatTagsSection(input: {
   </section>`;
 }
 
+function renderTagFilterBar(data?: ChatTagsPanelData): string {
+  const tags = data?.tags ?? [];
+  if (tags.length === 0) return "";
+  const chips = tags.map((tag) => {
+    const chip = renderTagChip({ name: tag.name, color_key: tag.color_key, color_hex: tag.color_hex });
+    return `<button type="button" class="tag-filter-chip" data-tag-filter-id="${esc(tag.id)}" aria-pressed="false">${chip}</button>`;
+  }).join("");
+  return `<div class="tag-filter-bar" data-tag-filter-bar>
+        <div class="tag-filter-head">
+          <span class="tag-filter-title">Filtrar por tags</span>
+          <button type="button" class="tag-filter-clear" data-tag-filter-clear disabled>Limpar filtro</button>
+        </div>
+        <div class="tag-filter-chips" role="group" aria-label="Filtrar por tags">${chips}</div>
+        <div class="tag-filter-match" role="group" aria-label="Como combinar as tags">
+          <button type="button" class="tag-filter-match-btn is-active" data-tag-match="any" aria-pressed="true">Qualquer tag</button>
+          <button type="button" class="tag-filter-match-btn" data-tag-match="all" aria-pressed="false">Todas as tags</button>
+        </div>
+        <p class="tag-filter-status small" data-tag-filter-status role="status" aria-live="polite"></p>
+      </div>`;
+}
+
+function renderBulkTagsSheet(data?: ChatTagsPanelData): string {
+  const tags = data?.tags ?? [];
+  const rows = tags.length > 0
+    ? tags.map((tag) => `<div class="bulk-tags-row" data-bulk-tag-row data-tag-id="${esc(tag.id)}" data-tag-name="${esc(tag.name)}" data-tag-color-key="${esc(tag.color_key)}" data-tag-color-hex="${esc(tag.color_hex ?? "")}" data-tag-created-by="${esc(tag.created_by)}">
+            <div class="bulk-tags-row-head">
+              ${renderTagChip({ name: tag.name, color_key: tag.color_key, color_hex: tag.color_hex })}
+              <span class="bulk-tags-state small muted" data-bulk-tag-state></span>
+            </div>
+            <span class="bulk-tags-assistant small muted" data-bulk-tag-assistant hidden>Vínculo criado pelo assistente</span>
+            <div class="bulk-tag-modes" role="group" aria-label="Ação para ${esc(tag.name)}">
+              <button type="button" class="bulk-tag-mode is-active" data-bulk-tag-mode="keep" aria-pressed="true">Manter</button>
+              <button type="button" class="bulk-tag-mode" data-bulk-tag-mode="add" aria-pressed="false">Adicionar</button>
+              <button type="button" class="bulk-tag-mode" data-bulk-tag-mode="remove" aria-pressed="false">Remover</button>
+            </div>
+          </div>`).join("")
+    : `<p class="tag-empty-state">Você ainda não tem tags. Crie uma para organizar suas conversas.</p>`;
+  return `<div class="bulk-tags-sheet" id="bulk-tags-sheet" data-bulk-tags-sheet role="dialog" aria-modal="true" aria-labelledby="bulk-tags-title" hidden>
+      <div class="bulk-tags-sheet-body">
+        <div class="tag-form-head">
+          <h3 id="bulk-tags-title">Tags das conversas selecionadas</h3>
+          <button type="button" class="tag-form-close" data-bulk-tags-close aria-label="Fechar tags" title="Fechar">${ICONS.x}</button>
+        </div>
+        <p class="bulk-tags-summary small muted" data-bulk-tags-summary></p>
+        <div class="callout callout-warn bulk-tags-too-many" data-bulk-tags-too-many role="alert" hidden>Envie no máximo 50 conversas por vez.</div>
+        <div class="callout callout-ok bulk-tags-status" data-bulk-tags-status role="status" aria-live="polite" hidden></div>
+        <div class="callout callout-danger bulk-tags-error" data-bulk-tags-error role="alert" hidden></div>
+        <div class="bulk-tags-list" data-bulk-tags-list>${rows}</div>
+        <div class="bulk-tags-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-bulk-tags-apply>Aplicar</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-bulk-tags-new>Criar tag</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-bulk-tags-close>Cancelar</button>
+        </div>
+      </div>
+    </div>`;
+}
+
 function renderChatsTab(input: {
   scope: "conversas" | "grupos";
   mode: PermissionMode;
   retention: number;
-  chats?: Array<ChatRow & { opaqueId: string }>;
+  chats?: Array<ChatRow & { opaqueId: string; tags?: ChatPageTag[] }>;
   chatPage?: ChatPageResult;
   summary: PrivacySummary;
   selectedJid: string | null;
@@ -1213,6 +1303,7 @@ function renderChatsTab(input: {
         <span class="bulk-count" id="bulk-count" aria-live="polite" aria-label="0 selecionados">0</span>
         <button type="button" class="bulk-icon-btn" data-bulk-visible aria-label="Selecionar visíveis" title="Selecionar visíveis" aria-pressed="false">${ICONS.listChecks}</button>
         <span class="bulk-spacer" aria-hidden="true"></span>
+        <button type="button" class="bulk-icon-btn bulk-tags-btn" data-bulk-tags aria-label="Tags" title="Tags das conversas selecionadas">${BULK_TAGS_ICON}<span class="bulk-action-label">Tags</span></button>
         <button type="button" class="bulk-icon-btn bulk-action-block" data-bulk-action="blocked" aria-label="Bloquear" title="Bloquear o acesso do agente">${ICONS.ban}<span class="bulk-action-label">Bloquear</span></button>
         <button type="button" class="bulk-icon-btn bulk-action-read" data-bulk-action="read" aria-label="Só ler (só leitura)" title="Só leitura">${ICONS.eye}<span class="bulk-action-label">Só ler</span></button>
         <button type="button" class="bulk-icon-btn bulk-action-reply" data-bulk-action="reply" aria-label="Ler e enviar" title="Ler e enviar (liberar envio)">${ICONS.send}<span class="bulk-action-label">Enviar</span></button>
@@ -1257,6 +1348,7 @@ function renderChatsTab(input: {
         <span class="chat-sync-indicator" id="chat-sync-indicator" role="status" aria-live="polite" hidden>Sincronizando ${listNoun}…</span>
         <p class="sr-only" id="chat-results-status" role="status" aria-live="polite"></p>
       </div>
+      ${renderTagFilterBar(input.chatTags)}
       ${renderChatTagsSection({ tab: input.scope, data: input.chatTags })}
       <div class="chat-skeleton-list" id="chat-skeleton" hidden aria-hidden="true">${chatSkeletonRows()}
       </div>
@@ -1268,7 +1360,8 @@ function renderChatsTab(input: {
         <button type="button" class="btn btn-secondary btn-sm chat-load-more" id="chat-load-more"${hasMore ? "" : " hidden"}>Carregar mais</button>
       </div>
     </aside>
-  </div>`;
+  </div>
+  ${renderBulkTagsSheet(input.chatTags)}`;
 }
 
 function connectedAgentsLabel(count: number): string {
