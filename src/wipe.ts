@@ -1,6 +1,7 @@
 import type { Store } from "./store.js";
 
 export async function disconnectAndWipe(store: Store, userId: string): Promise<void> {
+  store.discardPendingTagAliases(userId);
   const account = await store.getAccount(userId);
   if (account) {
     const token = store.accountToken(account);
@@ -38,5 +39,21 @@ export async function disconnectAndWipe(store: Store, userId: string): Promise<v
   await store.db.query("DELETE FROM feedback WHERE user_id = $1", [userId]);
   await store.db.query("DELETE FROM oauth_tokens WHERE user_id = $1", [userId]);
   await store.db.query("DELETE FROM oauth_codes WHERE user_id = $1", [userId]);
-  await store.db.query("DELETE FROM wa_accounts WHERE user_id = $1", [userId]);
+  // Último passo: numa única transação travando users, apaga os dados de tags e a
+  // conta nesta ordem (vínculos do webhook antes das tags por causa de RESTRICT) e
+  // restaura a preferência padrão. Nenhuma escrita concorrente de tags sobrevive:
+  // todas exigem wa_accounts sob o mesmo lock de users.
+  await store.withTagWriteLock(userId, () =>
+    store.db.transaction(async (tx) => {
+      await tx.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [userId]);
+      await tx.query("DELETE FROM outbound_webhook_tags WHERE user_id = $1", [userId]);
+      await tx.query("DELETE FROM chat_tags WHERE user_id = $1", [userId]);
+      await tx.query("DELETE FROM tags WHERE user_id = $1", [userId]);
+      await tx.query("DELETE FROM chat_tag_aliases WHERE user_id = $1", [userId]);
+      await tx.query("DELETE FROM assistant_tag_activity WHERE user_id = $1", [userId]);
+      await tx.query("DELETE FROM wa_accounts WHERE user_id = $1", [userId]);
+      await tx.query("UPDATE users SET assistant_tags_enabled = TRUE WHERE id = $1", [userId]);
+    }),
+  );
+  store.discardPendingTagAliases(userId);
 }

@@ -183,3 +183,8 @@ CREATE TABLE IF NOT EXISTS outbound_webhook_deliveries (
 
 CREATE INDEX IF NOT EXISTS outbound_webhook_deliveries_user_created_idx
   ON outbound_webhook_deliveries (user_id, created_at DESC);
+
+-- As tabelas de tags de conversas/grupos (tags, chat_tags, chat_tag_aliases,
+-- outbound_webhook_tags e assistant_tag_activity), bem como as colunas aditivas
+-- de users/outbound_webhooks, ficam em src/tags-schema.ts e são aplicadas no
+-- final de migrate() (src/db.ts), depois da conversão de chats.jid -> jid_hash.

@@ -504,7 +504,7 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
           <ul>
             <li><strong>Revogar agente:</strong> na aba <em>Agentes</em> do painel, encerre imediatamente os tokens OAuth de qualquer cliente conectado. Revogar um agente não apaga o webhook de saída, que pertence à conta.</li>
             <li><strong>Limpar cache:</strong> na aba <em>Privacidade &amp; Dados</em>, apague todo o conteúdo das mensagens em cache mantendo o aparelho conectado (a referência técnica das conversas liberadas permanece).</li>
-            <li><strong>Desconectar e apagar tudo agora:</strong> apaga o cache de mensagens, faz logout no WhatsApp, remove a integração não oficial e exclui do banco local suas conversas, incluindo as referências técnicas de sincronização (persistidas e pendentes), histórico de envio, feedbacks enviados, a configuração e o histórico de entregas do webhook de saída, tokens OAuth e vínculo de aparelho. Entregas pendentes do webhook são canceladas.</li>
+            <li><strong>Desconectar e apagar tudo agora:</strong> apaga o cache de mensagens, faz logout no WhatsApp, remove a integração não oficial e exclui do banco local suas conversas, incluindo as referências técnicas de sincronização (persistidas e pendentes), histórico de envio, feedbacks enviados, a configuração e o histórico de entregas do webhook de saída, tokens OAuth e vínculo de aparelho. Entregas pendentes do webhook são canceladas. Também apaga suas tags e o filtro de tags do webhook.</li>
           </ul>
         </section>
 

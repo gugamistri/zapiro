@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { RETENTION_HOUR_OPTIONS } from "./config.js";
 import { encryptText, keyedHash } from "./crypto.js";
+import { TAGS_SCHEMA_SQL } from "./tags-schema.js";
 
 export interface QueryResult<T> {
   rows: T[];
@@ -242,6 +243,10 @@ export async function migrate(db: Db, options: MigrateOptions = {}): Promise<voi
   if (await hasColumn(db, "users", "retention_days")) {
     await db.exec("ALTER TABLE users DROP COLUMN IF EXISTS retention_days");
   }
+
+  // Tags de conversas/grupos: DDL aditivo e idempotente, executado só depois da
+  // conversão de chats.jid -> jid_hash porque chat_tags referencia (user_id, jid_hash).
+  await db.exec(TAGS_SCHEMA_SQL);
 }
 
 export function createPgDb(databaseUrl: string): Db {

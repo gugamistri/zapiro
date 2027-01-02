@@ -39,6 +39,39 @@ import {
 import { MemoryMessageCache, type CachedEntry, type MessageCache, type TechnicalAnchor } from "./message-cache.js";
 import { canRead, initialPermission } from "./permissions.js";
 import { isBroadcastJid, isGroupJid, isLidJid, normalizeChatJid, phoneFromJid } from "./phone.js";
+import {
+  parseTagColorInput,
+  TagError,
+  tagNameNormalized,
+  TAG_BULK_MCP_MAX,
+  TAG_BULK_PANEL_MAX,
+  TAG_ERROR_ADD_REMOVE_OVERLAP,
+  TAG_ERROR_ASSISTANT_DISABLED,
+  TAG_ERROR_CHAT_INVALID,
+  TAG_ERROR_CHAT_LIMIT,
+  TAG_ERROR_DISCONNECTED,
+  TAG_ERROR_DUPLICATE,
+  TAG_ERROR_INTERNAL,
+  TAG_ERROR_INVALID_DATA,
+  TAG_ERROR_LIMIT_REACHED,
+  TAG_ERROR_NO_CHATS,
+  TAG_ERROR_NO_TAGS,
+  TAG_ERROR_NOT_FOUND,
+  TAG_ERROR_TOO_MANY_MCP,
+  TAG_ERROR_TOO_MANY_PANEL,
+  TAG_ERROR_WEBHOOK_FILTER_DELETE,
+  TAG_ERROR_WEBHOOK_FILTER_LINK,
+  TAG_FILTER_MAX,
+  TAG_MAX_PER_CHAT,
+  TAG_MAX_PER_USER,
+  TAG_CLIENT_NAME_MAX,
+  normalizeTagName,
+  validateTagColor,
+  validateTagIdentifier,
+  validateTagName,
+  type TagsMatchMode,
+  type TagStoredColorKey,
+} from "./tags.js";
 import { assertCanSend, contentHash, SendBlockedError } from "./send-guard.js";
 import { createMemoryMediaUploadStore, mediaContentHash, type MediaUploadStore, type OutgoingMediaMime } from "./media-send.js";
 import {
@@ -225,6 +258,129 @@ export interface ChatPageOptions {
   query?: string;
   limit?: number;
   offset?: number;
+}
+
+export type TagOrigin = "user" | "assistant";
+export type TagActivityAction = "create" | "rename" | "recolor" | "delete" | "assign" | "remove" | "update_links";
+
+export interface TagRecord {
+  id: string;
+  user_id: string;
+  name: string;
+  name_normalized: string;
+  color_key: TagStoredColorKey;
+  color_hex: string | null;
+  created_by: TagOrigin;
+  created_by_client_name: string | null;
+  updated_by: TagOrigin;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+export interface AssistantTagActivityRecord {
+  user_id: string;
+  action: TagActivityAction;
+  changed_count: number;
+  client_name: string | null;
+  changed_at: Date | string;
+}
+
+export interface CreateTagInput {
+  name: unknown;
+  color?: unknown;
+  idempotent?: boolean;
+  origin?: TagOrigin;
+  createdBy?: TagOrigin;
+  clientName?: string | null;
+}
+
+export interface CreateTagResult {
+  tag: TagRecord;
+  created: boolean;
+  colorMismatch: boolean;
+}
+
+export interface RenameTagInput {
+  tagId?: string;
+  tag_id?: string;
+  name?: string;
+  newName?: unknown;
+  new_name?: unknown;
+  origin?: TagOrigin;
+  clientName?: string | null;
+}
+
+export interface RecolorTagInput {
+  tagId?: string;
+  tag_id?: string;
+  name?: string;
+  color?: unknown;
+  origin?: TagOrigin;
+  clientName?: string | null;
+}
+
+export interface DeleteTagInput {
+  tagId?: string;
+  tag_id?: string;
+  name?: string;
+  origin?: TagOrigin;
+  clientName?: string | null;
+}
+
+export interface AssignChatTagsInput {
+  chatJids?: string[];
+  jids?: string[];
+  chats?: string[];
+  chatHashes?: string[];
+  jidHashes?: string[];
+  hashes?: string[];
+  add?: string[];
+  remove?: string[];
+  origin?: TagOrigin;
+  clientName?: string | null;
+}
+
+export interface AssignChatTagsResult {
+  updated: number;
+  unchanged: number;
+  addedLinks: number;
+  removedLinks: number;
+  added_links: number;
+  removed_links: number;
+  action: TagActivityAction | null;
+}
+
+export interface DeleteTagResult {
+  tag: TagRecord;
+  deleted: true;
+  affectedChats: number;
+}
+
+interface TagGraphChatRow {
+  jid_hash: string;
+  jid_enc: string;
+  is_group: boolean;
+  permission: ChatPermission;
+}
+
+interface SqlQuerier {
+  query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>;
+}
+
+const TAG_COLUMNS =
+  "id, user_id, name, name_normalized, color_key, color_hex, created_by, created_by_client_name, updated_by, created_at, updated_at";
+const TAG_ALIAS_MAX_HOPS = 8;
+
+function normalizeTagOrigin(value: unknown): TagOrigin {
+  if (value === undefined || value === null || value === "") return "user";
+  if (value === "assistant" || value === "user") return value;
+  throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+}
+
+function sanitizeTagClientName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().slice(0, TAG_CLIENT_NAME_MAX);
+  return trimmed || null;
 }
 
 export interface PrivacySummaryOptions {
@@ -438,6 +594,9 @@ export class Store {
   ) {
     this.messages = messages ?? new MemoryMessageCache();
     this.mediaUploads = mediaUploads ?? createMemoryMediaUploadStore();
+    this.identity = new IdentityCache((userId, lidJid, phoneJid) => {
+      this.enqueueTagAliasPair(userId, lidJid, phoneJid);
+    });
   }
 
   /** Fila por conta: serializa a importação do HistorySync com "apagar cache" e mudanças de privacidade. */
@@ -471,7 +630,11 @@ export class Store {
   /** Deduplicação e limite horário dos pedidos de mensagem indisponível, por conta. */
   private readonly unavailableQuota = new Map<string, UnavailableQuotaState>();
   /** Diretório LID <-> telefone e nomes em memória temporária do processo. */
-  private readonly identity = new IdentityCache();
+  private readonly identity: IdentityCache;
+  /** Pares LID <-> telefone aprendidos e ainda não gravados em chat_tag_aliases. */
+  private readonly pendingTagAliases = new Map<string, Map<string, { lidJid: string; phoneJid: string }>>();
+  /** Serializa escritas de tags, vínculos e aliases persistentes por conta. */
+  private readonly tagWriteQueues = new Map<string, Promise<void>>();
   private readonly identityInFlight = new Map<string, Promise<void>>();
   private readonly identityContactsSyncedAt = new Map<string, number>();
   private readonly identityContactsRetryAt = new Map<string, number>();
@@ -515,6 +678,9 @@ export class Store {
         ownerPhone,
         ownerLid: this.identity.ownerLid(userId),
       });
+      // Antes de entregar ao webhook, persiste os pares LID <-> telefone
+      // relevantes para tags; em falha, o aviso não é entregue.
+      await this.flushPendingTagAliases(userId);
       await this.outboundWebhookSink.handleLiveMessage(userId, {
         chatJid: parsed.chatJid,
         isGroup: parsed.isGroup,
@@ -1055,6 +1221,1101 @@ export class Store {
     return decryptText(this.key, account.wuzapi_token_enc);
   }
 
+  // -------------------------------------------------------------------------
+  // Aliases persistentes LID <-> telefone (chat_tag_aliases)
+  // -------------------------------------------------------------------------
+
+  private enqueueTagAliasPair(userId: string, lidJid: string, phoneJid: string): void {
+    if (!userId || !lidJid || !phoneJid || lidJid === phoneJid) return;
+    let pending = this.pendingTagAliases.get(userId);
+    if (!pending) {
+      pending = new Map();
+      this.pendingTagAliases.set(userId, pending);
+    }
+    const key = `${lidJid}\u0000${phoneJid}`;
+    if (!pending.has(key)) pending.set(key, { lidJid, phoneJid });
+  }
+
+  /** Descarta pares pendentes (usado no início e no fim do wipe). */
+  discardPendingTagAliases(userId: string): void {
+    this.pendingTagAliases.delete(userId);
+  }
+
+  /** Serializa mutações de tags da conta no processo (complementa os locks do banco). */
+  private runTagWrite<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.tagWriteQueues.get(userId) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.tagWriteQueues.set(userId, tail);
+    return run.finally(() => {
+      if (this.tagWriteQueues.get(userId) === tail) this.tagWriteQueues.delete(userId);
+    });
+  }
+
+  /** Usado pelo wipe para serializar com escritas de tags em andamento. */
+  withTagWriteLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+    return this.runTagWrite(userId, fn);
+  }
+
+  /**
+   * Persiste os pares LID <-> telefone pendentes da conta. Só grava pares em que
+   * um dos lados já tem tags ou já tem alias persistido. Em falha, mantém a fila
+   * e propaga o erro para leituras/webhook não trabalharem com visão inconsistente.
+   */
+  async flushPendingTagAliases(userId: string): Promise<void> {
+    return this.runTagWrite(userId, async () => {
+      const pending = this.pendingTagAliases.get(userId);
+      if (!pending || pending.size === 0) return;
+      const snapshot = [...pending.entries()];
+      try {
+        await this.db.transaction(async (tx) => {
+          const userResult = await tx.query<{ id: string }>("SELECT id FROM users WHERE id = $1 FOR UPDATE", [userId]);
+          if (!userResult.rows[0]) return;
+          const accountResult = await tx.query<{ user_id: string }>(
+            "SELECT user_id FROM wa_accounts WHERE user_id = $1",
+            [userId],
+          );
+          if (!accountResult.rows[0]) return;
+          const pairHashes = new Set<string>();
+          for (const [, pair] of snapshot) {
+            pairHashes.add(this.jidHash(pair.lidJid));
+            pairHashes.add(this.jidHash(pair.phoneJid));
+          }
+          const sortedHashes = [...pairHashes].filter(Boolean).sort();
+          if (sortedHashes.length > 0) {
+            const placeholders = sortedHashes.map((_, index) => `$${index + 2}`).join(", ");
+            await tx.query(
+              `SELECT jid_hash FROM chats WHERE user_id = $1 AND jid_hash IN (${placeholders})
+               ORDER BY jid_hash FOR UPDATE`,
+              [userId, ...sortedHashes],
+            );
+          }
+          for (const [, pair] of snapshot) {
+            const left = this.jidHash(pair.lidJid);
+            const right = this.jidHash(pair.phoneJid);
+            if (!left || !right || left === right) continue;
+            const hasTags = await tx.query<{ found: number }>(
+              "SELECT 1 AS found FROM chat_tags WHERE user_id = $1 AND jid_hash IN ($2, $3) LIMIT 1",
+              [userId, left, right],
+            );
+            if (!hasTags.rows[0]) {
+              const hasAlias = await tx.query<{ found: number }>(
+                `SELECT 1 AS found FROM chat_tag_aliases
+                 WHERE user_id = $1 AND (jid_hash IN ($2, $3) OR alias_jid_hash IN ($2, $3))
+                 LIMIT 1`,
+                [userId, left, right],
+              );
+              if (!hasAlias.rows[0]) continue;
+            }
+            await tx.query(
+              `INSERT INTO chat_tag_aliases (user_id, jid_hash, alias_jid_hash)
+               VALUES ($1, $2, $3), ($1, $3, $2)
+               ON CONFLICT (user_id, jid_hash, alias_jid_hash) DO NOTHING`,
+              [userId, left, right],
+            );
+          }
+        });
+      } catch (error) {
+        if (error instanceof TagError) throw error;
+        throw new TagError("internal", TAG_ERROR_INTERNAL, 500);
+      }
+      const current = this.pendingTagAliases.get(userId);
+      if (current) {
+        for (const [key] of snapshot) current.delete(key);
+        if (current.size === 0) this.pendingTagAliases.delete(userId);
+      }
+    });
+  }
+
+  private async flushPendingTagAliasesQuietly(userId: string): Promise<void> {
+    try {
+      await this.flushPendingTagAliases(userId);
+    } catch {
+      // A fila fica preservada; a próxima leitura/escrita de tags tenta de novo e sinaliza.
+    }
+  }
+
+  private addAdjacencyEdge(adjacency: Map<string, Set<string>>, a: string, b: string): void {
+    if (!a || !b || a === b) return;
+    let left = adjacency.get(a);
+    if (!left) {
+      left = new Set();
+      adjacency.set(a, left);
+    }
+    left.add(b);
+    let right = adjacency.get(b);
+    if (!right) {
+      right = new Set();
+      adjacency.set(b, right);
+    }
+    right.add(a);
+  }
+
+  /**
+   * Monta a adjacência e o fecho alcançável (até TAG_ALIAS_MAX_HOPS) a partir dos
+   * seeds, expandindo apenas pelos vizinhos em chat_tag_aliases e por identity.aliasOf
+   * dos JIDs conhecidos/decifrados dos hashes já alcançados.
+   */
+  private async collectTagGraphClosure(
+    q: SqlQuerier,
+    userId: string,
+    seedHashes: string[],
+    knownJidByHash?: Map<string, string>,
+  ): Promise<{ adjacency: Map<string, Set<string>>; closure: string[] }> {
+    const adjacency = new Map<string, Set<string>>();
+    const aliasRows = await q.query<{ jid_hash: string; alias_jid_hash: string }>(
+      "SELECT jid_hash, alias_jid_hash FROM chat_tag_aliases WHERE user_id = $1",
+      [userId],
+    );
+    for (const row of aliasRows.rows) {
+      this.addAdjacencyEdge(adjacency, row.jid_hash, row.alias_jid_hash);
+    }
+    const knownJid = new Map<string, string>();
+    if (knownJidByHash) {
+      for (const [hash, jid] of knownJidByHash) {
+        if (jid) knownJid.set(hash, jid);
+      }
+    }
+    const reached = new Set<string>();
+    let layer: string[] = [];
+    for (const seed of seedHashes) {
+      if (reached.has(seed)) continue;
+      reached.add(seed);
+      layer.push(seed);
+    }
+    for (let depth = 0; depth < TAG_ALIAS_MAX_HOPS && layer.length > 0; depth += 1) {
+      const needJid = layer.filter((hash) => !knownJid.has(hash)).sort();
+      if (needJid.length > 0) {
+        const placeholders = needJid.map((_, index) => `$${index + 2}`).join(", ");
+        const chatRows = await q.query<{ jid_hash: string; jid_enc: string }>(
+          `SELECT jid_hash, jid_enc FROM chats WHERE user_id = $1 AND jid_hash IN (${placeholders})`,
+          [userId, ...needJid],
+        );
+        for (const row of chatRows.rows) {
+          try {
+            knownJid.set(row.jid_hash, decryptText(this.key, row.jid_enc));
+          } catch {
+            // JID ilegível: segue só com o hash.
+          }
+        }
+      }
+      const next = new Set<string>();
+      const addReached = (hash: string): void => {
+        if (!hash || reached.has(hash)) return;
+        reached.add(hash);
+        next.add(hash);
+      };
+      for (const hash of layer) {
+        const jid = knownJid.get(hash);
+        if (jid) {
+          const alias = normalizeChatJid(this.identity.aliasOf(userId, jid) ?? "");
+          if (alias) {
+            const aliasHash = this.jidHash(alias);
+            if (aliasHash && aliasHash !== hash) {
+              this.addAdjacencyEdge(adjacency, hash, aliasHash);
+              addReached(aliasHash);
+            }
+          }
+        }
+        for (const neighbor of adjacency.get(hash) ?? []) addReached(neighbor);
+      }
+      layer = [...next].sort();
+    }
+    for (const seed of seedHashes) {
+      if (!adjacency.has(seed)) adjacency.set(seed, new Set());
+    }
+    return { adjacency, closure: [...reached].sort() };
+  }
+
+  private tagRelatedFor(adjacency: Map<string, Set<string>>, seed: string): string[] {
+    const seen = new Set<string>([seed]);
+    const queue: Array<{ hash: string; depth: number }> = [{ hash: seed, depth: 0 }];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth >= TAG_ALIAS_MAX_HOPS) continue;
+      for (const next of adjacency.get(current.hash) ?? []) {
+        if (seen.has(next)) continue;
+        seen.add(next);
+        queue.push({ hash: next, depth: current.depth + 1 });
+      }
+    }
+    return [...seen].sort();
+  }
+
+  /**
+   * Carrega o grafo de aliases (persistentes + em memória) para os hashes pedidos
+   * e trava somente as linhas de chats do fecho alcançável, em ordem de jid_hash.
+   */
+  private async lockTagGraph(
+    q: SqlQuerier,
+    userId: string,
+    seedHashes: string[],
+    jidBySeedHash: Map<string, string>,
+  ): Promise<{ rows: Map<string, TagGraphChatRow>; relatedFor: (seed: string) => string[] }> {
+    const { adjacency, closure } = await this.collectTagGraphClosure(q, userId, seedHashes, jidBySeedHash);
+    const rows = new Map<string, TagGraphChatRow>();
+    if (closure.length > 0) {
+      const placeholders = closure.map((_, index) => `$${index + 2}`).join(", ");
+      const chatRows = await q.query<TagGraphChatRow>(
+        `SELECT jid_hash, jid_enc, is_group, permission
+         FROM chats WHERE user_id = $1 AND jid_hash IN (${placeholders})
+         ORDER BY jid_hash FOR UPDATE`,
+        [userId, ...closure],
+      );
+      for (const row of chatRows.rows) rows.set(row.jid_hash, row);
+    }
+    return { rows, relatedFor: (seed) => this.tagRelatedFor(adjacency, seed) };
+  }
+
+  private async buildTagAliasGraph(
+    q: SqlQuerier,
+    userId: string,
+    seedHashes: string[],
+  ): Promise<Map<string, string[]>> {
+    const { adjacency } = await this.collectTagGraphClosure(q, userId, seedHashes);
+    const result = new Map<string, string[]>();
+    for (const seed of seedHashes) {
+      result.set(seed, this.tagRelatedFor(adjacency, seed));
+    }
+    return result;
+  }
+
+  private async lockUserAndAccount(
+    tx: DbTransaction,
+    userId: string,
+    origin?: TagOrigin,
+  ): Promise<{ permission_mode: PermissionMode; assistant_tags_enabled: boolean }> {
+    const userResult = await tx.query<{ permission_mode: PermissionMode; assistant_tags_enabled: boolean }>(
+      "SELECT permission_mode, assistant_tags_enabled FROM users WHERE id = $1 FOR UPDATE",
+      [userId],
+    );
+    const user = userResult.rows[0];
+    if (!user) throw new TagError("disconnected", TAG_ERROR_DISCONNECTED, 400);
+    const account = await tx.query<{ user_id: string }>(
+      "SELECT user_id FROM wa_accounts WHERE user_id = $1",
+      [userId],
+    );
+    if (!account.rows[0]) throw new TagError("disconnected", TAG_ERROR_DISCONNECTED, 400);
+    if (origin === "assistant" && user.assistant_tags_enabled === false) {
+      throw new TagError("assistant_disabled", TAG_ERROR_ASSISTANT_DISABLED, 403);
+    }
+    return user;
+  }
+
+  private async recordAssistantTagActivity(
+    tx: DbTransaction,
+    userId: string,
+    action: TagActivityAction,
+    changedCount: number,
+    clientName: string | null,
+  ): Promise<void> {
+    await tx.query(
+      `INSERT INTO assistant_tag_activity (user_id, action, changed_count, client_name, changed_at)
+       VALUES ($1, $2, $3, $4, NOW())
+       ON CONFLICT (user_id) DO UPDATE SET
+         action = EXCLUDED.action,
+         changed_count = EXCLUDED.changed_count,
+         client_name = EXCLUDED.client_name,
+         changed_at = NOW()`,
+      [userId, action, Math.max(0, Math.trunc(changedCount)), clientName],
+    );
+  }
+
+  private async findTagForUpdate(
+    tx: DbTransaction,
+    userId: string,
+    input: Record<string, unknown>,
+  ): Promise<TagRecord> {
+    const identifier = validateTagIdentifier(input);
+    const result = identifier.tagId
+      ? await tx.query<TagRecord>(
+          `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 AND id = $2`,
+          [userId, identifier.tagId],
+        )
+      : await tx.query<TagRecord>(
+          `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 AND name_normalized = $2`,
+          [userId, tagNameNormalized(identifier.name!)],
+        );
+    const tag = result.rows[0];
+    if (!tag) throw new TagError("not_found", TAG_ERROR_NOT_FOUND, 404);
+    return tag;
+  }
+
+  private async persistKnownPairsForChat(tx: DbTransaction, userId: string, jid: string): Promise<void> {
+    const related = this.relatedChatJids(userId, jid);
+    const seen = new Set<string>();
+    for (const candidate of related) {
+      const alias = this.identity.aliasOf(userId, candidate);
+      if (!alias) continue;
+      const first = normalizeChatJid(candidate);
+      const second = normalizeChatJid(alias);
+      if (!first || !second || first === second) continue;
+      const pairKey = first < second ? `${first}\u0000${second}` : `${second}\u0000${first}`;
+      if (seen.has(pairKey)) continue;
+      seen.add(pairKey);
+      const left = this.jidHash(first);
+      const right = this.jidHash(second);
+      if (!left || !right || left === right) continue;
+      await tx.query(
+        `INSERT INTO chat_tag_aliases (user_id, jid_hash, alias_jid_hash)
+         VALUES ($1, $2, $3), ($1, $3, $2)
+         ON CONFLICT (user_id, jid_hash, alias_jid_hash) DO NOTHING`,
+        [userId, left, right],
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // CRUD de tags
+  // -------------------------------------------------------------------------
+
+  async listTags(userId: string): Promise<TagRecord[]> {
+    await this.flushPendingTagAliases(userId);
+    const result = await this.db.query<TagRecord>(
+      `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 ORDER BY name_normalized ASC, id ASC`,
+      [userId],
+    );
+    return result.rows;
+  }
+
+  async createTag(
+    userId: string,
+    input: CreateTagInput | string,
+    extra?: unknown,
+  ): Promise<CreateTagResult> {
+    let parsed: CreateTagInput;
+    if (typeof input === "string") {
+      if (typeof extra === "string") parsed = { name: input, color: extra };
+      else if (extra && typeof extra === "object" && !Array.isArray(extra)) {
+        parsed = { name: input, ...(extra as Omit<CreateTagInput, "name">) };
+      } else parsed = { name: input };
+    } else if (input && typeof input === "object" && !Array.isArray(input)) {
+      parsed = input;
+    } else {
+      throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+    }
+    const validated = validateTagName(parsed.name);
+    const color = parseTagColorInput(parsed.color);
+    const colorInformed =
+      parsed.color !== undefined && parsed.color !== null && parsed.color !== "";
+    const origin = normalizeTagOrigin(parsed.origin ?? parsed.createdBy);
+    const clientName = origin === "assistant" ? sanitizeTagClientName(parsed.clientName) : null;
+    const idempotent = parsed.idempotent === true;
+    await this.flushPendingTagAliases(userId);
+    return this.runTagWrite(userId, async () => {
+      try {
+        return await this.db.transaction(async (tx) => {
+          await this.lockUserAndAccount(tx, userId, origin);
+          const existingResult = await tx.query<TagRecord>(
+            `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 AND name_normalized = $2`,
+            [userId, validated.name_normalized],
+          );
+          const existing = existingResult.rows[0];
+          if (existing) {
+            if (!idempotent) throw new TagError("duplicate", TAG_ERROR_DUPLICATE, 400);
+            const colorMismatch =
+              colorInformed &&
+              (existing.color_key !== color.color_key ||
+                (existing.color_hex ?? null) !== (color.color_hex ?? null));
+            return { tag: existing, created: false, colorMismatch };
+          }
+          const countResult = await tx.query<{ n: string | number }>(
+            "SELECT COUNT(*) AS n FROM tags WHERE user_id = $1",
+            [userId],
+          );
+          if (Number(countResult.rows[0]?.n ?? 0) >= TAG_MAX_PER_USER) {
+            throw new TagError("limit_reached", TAG_ERROR_LIMIT_REACHED, 400);
+          }
+          const inserted = await tx.query<TagRecord>(
+            `INSERT INTO tags (id, user_id, name, name_normalized, color_key, color_hex, created_by, created_by_client_name, updated_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $7)
+             RETURNING ${TAG_COLUMNS}`,
+            [
+              randomId(),
+              userId,
+              validated.name,
+              validated.name_normalized,
+              color.color_key,
+              color.color_hex,
+              origin,
+              clientName,
+            ],
+          );
+          const tag = inserted.rows[0]!;
+          if (origin === "assistant") {
+            await this.recordAssistantTagActivity(tx, userId, "create", 1, clientName);
+          }
+          return { tag, created: true, colorMismatch: false };
+        });
+      } catch (error) {
+        if (error instanceof TagError) throw error;
+        throw new TagError("internal", TAG_ERROR_INTERNAL, 500);
+      }
+    });
+  }
+
+  async renameTag(
+    userId: string,
+    input: RenameTagInput | string,
+    extra?: unknown,
+  ): Promise<{ tag: TagRecord; changed: boolean }> {
+    let parsed: RenameTagInput;
+    if (typeof input === "string") {
+      if (typeof extra === "string") parsed = { tagId: input, newName: extra };
+      else if (extra && typeof extra === "object" && !Array.isArray(extra)) {
+        parsed = { tagId: input, ...(extra as Omit<RenameTagInput, "tagId">) };
+      } else parsed = { tagId: input };
+    } else if (input && typeof input === "object" && !Array.isArray(input)) {
+      parsed = input;
+    } else {
+      throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+    }
+    const newName = validateTagName(parsed.newName ?? parsed.new_name);
+    const origin = normalizeTagOrigin(parsed.origin);
+    const clientName = origin === "assistant" ? sanitizeTagClientName(parsed.clientName) : null;
+    await this.flushPendingTagAliases(userId);
+    return this.runTagWrite(userId, async () => {
+      try {
+        return await this.db.transaction(async (tx) => {
+          await this.lockUserAndAccount(tx, userId, origin);
+          const tag = await this.findTagForUpdate(tx, userId, {
+            tagId: parsed.tagId,
+            tag_id: parsed.tag_id,
+            name: parsed.name,
+          });
+          const conflict = await tx.query<{ id: string }>(
+            "SELECT id FROM tags WHERE user_id = $1 AND name_normalized = $2 AND id <> $3",
+            [userId, newName.name_normalized, tag.id],
+          );
+          if (conflict.rows[0]) throw new TagError("duplicate", TAG_ERROR_DUPLICATE, 400);
+          const changed = tag.name !== newName.name || tag.name_normalized !== newName.name_normalized;
+          if (!changed) return { tag, changed: false };
+          const updated = await tx.query<TagRecord>(
+            `UPDATE tags SET name = $3, name_normalized = $4, updated_by = $5, updated_at = NOW()
+             WHERE user_id = $1 AND id = $2
+             RETURNING ${TAG_COLUMNS}`,
+            [userId, tag.id, newName.name, newName.name_normalized, origin],
+          );
+          if (origin === "assistant") {
+            await this.recordAssistantTagActivity(tx, userId, "rename", 1, clientName);
+          }
+          return { tag: updated.rows[0]!, changed: true };
+        });
+      } catch (error) {
+        if (error instanceof TagError) throw error;
+        throw new TagError("internal", TAG_ERROR_INTERNAL, 500);
+      }
+    });
+  }
+
+  async recolorTag(
+    userId: string,
+    input: RecolorTagInput | string,
+    extra?: unknown,
+  ): Promise<{ tag: TagRecord; changed: boolean }> {
+    let parsed: RecolorTagInput;
+    if (typeof input === "string") {
+      if (typeof extra === "string") parsed = { tagId: input, color: extra };
+      else if (extra && typeof extra === "object" && !Array.isArray(extra)) {
+        parsed = { tagId: input, ...(extra as Omit<RecolorTagInput, "tagId">) };
+      } else parsed = { tagId: input };
+    } else if (input && typeof input === "object" && !Array.isArray(input)) {
+      parsed = input;
+    } else {
+      throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+    }
+    if (parsed.color === undefined || parsed.color === null || parsed.color === "") {
+      throw new TagError("color_invalid", "Cor inválida. Use uma cor da paleta ou um hex #RRGGBB.", 400);
+    }
+    const color = validateTagColor(parsed.color);
+    const origin = normalizeTagOrigin(parsed.origin);
+    const clientName = origin === "assistant" ? sanitizeTagClientName(parsed.clientName) : null;
+    await this.flushPendingTagAliases(userId);
+    return this.runTagWrite(userId, async () => {
+      try {
+        return await this.db.transaction(async (tx) => {
+          await this.lockUserAndAccount(tx, userId, origin);
+          const tag = await this.findTagForUpdate(tx, userId, {
+            tagId: parsed.tagId,
+            tag_id: parsed.tag_id,
+            name: parsed.name,
+          });
+          const changed =
+            tag.color_key !== color.color_key || (tag.color_hex ?? null) !== (color.color_hex ?? null);
+          if (!changed) return { tag, changed: false };
+          const updated = await tx.query<TagRecord>(
+            `UPDATE tags SET color_key = $3, color_hex = $4, updated_by = $5, updated_at = NOW()
+             WHERE user_id = $1 AND id = $2
+             RETURNING ${TAG_COLUMNS}`,
+            [userId, tag.id, color.color_key, color.color_hex, origin],
+          );
+          if (origin === "assistant") {
+            await this.recordAssistantTagActivity(tx, userId, "recolor", 1, clientName);
+          }
+          return { tag: updated.rows[0]!, changed: true };
+        });
+      } catch (error) {
+        if (error instanceof TagError) throw error;
+        throw new TagError("internal", TAG_ERROR_INTERNAL, 500);
+      }
+    });
+  }
+
+  async deleteTag(
+    userId: string,
+    input: DeleteTagInput | string,
+    extra?: unknown,
+  ): Promise<DeleteTagResult> {
+    let parsed: DeleteTagInput;
+    if (typeof input === "string") {
+      if (extra && typeof extra === "object" && !Array.isArray(extra)) {
+        parsed = { tagId: input, ...(extra as Omit<DeleteTagInput, "tagId">) };
+      } else parsed = { tagId: input };
+    } else if (input && typeof input === "object" && !Array.isArray(input)) {
+      parsed = input;
+    } else {
+      throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+    }
+    const origin = normalizeTagOrigin(parsed.origin);
+    const clientName = origin === "assistant" ? sanitizeTagClientName(parsed.clientName) : null;
+    await this.flushPendingTagAliases(userId);
+    return this.runTagWrite(userId, async () => {
+      try {
+        return await this.db.transaction(async (tx) => {
+          await this.lockUserAndAccount(tx, userId, origin);
+          const tag = await this.findTagForUpdate(tx, userId, {
+            tagId: parsed.tagId,
+            tag_id: parsed.tag_id,
+            name: parsed.name,
+          });
+          const used = await tx.query<{ tag_id: string }>(
+            "SELECT tag_id FROM outbound_webhook_tags WHERE user_id = $1 AND tag_id = $2",
+            [userId, tag.id],
+          );
+          if (used.rows[0]) {
+            throw new TagError("webhook_filter_delete", TAG_ERROR_WEBHOOK_FILTER_DELETE, 400);
+          }
+          const links = await tx.query<{ n: string | number }>(
+            "SELECT COUNT(*) AS n FROM chat_tags WHERE user_id = $1 AND tag_id = $2",
+            [userId, tag.id],
+          );
+          const affectedChats = Number(links.rows[0]?.n ?? 0);
+          await tx.query("DELETE FROM tags WHERE user_id = $1 AND id = $2", [userId, tag.id]);
+          if (origin === "assistant") {
+            await this.recordAssistantTagActivity(tx, userId, "delete", 1, clientName);
+          }
+          return { tag, deleted: true as const, affectedChats };
+        });
+      } catch (error) {
+        if (error instanceof TagError) throw error;
+        throw new TagError("internal", TAG_ERROR_INTERNAL, 500);
+      }
+    });
+  }
+
+  async getAssistantTagsEnabled(userId: string): Promise<boolean> {
+    const result = await this.db.query<{ assistant_tags_enabled: boolean }>(
+      "SELECT assistant_tags_enabled FROM users WHERE id = $1",
+      [userId],
+    );
+    return result.rows[0]?.assistant_tags_enabled !== false;
+  }
+
+  async setAssistantTagsEnabled(userId: string, enabled: boolean): Promise<boolean> {
+    return this.runTagWrite(userId, async () => {
+      try {
+        return await this.db.transaction(async (tx) => {
+          await this.lockUserAndAccount(tx, userId);
+          await tx.query("UPDATE users SET assistant_tags_enabled = $2 WHERE id = $1", [userId, enabled === true]);
+          return enabled === true;
+        });
+      } catch (error) {
+        if (error instanceof TagError) throw error;
+        throw new TagError("internal", TAG_ERROR_INTERNAL, 500);
+      }
+    });
+  }
+
+  async getAssistantTagActivity(userId: string): Promise<AssistantTagActivityRecord | null> {
+    await this.flushPendingTagAliases(userId);
+    const result = await this.db.query<AssistantTagActivityRecord>(
+      `SELECT user_id, action, changed_count, client_name, changed_at
+       FROM assistant_tag_activity WHERE user_id = $1`,
+      [userId],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Vínculos conversa <-> tag
+  // -------------------------------------------------------------------------
+
+  async assignChatTags(
+    userId: string,
+    input: AssignChatTagsInput | string[],
+    extra?: Omit<AssignChatTagsInput, "chatJids">,
+  ): Promise<AssignChatTagsResult> {
+    const parsed: AssignChatTagsInput = Array.isArray(input)
+      ? { ...(extra ?? {}), chatJids: input }
+      : input && typeof input === "object"
+        ? input
+        : {};
+    const origin = normalizeTagOrigin(parsed.origin);
+    const clientName = origin === "assistant" ? sanitizeTagClientName(parsed.clientName) : null;
+
+    const rawJids = parsed.chatJids ?? parsed.jids ?? parsed.chats ?? [];
+    const rawHashes = parsed.chatHashes ?? parsed.jidHashes ?? parsed.hashes ?? [];
+    if (!Array.isArray(rawJids) || !Array.isArray(rawHashes)) {
+      throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+    }
+    const totalTargets = rawJids.length + rawHashes.length;
+    if (totalTargets === 0) throw new TagError("no_chats", TAG_ERROR_NO_CHATS, 400);
+    const limit = origin === "assistant" ? TAG_BULK_MCP_MAX : TAG_BULK_PANEL_MAX;
+    if (totalTargets > limit) {
+      throw new TagError(
+        origin === "assistant" ? "too_many_mcp" : "too_many_panel",
+        origin === "assistant" ? TAG_ERROR_TOO_MANY_MCP : TAG_ERROR_TOO_MANY_PANEL,
+        400,
+      );
+    }
+    const normalizeTagList = (value: unknown): string[] => {
+      if (value === undefined || value === null) return [];
+      if (!Array.isArray(value)) throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+      const list: string[] = [];
+      for (const item of value) {
+        if (typeof item !== "string" || !item.trim()) {
+          throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+        }
+        list.push(item.trim());
+      }
+      return list;
+    };
+    const rawAdd = normalizeTagList(parsed.add);
+    const rawRemove = normalizeTagList(parsed.remove);
+    if (origin === "assistant" && (rawAdd.length > TAG_FILTER_MAX || rawRemove.length > TAG_MAX_PER_USER)) {
+      throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+    }
+    if (rawAdd.length === 0 && rawRemove.length === 0) {
+      throw new TagError("no_tags", TAG_ERROR_NO_TAGS, 400);
+    }
+
+    const seedHashes: string[] = [];
+    const jidBySeedHash = new Map<string, string>();
+    const addSeed = (hash: string, jid?: string): void => {
+      if (!seedHashes.includes(hash)) seedHashes.push(hash);
+      if (jid && !jidBySeedHash.has(hash)) jidBySeedHash.set(hash, jid);
+    };
+    for (const item of rawJids) {
+      if (typeof item !== "string" || !item.trim()) {
+        throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+      }
+      const jid = normalizeChatJid(item.trim());
+      if (!jid) throw new TagError("chat_invalid", TAG_ERROR_CHAT_INVALID, 404);
+      addSeed(this.jidHash(jid), jid);
+    }
+    for (const item of rawHashes) {
+      if (typeof item !== "string" || !item.trim()) {
+        throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+      }
+      addSeed(item.trim());
+    }
+
+    await this.flushPendingTagAliases(userId);
+    return this.runTagWrite(userId, async () => {
+      try {
+        return await this.db.transaction(async (tx) => {
+          const user = await this.lockUserAndAccount(tx, userId, origin);
+          const mode = user.permission_mode;
+          const allTagRows = await tx.query<TagRecord>(
+            `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1`,
+            [userId],
+          );
+          const byId = new Map(allTagRows.rows.map((tag) => [tag.id, tag]));
+          const byName = new Map(allTagRows.rows.map((tag) => [tag.name_normalized, tag]));
+          const resolveTag = (raw: string): TagRecord => {
+            const direct = byId.get(raw);
+            if (direct) return direct;
+            let normalized: string;
+            try {
+              normalized = tagNameNormalized(normalizeTagName(raw));
+            } catch {
+              normalized = tagNameNormalized(raw);
+            }
+            const named = byName.get(normalized);
+            if (!named) throw new TagError("not_found", TAG_ERROR_NOT_FOUND, 404);
+            return named;
+          };
+          const addIds: string[] = [];
+          for (const raw of rawAdd) {
+            const tag = resolveTag(raw);
+            if (!addIds.includes(tag.id)) addIds.push(tag.id);
+          }
+          const removeIds: string[] = [];
+          for (const raw of rawRemove) {
+            const tag = resolveTag(raw);
+            if (!removeIds.includes(tag.id)) removeIds.push(tag.id);
+          }
+          if (addIds.some((id) => removeIds.includes(id))) {
+            throw new TagError("add_remove_overlap", TAG_ERROR_ADD_REMOVE_OVERLAP, 400);
+          }
+
+          let protectedTagIds = new Set<string>();
+          if (origin === "assistant") {
+            const hook = await tx.query<{ allow_assistant_tag_changes: boolean }>(
+              "SELECT allow_assistant_tag_changes FROM outbound_webhooks WHERE user_id = $1",
+              [userId],
+            );
+            const allowed = hook.rows[0]?.allow_assistant_tag_changes === true;
+            if (!allowed) {
+              const filtered = await tx.query<{ tag_id: string }>(
+                "SELECT tag_id FROM outbound_webhook_tags WHERE user_id = $1",
+                [userId],
+              );
+              protectedTagIds = new Set(filtered.rows.map((row) => row.tag_id));
+            }
+          }
+
+          const graph = await this.lockTagGraph(tx, userId, seedHashes, jidBySeedHash);
+          const relatedBySeed = new Map<string, string[]>();
+          const chatJidByHash = new Map<string, string>();
+          for (const [hash, row] of graph.rows) {
+            try {
+              chatJidByHash.set(hash, decryptText(this.key, row.jid_enc));
+            } catch {
+              // JID ilegível: mantém só o hash.
+            }
+          }
+          for (const seed of seedHashes) {
+            const related = graph.relatedFor(seed);
+            relatedBySeed.set(seed, related);
+            const targetRow = graph.rows.get(seed);
+            if (!targetRow) throw new TagError("chat_invalid", TAG_ERROR_CHAT_INVALID, 404);
+            const targetJid = chatJidByHash.get(seed) ?? jidBySeedHash.get(seed);
+            if (!targetJid || isBroadcastJid(targetJid)) {
+              throw new TagError("chat_invalid", TAG_ERROR_CHAT_INVALID, 404);
+            }
+            if (origin === "assistant") {
+              for (const hash of related) {
+                const row = graph.rows.get(hash);
+                if (!row) continue;
+                const jid = chatJidByHash.get(hash) ?? "";
+                if (!canRead(mode, { jid, isGroup: row.is_group, permission: row.permission })) {
+                  throw new TagError("chat_invalid", TAG_ERROR_CHAT_INVALID, 404);
+                }
+              }
+            }
+          }
+
+          const dedupedSeeds: string[] = [];
+          const parent = new Map<string, string>();
+          for (const seed of seedHashes) parent.set(seed, seed);
+          const findSeed = (seed: string): string => {
+            let root = seed;
+            while (parent.get(root) !== root) root = parent.get(root)!;
+            let current = seed;
+            while (parent.get(current) !== current) {
+              const next = parent.get(current)!;
+              parent.set(current, root);
+              current = next;
+            }
+            return root;
+          };
+          const unionSeeds = (a: string, b: string): void => {
+            const rootA = findSeed(a);
+            const rootB = findSeed(b);
+            if (rootA !== rootB) parent.set(rootB, rootA);
+          };
+          const seedByRelatedHash = new Map<string, string>();
+          for (const seed of seedHashes) {
+            for (const hash of relatedBySeed.get(seed) ?? [seed]) {
+              const owner = seedByRelatedHash.get(hash);
+              if (owner) unionSeeds(owner, seed);
+              else seedByRelatedHash.set(hash, seed);
+            }
+          }
+          const seenSeedRoots = new Set<string>();
+          for (const seed of seedHashes) {
+            const root = findSeed(seed);
+            if (seenSeedRoots.has(root)) continue;
+            seenSeedRoots.add(root);
+            dedupedSeeds.push(seed);
+          }
+
+          const allRelatedHashes = Array.from(
+            new Set([...relatedBySeed.values()].flat()),
+          ).sort();
+          const placeholderHashes = allRelatedHashes.map((_, index) => `$${index + 2}`).join(", ");
+          const existingLinks = await tx.query<{ jid_hash: string; tag_id: string }>(
+            `SELECT jid_hash, tag_id FROM chat_tags
+             WHERE user_id = $1 AND jid_hash IN (${placeholderHashes})`,
+            [userId, ...allRelatedHashes],
+          );
+          const linksByHash = new Map<string, Set<string>>();
+          for (const hash of allRelatedHashes) linksByHash.set(hash, new Set());
+          for (const row of existingLinks.rows) {
+            let set = linksByHash.get(row.jid_hash);
+            if (!set) {
+              set = new Set();
+              linksByHash.set(row.jid_hash, set);
+            }
+            set.add(row.tag_id);
+          }
+
+          const plannedInserts = new Map<string, { jidHash: string; tagId: string }>();
+          const plannedDeletes = new Map<string, { jidHash: string; tagId: string }>();
+          let updated = 0;
+          let unchanged = 0;
+          let sawAdded = false;
+          let sawRemoved = false;
+
+          for (const seed of dedupedSeeds) {
+            const related = relatedBySeed.get(seed) ?? [seed];
+            const initialTags = new Set<string>();
+            for (const hash of related) {
+              for (const tagId of linksByHash.get(hash) ?? []) initialTags.add(tagId);
+            }
+            const initialSize = initialTags.size;
+            let targetAdded = false;
+            let targetRemoved = false;
+
+            for (const tagId of removeIds) {
+              let removedAny = false;
+              for (const hash of related) {
+                const set = linksByHash.get(hash);
+                if (!set?.has(tagId)) continue;
+                set.delete(tagId);
+                plannedDeletes.set(`${hash}\u0000${tagId}`, { jidHash: hash, tagId });
+                removedAny = true;
+              }
+              if (removedAny) {
+                if (origin === "assistant" && protectedTagIds.has(tagId)) {
+                  throw new TagError("webhook_filter_link", TAG_ERROR_WEBHOOK_FILTER_LINK, 400);
+                }
+                targetRemoved = true;
+              }
+            }
+
+            for (const tagId of addIds) {
+              let present = false;
+              for (const hash of related) {
+                if (linksByHash.get(hash)?.has(tagId)) {
+                  present = true;
+                  break;
+                }
+              }
+              if (present) continue;
+              if (origin === "assistant" && protectedTagIds.has(tagId)) {
+                throw new TagError("webhook_filter_link", TAG_ERROR_WEBHOOK_FILTER_LINK, 400);
+              }
+              const key = `${seed}\u0000${tagId}`;
+              plannedInserts.set(key, { jidHash: seed, tagId });
+              let set = linksByHash.get(seed);
+              if (!set) {
+                set = new Set();
+                linksByHash.set(seed, set);
+              }
+              set.add(tagId);
+              targetAdded = true;
+            }
+
+            const finalTags = new Set<string>();
+            for (const hash of related) {
+              for (const tagId of linksByHash.get(hash) ?? []) finalTags.add(tagId);
+            }
+            if (finalTags.size > initialSize && finalTags.size > TAG_MAX_PER_CHAT) {
+              throw new TagError("chat_limit", TAG_ERROR_CHAT_LIMIT, 400);
+            }
+            if (targetAdded || targetRemoved) {
+              updated += 1;
+              sawAdded = sawAdded || targetAdded;
+              sawRemoved = sawRemoved || targetRemoved;
+            } else {
+              unchanged += 1;
+            }
+          }
+
+          let removedLinks = 0;
+          for (const operation of plannedDeletes.values()) {
+            const deleted = await tx.query<{ tag_id: string }>(
+              `DELETE FROM chat_tags WHERE user_id = $1 AND jid_hash = $2 AND tag_id = $3
+               RETURNING tag_id`,
+              [userId, operation.jidHash, operation.tagId],
+            );
+            removedLinks += deleted.rows.length;
+          }
+          let addedLinks = 0;
+          for (const operation of plannedInserts.values()) {
+            const inserted = await tx.query<{ tag_id: string }>(
+              `INSERT INTO chat_tags (user_id, jid_hash, tag_id, created_by, created_by_client_name)
+               VALUES ($1, $2, $3, $4, $5)
+               ON CONFLICT (user_id, jid_hash, tag_id) DO NOTHING
+               RETURNING tag_id`,
+              [userId, operation.jidHash, operation.tagId, origin, clientName],
+            );
+            addedLinks += inserted.rows.length;
+          }
+
+          for (const seed of dedupedSeeds) {
+            const related = relatedBySeed.get(seed) ?? [seed];
+            const hasAnyTag = related.some((hash) => (linksByHash.get(hash)?.size ?? 0) > 0);
+            if (!hasAnyTag) continue;
+            const jid = jidBySeedHash.get(seed) ?? chatJidByHash.get(seed);
+            if (jid) await this.persistKnownPairsForChat(tx, userId, jid);
+          }
+
+          let action: TagActivityAction | null = null;
+          if (origin === "assistant" && updated > 0) {
+            action = sawAdded && sawRemoved ? "update_links" : sawAdded ? "assign" : "remove";
+            await this.recordAssistantTagActivity(tx, userId, action, updated, clientName);
+          }
+          return {
+            updated,
+            unchanged,
+            addedLinks,
+            removedLinks,
+            added_links: addedLinks,
+            removed_links: removedLinks,
+            action,
+          };
+        });
+      } catch (error) {
+        if (error instanceof TagError) throw error;
+        throw new TagError("internal", TAG_ERROR_INTERNAL, 500);
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Leitura em lote e filtro por tags
+  // -------------------------------------------------------------------------
+
+  async listChatTagsByHashes(userId: string, hashes: string[]): Promise<Map<string, TagRecord[]>> {
+    await this.flushPendingTagAliases(userId);
+    const requested = Array.from(new Set(hashes.filter((hash) => typeof hash === "string" && hash))).sort();
+    const result = new Map<string, TagRecord[]>();
+    for (const hash of requested) result.set(hash, []);
+    if (requested.length === 0) return result;
+    const relatedByHash = await this.buildTagAliasGraph(this.db, userId, requested);
+    const allHashes = Array.from(new Set([...relatedByHash.values()].flat())).sort();
+    const placeholders = allHashes.map((_, index) => `$${index + 2}`).join(", ");
+    const rows = await this.db.query<
+      TagRecord & {
+        chat_hash: string;
+      }
+    >(
+      `SELECT ct.jid_hash AS chat_hash,
+              t.id, t.user_id, t.name, t.name_normalized, t.color_key, t.color_hex,
+              t.created_by, t.created_by_client_name, t.updated_by, t.created_at, t.updated_at
+       FROM chat_tags ct
+       JOIN tags t ON t.user_id = ct.user_id AND t.id = ct.tag_id
+       WHERE ct.user_id = $1 AND ct.jid_hash IN (${placeholders})
+       ORDER BY t.name_normalized ASC, t.id ASC`,
+      [userId, ...allHashes],
+    );
+    const tagsByHash = new Map<string, TagRecord[]>();
+    for (const row of rows.rows) {
+      const { chat_hash: chatHash, ...tag } = row;
+      const list = tagsByHash.get(chatHash) ?? [];
+      list.push(tag);
+      tagsByHash.set(chatHash, list);
+    }
+    for (const hash of requested) {
+      const byId = new Map<string, TagRecord>();
+      for (const related of relatedByHash.get(hash) ?? [hash]) {
+        for (const tag of tagsByHash.get(related) ?? []) byId.set(tag.id, tag);
+      }
+      result.set(
+        hash,
+        [...byId.values()].sort((a, b) =>
+          a.name_normalized < b.name_normalized
+            ? -1
+            : a.name_normalized > b.name_normalized
+              ? 1
+              : a.id < b.id
+                ? -1
+                : a.id > b.id
+                  ? 1
+                  : 0,
+        ),
+      );
+    }
+    return result;
+  }
+
+  async getChatTagsByHashes(userId: string, hashes: string[]): Promise<Map<string, TagRecord[]>> {
+    return this.listChatTagsByHashes(userId, hashes);
+  }
+
+  async getTagsForChatHashes(userId: string, hashes: string[]): Promise<Map<string, TagRecord[]>> {
+    return this.listChatTagsByHashes(userId, hashes);
+  }
+
+  async listChatTagsForHashes(userId: string, hashes: string[]): Promise<Map<string, TagRecord[]>> {
+    return this.listChatTagsByHashes(userId, hashes);
+  }
+
+  async getChatTags(userId: string, jid: string): Promise<TagRecord[]> {
+    const hash = this.jidHash(jid);
+    const map = await this.listChatTagsByHashes(userId, [hash]);
+    return map.get(hash) ?? [];
+  }
+
+  /**
+   * Filtra hashes de conversas por tags (interseção any/all). Aceita ids ou nomes
+   * de tags; nomes desconhecidos não criam tags e simplesmente não casam.
+   */
+  async filterChatHashesByTags(
+    userId: string,
+    hashes: string[],
+    tags: string[],
+    match: TagsMatchMode = "any",
+  ): Promise<string[]> {
+    await this.flushPendingTagAliases(userId);
+    const requested = Array.from(new Set(hashes.filter((hash) => typeof hash === "string" && hash)));
+    if (requested.length === 0 || !Array.isArray(tags) || tags.length === 0) return [];
+    const allTags = await this.db.query<TagRecord>(
+      `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1`,
+      [userId],
+    );
+    const byId = new Map(allTags.rows.map((tag) => [tag.id, tag]));
+    const byName = new Map(allTags.rows.map((tag) => [tag.name_normalized, tag]));
+    const resolvedIds: string[] = [];
+    let unknown = false;
+    for (const raw of tags) {
+      if (typeof raw !== "string" || !raw.trim()) {
+        unknown = true;
+        continue;
+      }
+      const value = raw.trim();
+      let found = byId.get(value);
+      if (!found) {
+        let normalized: string;
+        try {
+          normalized = tagNameNormalized(normalizeTagName(value));
+        } catch {
+          normalized = tagNameNormalized(value);
+        }
+        found = byName.get(normalized);
+      }
+      if (!found) {
+        unknown = true;
+        continue;
+      }
+      if (!resolvedIds.includes(found.id)) resolvedIds.push(found.id);
+    }
+    if (resolvedIds.length === 0) return [];
+    const tagMap = await this.listChatTagsByHashes(userId, requested);
+    const mode = match === "all" ? "all" : "any";
+    return requested.filter((hash) => {
+      const present = new Set((tagMap.get(hash) ?? []).map((tag) => tag.id));
+      if (mode === "all") return !unknown && resolvedIds.every((id) => present.has(id));
+      return resolvedIds.some((id) => present.has(id));
+    });
+  }
+
   async listRecentChats(userId: string, limit = 100): Promise<ChatRow[]> {
     const result = await this.db.query<ChatDbRow>(
       `SELECT ${CHAT_COLUMNS} FROM chats WHERE user_id = $1 ORDER BY last_message_at DESC NULLS LAST LIMIT $2`,
@@ -1308,6 +2569,7 @@ export class Store {
       this.onDemandChats.delete(userId);
       this.gapAnchors.delete(userId);
       this.pendingUnavailable.delete(userId);
+      await this.flushPendingTagAliasesQuietly(userId);
       this.clearIdentityState(userId);
       this.rememberErased(userId, before, nowMs);
       return removed;
@@ -1819,6 +3081,12 @@ export class Store {
 
   /** Retorna true quando gravou uma mensagem nova (não duplicada) no cache. */
   async ingestParsed(userId: string, parsed: ParsedMessage): Promise<boolean> {
+    const stored = await this.ingestParsedCore(userId, parsed);
+    await this.flushPendingTagAliasesQuietly(userId);
+    return stored;
+  }
+
+  private async ingestParsedCore(userId: string, parsed: ParsedMessage): Promise<boolean> {
     // Status/listas de transmissão/canais não são conversas: nada é gravado (nem âncora).
     if (isBroadcastJid(parsed.chatJid)) return false;
     // Aprende o par @lid <-> telefone trazido pelo evento antes de qualquer checagem de alias.
@@ -2048,7 +3316,11 @@ export class Store {
    * técnica cifrada das conversas liberadas, como no ao vivo.
    */
   async ingestHistorySyncEvent(userId: string, event: Record<string, unknown>, nowMs = Date.now()): Promise<HistorySyncResult> {
-    return this.withUserQueue(userId, () => this.ingestHistorySyncLocked(userId, event, nowMs));
+    return this.withUserQueue(userId, async () => {
+      const result = await this.ingestHistorySyncLocked(userId, event, nowMs);
+      await this.flushPendingTagAliasesQuietly(userId);
+      return result;
+    });
   }
 
   private async ingestHistorySyncLocked(userId: string, event: Record<string, unknown>, nowMs: number): Promise<HistorySyncResult> {
@@ -2218,7 +3490,7 @@ export class Store {
             }
             const chatHash = this.jidHash(chatJid);
             const existed = Boolean(await this.messages.get(userId, chatHash, message.waId));
-            await this.ingestParsed(userId, message);
+            await this.ingestParsedCore(userId, message);
             if (!existed && chatRequests.length > 0 && (await this.messages.get(userId, chatHash, message.waId))) {
               for (const r of chatRequests) r.imported += 1;
             }
@@ -2239,7 +3511,7 @@ export class Store {
     // upsertChat, sem âncora e sem alterar preview/last_message_at.
     for (const action of actionMessages) {
       try {
-        await this.ingestParsed(userId, action);
+        await this.ingestParsedCore(userId, action);
       } catch {
         // Uma ação com erro não interrompe o restante do lote.
       }
@@ -3489,6 +4761,7 @@ export class Store {
       if (!existing || existing.is_group) continue;
       await this.upsertChat(userId, { jid, isGroup: false, name: parsed.name });
     }
+    await this.flushPendingTagAliasesQuietly(userId);
   }
 
   async readableChats(userId: string): Promise<ChatRow[]> {
@@ -4854,6 +6127,7 @@ export class Store {
     phone: string,
     name: string,
   ): Promise<void> {
+    await this.flushPendingTagAliases(userId);
     const phoneJid = normalizeChatJid(`${phone}@s.whatsapp.net`);
     const phoneHash = this.jidHash(phoneJid);
     const lidHash = this.jidHash(lidChat.jid);
@@ -4924,6 +6198,41 @@ export class Store {
         "UPDATE send_log SET jid_hash = $3 WHERE user_id = $1 AND jid_hash = $2",
         [userId, lidHash, phoneHash],
       );
+      // Preserva todas as tags do @lid no telefone (inclusive se a união passar de 8).
+      await tx.query(
+        `INSERT INTO chat_tags (user_id, jid_hash, tag_id, created_by, created_by_client_name, created_at)
+         SELECT user_id, $3, tag_id, created_by, created_by_client_name, created_at
+         FROM chat_tags WHERE user_id = $1 AND jid_hash = $2
+         ON CONFLICT (user_id, jid_hash, tag_id) DO NOTHING`,
+        [userId, lidHash, phoneHash],
+      );
+      const aliasRows = await tx.query<{ jid_hash: string; alias_jid_hash: string }>(
+        `SELECT jid_hash, alias_jid_hash FROM chat_tag_aliases
+         WHERE user_id = $1 AND (jid_hash IN ($2, $3) OR alias_jid_hash IN ($2, $3))
+         FOR UPDATE`,
+        [userId, lidHash, phoneHash],
+      );
+      const aliasNeighbors = new Set<string>();
+      for (const row of aliasRows.rows) {
+        if (row.jid_hash === lidHash && row.alias_jid_hash !== phoneHash) aliasNeighbors.add(row.alias_jid_hash);
+        if (row.alias_jid_hash === lidHash && row.jid_hash !== phoneHash) aliasNeighbors.add(row.jid_hash);
+        if (row.jid_hash === phoneHash && row.alias_jid_hash !== lidHash) aliasNeighbors.add(row.alias_jid_hash);
+        if (row.alias_jid_hash === phoneHash && row.jid_hash !== lidHash) aliasNeighbors.add(row.jid_hash);
+      }
+      await tx.query(
+        `DELETE FROM chat_tag_aliases
+         WHERE user_id = $1 AND (jid_hash IN ($2, $3) OR alias_jid_hash IN ($2, $3))`,
+        [userId, lidHash, phoneHash],
+      );
+      for (const neighbor of aliasNeighbors) {
+        if (neighbor === phoneHash || neighbor === lidHash) continue;
+        await tx.query(
+          `INSERT INTO chat_tag_aliases (user_id, jid_hash, alias_jid_hash)
+           VALUES ($1, $2, $3), ($1, $3, $2)
+           ON CONFLICT (user_id, jid_hash, alias_jid_hash) DO NOTHING`,
+          [userId, neighbor, phoneHash],
+        );
+      }
       await tx.query(
         "DELETE FROM chats WHERE user_id = $1 AND jid_hash = $2",
         [userId, lidHash],

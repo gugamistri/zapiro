@@ -181,7 +181,7 @@ function phoneStatusPopover(connLabel: string, details: PhoneStatusDetails): str
             </section>
 
             <div class="conn-popover-foot">
-              <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio, incluindo a configuração e o histórico do webhook de saída." data-confirm-label="Sim, desconectar e apagar tudo">
+              <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio, incluindo a configuração e o histórico do webhook de saída. Também apaga suas tags e o filtro de tags do webhook." data-confirm-label="Sim, desconectar e apagar tudo">
                 <button class="btn btn-danger-outline btn-sm conn-popover-disconnect" type="submit">Desconectar WhatsApp</button>
               </form>
               <p class="conn-popover-hint">Desconecta o WhatsApp do Zapiro e apaga os dados guardados. Pedimos confirmação antes.</p>
@@ -837,8 +837,8 @@ function renderGeneralSettings(input: { mode: PermissionMode; summary: PrivacySu
     <section class="settings-account-danger" aria-labelledby="settings-account-title">
       <p class="settings-account-kicker">Zona de risco</p>
       <h3 id="settings-account-title">Conta e conexão</h3>
-      <p class="settings-account-desc">Desconecta seu WhatsApp do Zapiro, revoga os agentes e apaga chats, mensagens e registros. Também apaga a configuração e o histórico do webhook de saída.</p>
-      <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio, incluindo a configuração e o histórico do webhook de saída." data-confirm-label="Sim, desconectar e apagar tudo">
+      <p class="settings-account-desc">Desconecta seu WhatsApp do Zapiro, revoga os agentes e apaga chats, mensagens e registros. Também apaga a configuração e o histórico do webhook de saída. Também apaga suas tags e o filtro de tags do webhook.</p>
+      <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio, incluindo a configuração e o histórico do webhook de saída. Também apaga suas tags e o filtro de tags do webhook." data-confirm-label="Sim, desconectar e apagar tudo">
         <button class="btn btn-danger" type="submit">${ICONS.trash} Desconectar e apagar tudo</button>
       </form>
     </section>
@@ -1445,7 +1445,7 @@ function renderPrivacyTab(input: {
         <form method="post" action="/settings/cache/clear" data-confirm-title="Limpar apenas o cache de mensagens?" data-confirm-body="Apaga o conteúdo das mensagens em cache. A referência técnica criptografada das conversas liberadas (identificador, direção e horário, sem conteúdo) permanece no banco para permitir buscar o histórico; a conexão e as permissões continuam." data-confirm-label="Limpar cache agora">
           <button class="btn btn-secondary" type="submit">${ICONS.trash} Limpar cache de mensagens</button>
         </form>
-        <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio, incluindo a configuração e o histórico do webhook de saída." data-confirm-label="Sim, desconectar e apagar tudo">
+        <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio, incluindo a configuração e o histórico do webhook de saída. Também apaga suas tags e o filtro de tags do webhook." data-confirm-label="Sim, desconectar e apagar tudo">
           <button class="btn btn-danger" type="submit">${ICONS.trash} Desconectar e apagar tudo agora</button>
         </form>
       </div>
