@@ -381,6 +381,37 @@ function requestPath(req: Request): string {
   return req.originalUrl || req.url || "/";
 }
 
+/**
+ * Destino seguro pós-login para POSTs de ações da aba Privacidade.
+ * Só usa o caminho normalizado e valores fixos do servidor; nunca lê
+ * Referer, query ou campos arbitrários do POST para montar a URL.
+ */
+function privacyPostNextPath(req: Request): string | null {
+  const path = securityPath(req);
+  if (path === "/settings/outbound-webhook" || path.startsWith("/settings/outbound-webhook/")) {
+    return "/?tab=privacidade&notice=outbound_session_renewed#outbound-webhook";
+  }
+  switch (path) {
+    case "/settings/sync-history":
+      return "/?tab=privacidade&notice=sync_history_session_renewed#sync-history";
+    case "/settings/cache/clear":
+      return "/?tab=privacidade&notice=cache_session_renewed#privacy-control";
+    case "/wipe":
+      return "/?tab=privacidade&notice=wipe_session_renewed#privacy-control";
+    case "/settings/mode":
+      return "/?tab=privacidade&notice=mode_session_renewed#privacy-mode";
+    case "/settings/retention":
+      return "/?tab=privacidade&notice=retention_session_renewed#privacy-retention";
+    case "/feedback":
+      if (req.body?.from === "panel" && req.body?.tab === "privacidade") {
+        return "/?tab=privacidade&notice=feedback_session_renewed#privacy-feedback";
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
 /** Log interno sem tokens, URLs ou corpos de resposta de terceiros. */
 function safeErrorForLog(error: unknown): string {
   if (error instanceof WuzapiError) {
@@ -826,7 +857,10 @@ export function createApp(deps: AppDeps): Express {
   async function requireUser(req: Request, res: Response): Promise<{ id: string; email: string } | null> {
     const user = await resolveAppUser(store, auth, req);
     if (!user) {
-      res.redirect(loginRedirectPath(req.method === "GET" ? requestPath(req) : "/"));
+      const next = req.method === "GET"
+        ? requestPath(req)
+        : (privacyPostNextPath(req) ?? "/");
+      res.redirect(loginRedirectPath(next));
       return null;
     }
     return user;

@@ -143,6 +143,15 @@ function visibleWithoutPanels(html: string): string {
   return html.replace(/<div[^>]*data-sync-history-tooltip-panel[^>]*>[\s\S]*?<\/div>/g, "");
 }
 
+function expectPrivacyTabActive(html: string): void {
+  expect(html).toContain('<a href="/?tab=privacidade" class="is-active" aria-current="page">');
+  expect(html).toContain('<a href="/?tab=conversas">');
+  expect(html).not.toMatch(/<a href="\/\?tab=conversas"[^>]*aria-current/);
+}
+
+const OUTBOUND_SESSION_LOGIN =
+  "/login?next=%2F%3Ftab%3Dprivacidade%26notice%3Doutbound_session_renewed%23outbound-webhook";
+
 async function createWebhook(fields: Record<string, string> = {}): Promise<{ secret: string; html: string }> {
   const res = await postForm("/settings/outbound-webhook", {
     url: URL_HOOK,
@@ -308,7 +317,9 @@ describe("painel do webhook de saída", () => {
     }
     expect((await db.query("SELECT 1 FROM outbound_webhooks WHERE user_id = $1", [userId])).rows).toHaveLength(0);
 
-    // Sem sessão redireciona para login.
+    // Sem sessão redireciona para login com retorno seguro à seção do webhook.
+    const outboundLoginLocation =
+      "/login?next=%2F%3Ftab%3Dprivacidade%26notice%3Doutbound_session_renewed%23outbound-webhook";
     for (const path of [
       "/settings/outbound-webhook",
       "/settings/outbound-webhook/enabled",
@@ -319,7 +330,7 @@ describe("painel do webhook de saída", () => {
     ]) {
       const anon = await postForm(path, {}, { cookie: null });
       expect(anon.status).toBe(302);
-      expect(anon.headers.get("location") ?? "").toContain("/login");
+      expect(anon.headers.get("location")).toBe(outboundLoginLocation);
     }
 
     // CSRF: origem diferente, ausente ou cruzada é recusada sem salvar.
@@ -361,6 +372,7 @@ describe("painel do webhook de saída", () => {
     expect(copyButton).toContain('type="button"');
     expect(copyButton).toContain("data-outbound-copy");
     expect(copyButton).toContain('aria-describedby="outbound-webhook-copy-tooltip"');
+    expect(copyButton).not.toContain("formaction=");
     expect(copyButton).not.toContain("data-copy=");
     expect(copyButtonMatch![1]).toContain("<svg");
     expect(copyButtonMatch![1]).toContain('aria-hidden="true"');
@@ -635,9 +647,13 @@ describe("painel do webhook de saída", () => {
     );
     const html = await getPanel();
     expect(html).toContain("O webhook foi desativado automaticamente após 10 falhas seguidas.");
-    expect(html).toContain('action="/settings/outbound-webhook/reactivate"');
+    expect(html).toContain('id="outbound-webhook-reactivate-form" method="post" action="/settings/outbound-webhook/reactivate"');
     expect(html).toContain('aria-label="Reativar webhook"');
     expect(html).toContain('aria-describedby="outbound-webhook-reactivate-tooltip"');
+    const reactivateButton = /<button[^>]*aria-describedby="outbound-webhook-reactivate-tooltip"[^>]*>/.exec(html)?.[0] ?? "";
+    expect(reactivateButton).toContain('form="outbound-webhook-reactivate-form"');
+    expect(reactivateButton).toContain('formaction="/settings/outbound-webhook/reactivate"');
+    expect(reactivateButton).toContain('formmethod="post"');
     const reactivatePanel = extractPanel(html, "outbound-webhook-reactivate-tooltip");
     expect(reactivatePanel).toContain('role="tooltip"');
     expect(reactivatePanel).toMatch(/\bhidden\b/);
@@ -735,6 +751,158 @@ describe("painel do webhook de saída", () => {
       expect(html).not.toContain("notice-banner");
       expect(html).not.toContain("inline-notice");
     }
+  });
+
+  it("mantém a aba Privacidade ativa em erros e respostas HTML de criação e rotação", async () => {
+    const noWebhookTest = await postForm("/settings/outbound-webhook/test");
+    expect(noWebhookTest.status).toBe(400);
+    const noWebhookTestHtml = await noWebhookTest.text();
+    expect(noWebhookTestHtml).toContain("Salve uma URL de webhook antes de enviar o teste.");
+    expectPrivacyTabActive(noWebhookTestHtml);
+
+    const urlError = await postForm("/settings/outbound-webhook", { url: "" });
+    expect(urlError.status).toBe(400);
+    const urlErrorHtml = await urlError.text();
+    expect(urlErrorHtml).toContain("Informe a URL do webhook.");
+    expectPrivacyTabActive(urlErrorHtml);
+
+    expectPrivacyTabActive((await createWebhook()).html);
+
+    const rotated = await postForm("/settings/outbound-webhook/rotate");
+    expect(rotated.status).toBe(200);
+    const rotatedHtml = await rotated.text();
+    expect(rotatedHtml).toContain("Segredo do webhook rotacionado.");
+    expectPrivacyTabActive(rotatedHtml);
+  });
+
+  it("POST de teste sem cookie válido não envia nada e preserva o webhook", async () => {
+    const { secret } = await createWebhook();
+    const before = await db.query<{ url: string; secret_enc: string; chat_scope: string; chat_kind: string; mentions_only: boolean; enabled: boolean }>(
+      "SELECT url, secret_enc, chat_scope, chat_kind, mentions_only, enabled FROM outbound_webhooks WHERE user_id = $1",
+      [userId],
+    );
+    expect(before.rows).toHaveLength(1);
+
+    const cases: Array<{ cookie: string | null; fields: Record<string, string | string[]> }> = [
+      { cookie: null, fields: {} },
+      { cookie: "wa_test_clerk=", fields: {} },
+      { cookie: "wa_test_clerk=sem-arroba", fields: { url: URL_HOOK } },
+      { cookie: null, fields: { url: ["https://evil.example/hook", URL_HOOK], chat_kind: ["all", "groups"], enabled: "talvez" } },
+      { cookie: null, fields: { url: "", chat_scope: "reply", chat_kind: "" } },
+    ];
+    for (const item of cases) {
+      const res = await postForm("/settings/outbound-webhook/test", item.fields, { cookie: item.cookie });
+      expect(res.status).toBe(302);
+      expect(res.headers.get("location")).toBe(OUTBOUND_SESSION_LOGIN);
+    }
+
+    const saveAnon = await postForm("/settings/outbound-webhook", {
+      url: "https://evil.example/hook",
+      chat_kind: ["all", "groups"],
+    }, { cookie: "wa_test_clerk=" });
+    expect(saveAnon.status).toBe(302);
+    expect(saveAnon.headers.get("location")).toBe(OUTBOUND_SESSION_LOGIN);
+
+    expect(calls).toHaveLength(0);
+    const after = await db.query<{ url: string; secret_enc: string; chat_scope: string; chat_kind: string; mentions_only: boolean; enabled: boolean }>(
+      "SELECT url, secret_enc, chat_scope, chat_kind, mentions_only, enabled FROM outbound_webhooks WHERE user_id = $1",
+      [userId],
+    );
+    expect(after.rows).toEqual(before.rows);
+    expect(after.rows[0]!.secret_enc).not.toContain(secret);
+  });
+
+  it("aplica o mesmo next em variações de caixa/barra final e mantém CSRF antes do login", async () => {
+    for (const path of ["/settings/outbound-webhook/test/", "/SETTINGS/OUTBOUND-WEBHOOK/TEST"]) {
+      const anon = await postForm(path, {}, { cookie: null });
+      expect(anon.status).toBe(302);
+      expect(anon.headers.get("location")).toBe(OUTBOUND_SESSION_LOGIN);
+
+      const csrf = await postForm(path, {}, { cookie: null, origin: "https://evil.example" });
+      expect(csrf.status).toBe(403);
+      expect(await csrf.json()).toEqual({ error: "origem não permitida" });
+    }
+  });
+
+  it("login com next da Privacidade redireciona ao painel, mostra aviso na seção e não reexecuta o POST", async () => {
+    await createWebhook();
+    const nextPath = "/?tab=privacidade&notice=outbound_session_renewed#outbound-webhook";
+    const login = await fetch(`${base}/login?next=${encodeURIComponent(nextPath)}`, {
+      headers: { cookie },
+      redirect: "manual",
+    });
+    expect(login.status).toBe(302);
+    expect(login.headers.get("location")).toBe(nextPath);
+
+    const page = await fetch(`${base}/?tab=privacidade&notice=outbound_session_renewed`, { headers: { cookie } });
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expectPrivacyTabActive(html);
+    const message = "A ação não foi realizada porque a sessão precisou ser renovada. Tente novamente.";
+    const sectionStart = html.indexOf('id="outbound-webhook"');
+    const sectionEnd = html.indexOf("</section>", sectionStart);
+    const section = html.slice(sectionStart, sectionEnd);
+    expect(section).toContain(message);
+    expect(section).toMatch(/role="alert"[^>]*>[\s\S]*?A ação não foi realizada porque a sessão precisou ser renovada\. Tente novamente\./);
+    expect(html.match(new RegExp(message.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) ?? []).toHaveLength(1);
+    expect(html).not.toContain("notice-banner");
+    expect(html).not.toMatch(/\bRAM\b/);
+    expect(calls).toHaveLength(0);
+
+    // Um novo toque, já com sessão, executa a ação normalmente.
+    const retried = await postForm("/settings/outbound-webhook/test");
+    expect(retried.status).toBe(302);
+    expect(retried.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_test_sent#outbound-webhook");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("associa cada botão só com ícone ao próprio formulário, sem aninhar formulários", async () => {
+    const { html: createdHtml } = await createWebhook();
+    const copyButton = /<button[^>]*aria-label="Copiar segredo"[^>]*>/.exec(createdHtml)?.[0] ?? "";
+    expect(copyButton).toContain('type="button"');
+    expect(copyButton).not.toContain("formaction=");
+
+    const html = await getPanel();
+    const sectionStart = html.indexOf('id="outbound-webhook"');
+    const sectionEnd = html.indexOf("</section>", sectionStart);
+    const section = html.slice(sectionStart, sectionEnd);
+    const forms = [...section.matchAll(/<form\b[^>]*>([\s\S]*?)<\/form>/g)];
+    expect(forms.length).toBeGreaterThan(0);
+    for (const form of forms) {
+      expect(form[1]).not.toContain("<form");
+    }
+    expect((section.match(/<form\b/g) ?? []).length).toBe((section.match(/<\/form>/g) ?? []).length);
+
+    const expected = [
+      { tooltipId: "outbound-webhook-save-tooltip", label: "Salvar webhook", formId: "outbound-webhook-save-form", action: "/settings/outbound-webhook" },
+      { tooltipId: "outbound-webhook-enabled-tooltip", label: "Desativar webhook", formId: "outbound-webhook-enabled-form", action: "/settings/outbound-webhook/enabled" },
+      { tooltipId: "outbound-webhook-test-tooltip", label: "Enviar evento de teste", formId: "outbound-webhook-test-form", action: "/settings/outbound-webhook/test" },
+      { tooltipId: "outbound-webhook-rotate-tooltip", label: "Rotacionar segredo", formId: "outbound-webhook-rotate-form", action: "/settings/outbound-webhook/rotate" },
+      { tooltipId: "outbound-webhook-delete-tooltip", label: "Remover webhook", formId: "outbound-webhook-delete-form", action: "/settings/outbound-webhook/delete" },
+    ];
+    for (const item of expected) {
+      expect(html.match(new RegExp(`id="${item.formId}"`, "g")) ?? [], `id duplicado: ${item.formId}`).toHaveLength(1);
+      const formTag = new RegExp(`<form\\b[^>]*id="${item.formId}"[^>]*>`).exec(section)?.[0] ?? "";
+      expect(formTag, `formulário de ${item.formId}`).not.toBe("");
+      expect(formTag).toContain('method="post"');
+      expect(formTag).toContain(`action="${item.action}"`);
+
+      const button = new RegExp(`<button[^>]*aria-describedby="${item.tooltipId}"[^>]*>`, "g").exec(html)?.[0] ?? "";
+      expect(button, `botão de ${item.tooltipId}`).not.toBe("");
+      expect(button).toContain('type="submit"');
+      expect(button).toContain(`aria-label="${item.label}"`);
+      expect(button).toContain(`form="${item.formId}"`);
+      expect(button).toContain(`formaction="${item.action}"`);
+      expect(button).toContain('formmethod="post"');
+    }
+    const saveForm = /<form\b[^>]*id="outbound-webhook-save-form"[^>]*>([\s\S]*?)<\/form>/.exec(section)?.[1] ?? "";
+    expect(saveForm).toContain('aria-describedby="outbound-webhook-save-tooltip"');
+    const deleteForm = /<form\b[^>]*id="outbound-webhook-delete-form"[^>]*>/.exec(section)?.[0] ?? "";
+    expect(deleteForm).toContain('data-confirm-title="Remover webhook de saída?"');
+    expect(deleteForm).toContain('data-confirm-label="Remover webhook"');
+    const rotateForm = /<form\b[^>]*id="outbound-webhook-rotate-form"[^>]*>/.exec(section)?.[0] ?? "";
+    expect(rotateForm).toContain('data-confirm-title="Rotacionar segredo do webhook?"');
+    expect(rotateForm).toContain('data-confirm-label="Rotacionar segredo"');
   });
 
   it("assets do cliente implementam cópia com fallback, aria-live e rolagem pós-POST em 390 px", () => {

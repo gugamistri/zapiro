@@ -28,6 +28,15 @@ const ACTION_TOOLTIP_IDS = [
   "outbound-webhook-delete-tooltip",
 ] as const;
 
+const ACTION_FORMS: Record<(typeof ACTION_TOOLTIP_IDS)[number], { id: string; action: string }> = {
+  "outbound-webhook-save-tooltip": { id: "outbound-webhook-save-form", action: "/settings/outbound-webhook" },
+  "outbound-webhook-enabled-tooltip": { id: "outbound-webhook-enabled-form", action: "/settings/outbound-webhook/enabled" },
+  "outbound-webhook-reactivate-tooltip": { id: "outbound-webhook-reactivate-form", action: "/settings/outbound-webhook/reactivate" },
+  "outbound-webhook-test-tooltip": { id: "outbound-webhook-test-form", action: "/settings/outbound-webhook/test" },
+  "outbound-webhook-rotate-tooltip": { id: "outbound-webhook-rotate-form", action: "/settings/outbound-webhook/rotate" },
+  "outbound-webhook-delete-tooltip": { id: "outbound-webhook-delete-form", action: "/settings/outbound-webhook/delete" },
+};
+
 function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     nodeEnv: "test",
@@ -163,6 +172,7 @@ describe("aba Privacidade com popovers reutilizados", () => {
     const copyButtonMatch = /<button[^>]*aria-label="Copiar segredo"[^>]*>([\s\S]*?)<\/button>/.exec(html);
     expect(copyButtonMatch).not.toBeNull();
     expect(copyButtonMatch![0]).toContain('type="button"');
+    expect(copyButtonMatch![0]).not.toContain("formaction=");
     expect(copyButtonMatch![0]).toContain(`aria-describedby="${COPY_TOOLTIP_ID}"`);
     expect(copyButtonMatch![0]).toContain("data-outbound-copy");
     expect(copyButtonMatch![0]).not.toContain("data-sync-history-tooltip-trigger");
@@ -185,6 +195,10 @@ describe("aba Privacidade com popovers reutilizados", () => {
       expect(trigger).not.toContain("data-sync-history-tooltip-trigger");
       expect(trigger).not.toContain("aria-expanded");
       expect(trigger).not.toMatch(/\stitle=/);
+      const form = ACTION_FORMS[id];
+      expect(trigger).toContain(`form="${form.id}"`);
+      expect(trigger).toContain(`formaction="${form.action}"`);
+      expect(trigger).toContain('formmethod="post"');
       expect(/aria-label="([^"]+)"/.exec(trigger)?.[1]?.trim().length ?? 0).toBeGreaterThan(0);
       expect(inner).toContain("<svg");
       expect(inner).toContain('aria-hidden="true"');

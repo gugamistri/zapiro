@@ -399,7 +399,9 @@ function feedbackForm(
 ): string {
   const id = `feedback-text-${from}`;
   const sectionId = from === "panel" && options.tab === "privacidade" ? ' id="privacy-feedback"' : "";
-  const feedbackNotice = options.noticeCode?.startsWith("feedback_") ? noticeMessage(options.noticeCode) : null;
+  const feedbackNotice = options.noticeCode?.startsWith("feedback_") && options.noticeCode !== "feedback_session_renewed"
+    ? noticeMessage(options.noticeCode)
+    : null;
   return `<section class="feedback-box feedback-box-${variant}"${sectionId} aria-labelledby="feedback-title-${from}">
       <h3 id="feedback-title-${from}">Enviar feedback</h3>
       <p class="feedback-desc">Conte se algo no Zapiro está funcionando bem ou não. Guardamos seu e-mail e o texto para melhorar o produto.</p>
@@ -499,6 +501,14 @@ function noticeMessage(code?: string): { kind: "ok" | "warn" | "info"; text: str
       return { kind: "warn", text: FEEDBACK_ERRORS.duplicate };
     case "feedback_failed":
       return { kind: "warn", text: "Não foi possível enviar o feedback agora. Tente novamente em instantes." };
+    case "outbound_session_renewed":
+    case "sync_history_session_renewed":
+    case "cache_session_renewed":
+    case "wipe_session_renewed":
+    case "mode_session_renewed":
+    case "retention_session_renewed":
+    case "feedback_session_renewed":
+      return { kind: "warn", text: "A ação não foi realizada porque a sessão precisou ser renovada. Tente novamente." };
     default:
       return null;
   }
@@ -516,7 +526,11 @@ function isPrivacySectionNotice(code?: string): boolean {
     || code.startsWith("sync_history_")
     || code === "cache_cleared"
     || code === "mode_updated"
-    || code === "retention_updated";
+    || code === "retention_updated"
+    || code === "cache_session_renewed"
+    || code === "wipe_session_renewed"
+    || code === "mode_session_renewed"
+    || code === "retention_session_renewed";
 }
 
 function pairingNoticeHtml(code?: string, placement: "top" | "bottom" = "bottom"): string {
@@ -1060,9 +1074,14 @@ function renderActionTooltip(input: {
   buttonClass: string;
   icon: string;
   formAttributes?: string;
+  formId?: string;
+  formAction?: string;
   hiddenInput?: string;
 }): string {
-  const button = `<button class="${input.buttonClass} outbound-webhook-icon-btn" type="submit" data-sync-history-tooltip-action-trigger aria-label="${esc(input.label)}" aria-describedby="${esc(input.id)}">${input.icon}</button>`;
+  const formAttrs = input.formId
+    ? ` form="${esc(input.formId)}" formaction="${esc(input.formAction ?? "")}" formmethod="post"`
+    : "";
+  const button = `<button class="${input.buttonClass} outbound-webhook-icon-btn" type="submit"${formAttrs} data-sync-history-tooltip-action-trigger aria-label="${esc(input.label)}" aria-describedby="${esc(input.id)}">${input.icon}</button>`;
   const inner = input.formAttributes
     ? `<form ${input.formAttributes}>${input.hiddenInput ?? ""}${button}</form>`
     : button;
@@ -1162,7 +1181,9 @@ function renderOutboundWebhookSection(
             label: "Reativar webhook",
             buttonClass: "btn btn-secondary btn-sm",
             icon: ICONS.refresh,
-            formAttributes: 'method="post" action="/settings/outbound-webhook/reactivate"',
+            formAttributes: 'id="outbound-webhook-reactivate-form" method="post" action="/settings/outbound-webhook/reactivate"',
+            formId: "outbound-webhook-reactivate-form",
+            formAction: "/settings/outbound-webhook/reactivate",
           })}
         </div>
       </div>`
@@ -1175,7 +1196,9 @@ function renderOutboundWebhookSection(
           label: enabledLabel,
           buttonClass: "btn btn-secondary btn-sm",
           icon: data.enabled ? ICONS.eyeOff : ICONS.check,
-          formAttributes: 'method="post" action="/settings/outbound-webhook/enabled"',
+          formAttributes: 'id="outbound-webhook-enabled-form" method="post" action="/settings/outbound-webhook/enabled"',
+          formId: "outbound-webhook-enabled-form",
+          formAction: "/settings/outbound-webhook/enabled",
           hiddenInput: `<input type="hidden" name="enabled" value="${data.enabled ? "0" : "1"}">`,
         })}
         ${renderActionTooltip({
@@ -1183,21 +1206,27 @@ function renderOutboundWebhookSection(
           label: "Enviar evento de teste",
           buttonClass: "btn btn-secondary btn-sm",
           icon: ICONS.send,
-          formAttributes: 'method="post" action="/settings/outbound-webhook/test"',
+          formAttributes: 'id="outbound-webhook-test-form" method="post" action="/settings/outbound-webhook/test"',
+          formId: "outbound-webhook-test-form",
+          formAction: "/settings/outbound-webhook/test",
         })}
         ${renderActionTooltip({
           id: "outbound-webhook-rotate-tooltip",
           label: "Rotacionar segredo",
           buttonClass: "btn btn-secondary btn-sm",
           icon: ICONS.rotate,
-          formAttributes: 'method="post" action="/settings/outbound-webhook/rotate" data-confirm-title="Rotacionar segredo do webhook?" data-confirm-body="O segredo anterior deixa de valer imediatamente. O novo segredo será exibido uma única vez." data-confirm-label="Rotacionar segredo"',
+          formAttributes: 'id="outbound-webhook-rotate-form" method="post" action="/settings/outbound-webhook/rotate" data-confirm-title="Rotacionar segredo do webhook?" data-confirm-body="O segredo anterior deixa de valer imediatamente. O novo segredo será exibido uma única vez." data-confirm-label="Rotacionar segredo"',
+          formId: "outbound-webhook-rotate-form",
+          formAction: "/settings/outbound-webhook/rotate",
         })}
         ${renderActionTooltip({
           id: "outbound-webhook-delete-tooltip",
           label: "Remover webhook",
           buttonClass: "btn btn-danger btn-sm",
           icon: ICONS.trash,
-          formAttributes: 'method="post" action="/settings/outbound-webhook/delete" data-confirm-title="Remover webhook de saída?" data-confirm-body="Remove a URL, o segredo e o histórico de entregas do webhook de saída. Você pode configurar outro depois." data-confirm-label="Remover webhook"',
+          formAttributes: 'id="outbound-webhook-delete-form" method="post" action="/settings/outbound-webhook/delete" data-confirm-title="Remover webhook de saída?" data-confirm-body="Remove a URL, o segredo e o histórico de entregas do webhook de saída. Você pode configurar outro depois." data-confirm-label="Remover webhook"',
+          formId: "outbound-webhook-delete-form",
+          formAction: "/settings/outbound-webhook/delete",
         })}
       </div>`
     : "";
@@ -1224,7 +1253,7 @@ function renderOutboundWebhookSection(
     ${revealed}
     ${autoDisabledNotice}
     ${secretPreview}
-    <form method="post" action="/settings/outbound-webhook" class="stack-sm outbound-webhook-form">
+    <form id="outbound-webhook-save-form" method="post" action="/settings/outbound-webhook" class="stack-sm outbound-webhook-form">
       <div class="field">
         <label for="outbound-webhook-url">URL do webhook</label>
         <input id="outbound-webhook-url" name="url" type="url" maxlength="2048" value="${esc(draftUrl)}" placeholder="https://seu-receptor.example/webhook" autocomplete="off" spellcheck="false" aria-describedby="outbound-webhook-url-hint outbound-webhook-url-tooltip">
@@ -1289,6 +1318,8 @@ function renderOutboundWebhookSection(
           label: "Salvar webhook",
           buttonClass: "btn btn-primary btn-sm",
           icon: ICONS.save,
+          formId: "outbound-webhook-save-form",
+          formAction: "/settings/outbound-webhook",
         })}
       </div>
     </form>
@@ -1319,9 +1350,15 @@ function renderPrivacyTab(input: {
   const notice = noticeMessage(input.noticeCode);
   const outboundNotice = notice && input.noticeCode?.startsWith("outbound_") ? notice : null;
   const syncNotice = notice && input.noticeCode?.startsWith("sync_history_") ? notice : null;
-  const cacheNotice = notice && input.noticeCode === "cache_cleared" ? notice : null;
-  const modeNotice = notice && input.noticeCode === "mode_updated" ? notice : null;
-  const retentionNotice = notice && input.noticeCode === "retention_updated" ? notice : null;
+  const cacheNotice = notice && (
+    input.noticeCode === "cache_cleared"
+    || input.noticeCode === "cache_session_renewed"
+    || input.noticeCode === "wipe_session_renewed"
+  ) ? notice : null;
+  const modeNotice = notice && (input.noticeCode === "mode_updated" || input.noticeCode === "mode_session_renewed") ? notice : null;
+  const retentionNotice = notice && (
+    input.noticeCode === "retention_updated" || input.noticeCode === "retention_session_renewed"
+  ) ? notice : null;
   const modeCard = (value: PermissionMode, title: string, desc: string) => `
     <form method="post" action="/settings/mode" style="display:contents;">
       <input type="hidden" name="mode" value="${value}">
