@@ -180,6 +180,12 @@ describe("get_media com áudio longo", () => {
     wuz.audioBytes = tone;
   });
 
+  afterEach(async () => {
+    const current = db as Db | undefined;
+    db = undefined as unknown as Db;
+    await current?.close();
+  });
+
   afterAll(() => undefined);
 
   async function setup(transcriber: Transcriber, seconds: number | undefined) {
