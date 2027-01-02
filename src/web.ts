@@ -1762,7 +1762,7 @@ function renderOutboundWebhookSection(
           <input type="checkbox" name="allow_assistant_tag_changes" value="1"${allowAssistantTagChanges ? " checked" : ""}>
           <span>
             <strong>Permitir que o assistente altere quais conversas geram avisos</strong>
-            <span class="small muted outbound-webhook-option-help">Libera o assistente a adicionar ou remover tags usadas neste filtro via MCP. Excluir uma tag do filtro continua bloqueado.</span>
+            <span class="small muted outbound-webhook-option-help">Libera o assistente a adicionar ou remover tags usadas neste filtro. Excluir uma tag do filtro continua bloqueado.</span>
           </span>
         </label>
       </fieldset>
