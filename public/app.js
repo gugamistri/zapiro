@@ -1728,6 +1728,218 @@
   });
 })();
 
+/* ---------------- Painel de tags (criar, editar, cores e prévia) ---------------- */
+(() => {
+  const panelRoot = document.getElementById("chat-tags");
+  if (!panelRoot) return;
+
+  const PALETTE = {
+    slate: { bg: "#E2E8F0", fg: "#1E293B" },
+    blue: { bg: "#DBEAFE", fg: "#1E3A8A" },
+    teal: { bg: "#CCFBF1", fg: "#115E59" },
+    green: { bg: "#DCFCE7", fg: "#14532D" },
+    amber: { bg: "#FEF3C7", fg: "#78350F" },
+    orange: { bg: "#FFEDD5", fg: "#7C2D12" },
+    rose: { bg: "#FFE4E6", fg: "#881337" },
+    violet: { bg: "#EDE9FE", fg: "#4C1D95" },
+  };
+  const HEX_RE = /^#[0-9a-fA-F]{6}$/;
+
+  const contrastText = (hex) => {
+    const channel = (value) => {
+      const c = value / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    };
+    const r = channel(parseInt(hex.slice(1, 3), 16));
+    const g = channel(parseInt(hex.slice(3, 5), 16));
+    const b = channel(parseInt(hex.slice(5, 7), 16));
+    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "#000000" : "#FFFFFF";
+  };
+
+  const formParts = (panel) => {
+    const form = panel.querySelector("[data-tag-form]");
+    if (!form) return null;
+    return {
+      form,
+      name: form.querySelector("[data-tag-name-input]"),
+      hiddenColor: form.querySelector("[data-tag-color-value]"),
+      picker: form.querySelector("[data-tag-color-picker]"),
+      hex: form.querySelector("[data-tag-color-hex]"),
+      preview: form.querySelector("[data-tag-preview-chip]"),
+      radios: Array.from(form.querySelectorAll("[data-tag-palette]")),
+      tagId: form.querySelector("[data-tag-form-tag-id]"),
+    };
+  };
+
+  const updatePreview = (panel) => {
+    const parts = formParts(panel);
+    if (!parts || !parts.preview || !parts.hiddenColor) return;
+    const name = parts.name && parts.name.value.trim() ? parts.name.value.trim() : "Prévia da tag";
+    parts.preview.textContent = name;
+    const value = parts.hiddenColor.value;
+    if (PALETTE[value]) {
+      parts.preview.style.backgroundColor = PALETTE[value].bg;
+      parts.preview.style.color = PALETTE[value].fg;
+      return;
+    }
+    if (HEX_RE.test(value)) {
+      parts.preview.style.backgroundColor = value.toUpperCase();
+      parts.preview.style.color = contrastText(value.toUpperCase());
+    }
+  };
+
+  const hexDirtyByPanel = new WeakMap();
+
+  const setFormColor = (panel, color) => {
+    const parts = formParts(panel);
+    if (!parts || !parts.hiddenColor) return;
+    hexDirtyByPanel.set(panel, false);
+    const raw = typeof color === "string" ? color.trim() : "";
+    if (PALETTE[raw]) {
+      const entry = PALETTE[raw];
+      parts.hiddenColor.value = raw;
+      if (parts.picker) parts.picker.value = entry.bg;
+      if (parts.hex) parts.hex.value = entry.bg;
+      parts.radios.forEach((radio) => {
+        radio.checked = radio.value === raw;
+      });
+    } else if (HEX_RE.test(raw)) {
+      const hex = raw.toUpperCase();
+      parts.hiddenColor.value = hex;
+      if (parts.picker) parts.picker.value = hex;
+      if (parts.hex) parts.hex.value = hex;
+      parts.radios.forEach((radio) => {
+        radio.checked = false;
+      });
+    } else {
+      const entry = PALETTE.slate;
+      parts.hiddenColor.value = "slate";
+      if (parts.picker) parts.picker.value = entry.bg;
+      if (parts.hex) parts.hex.value = entry.bg;
+      parts.radios.forEach((radio) => {
+        radio.checked = radio.value === "slate";
+      });
+    }
+    updatePreview(panel);
+  };
+
+  const formPanels = Array.from(panelRoot.querySelectorAll("[data-tag-form-panel]"));
+
+  formPanels.forEach((panel) => {
+    const parts = formParts(panel);
+    if (!parts) return;
+    setFormColor(panel, parts.hiddenColor ? parts.hiddenColor.value : "slate");
+    if (parts.name) {
+      parts.name.addEventListener("input", () => updatePreview(panel));
+    }
+    parts.radios.forEach((radio) => {
+      radio.addEventListener("change", () => {
+        if (radio.checked) setFormColor(panel, radio.value);
+      });
+    });
+    if (parts.picker) {
+      parts.picker.addEventListener("input", () => setFormColor(panel, parts.picker.value));
+    }
+    if (parts.hex) {
+      parts.hex.addEventListener("input", () => {
+        hexDirtyByPanel.set(panel, true);
+        const value = parts.hex.value.trim();
+        if (!HEX_RE.test(value)) return;
+        const hex = value.toUpperCase();
+        if (parts.hiddenColor) parts.hiddenColor.value = hex;
+        if (parts.picker) parts.picker.value = hex;
+        parts.radios.forEach((radio) => {
+          radio.checked = false;
+        });
+        updatePreview(panel);
+      });
+    }
+    if (parts.form && parts.hex) {
+      parts.form.addEventListener("submit", () => {
+        if (hexDirtyByPanel.get(panel) === true && parts.hex) {
+          parts.hiddenColor.value = parts.hex.value.trim();
+        }
+      });
+    }
+  });
+
+  const details = panelRoot.querySelector("details.tag-panel-details");
+  let lastOpener = null;
+
+  const closeForm = (panel, restoreFocus = true) => {
+    if (!panel) return;
+    const hadFocus = panel.contains(document.activeElement);
+    panel.classList.remove("is-open");
+    panel.hidden = true;
+    if (restoreFocus && hadFocus) lastOpener?.focus({ preventScroll: true });
+  };
+
+  const openForm = (mode, opener) => {
+    const panel = document.getElementById(`tag-${mode}-form-panel`);
+    if (!panel) return;
+    document.dispatchEvent(new window.Event("zapiro:close-tooltips"));
+    formPanels.forEach((other) => {
+      if (other !== panel) closeForm(other, false);
+    });
+    lastOpener = opener || panelRoot.querySelector("[data-tag-new]");
+    hexDirtyByPanel.set(panel, false);
+    if (details) details.open = true;
+    panel.hidden = false;
+    panel.classList.add("is-open");
+    if (mode === "create") {
+      const parts = formParts(panel);
+      if (parts && parts.name) parts.name.value = "";
+      if (parts && parts.tagId) parts.tagId.value = "";
+      setFormColor(panel, "slate");
+    } else if (mode === "edit" && opener) {
+      const parts = formParts(panel);
+      if (parts && parts.tagId) parts.tagId.value = opener.dataset.tagId || "";
+      if (parts && parts.name) parts.name.value = opener.dataset.tagName || "";
+      setFormColor(panel, opener.dataset.tagColor || "slate");
+    }
+    const parts = formParts(panel);
+    if (parts && parts.name) {
+      try {
+        parts.name.focus({ preventScroll: true });
+      } catch {
+        parts.name.focus();
+      }
+    }
+    if (!window.matchMedia("(max-width: 760px)").matches) panel.scrollIntoView({ block: "nearest" });
+  };
+
+  document.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const newBtn = target.closest("[data-tag-new]");
+    if (newBtn) {
+      event.preventDefault();
+      openForm("create");
+      return;
+    }
+    const editBtn = target.closest("[data-tag-edit]");
+    if (editBtn) {
+      event.preventDefault();
+      openForm("edit", editBtn);
+      return;
+    }
+    const closeBtn = target.closest("[data-tag-form-close]");
+    if (closeBtn) {
+      event.preventDefault();
+      closeForm(closeBtn.closest("[data-tag-form-panel]"));
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    const openPanel = panelRoot.querySelector("[data-tag-form-panel].is-open");
+    if (!openPanel) return;
+    event.preventDefault();
+    closeForm(openPanel);
+  });
+})();
+
 /* ---------------- Página de envio por link (send_media/prepare_media_upload) ---------------- */
 (() => {
   const form = document.querySelector("[data-send-media]");

@@ -6,7 +6,8 @@ export type RateLimitBucket =
   | "webhook"
   | "mcp"
   | "media_upload"
-  | "media_send";
+  | "media_send"
+  | "tags_panel";
 
 export interface RateLimitRule {
   windowMs: number;
@@ -32,6 +33,7 @@ const DEFAULT_LIMITS: Record<RateLimitBucket, RateLimitRule> = {
   mcp: { windowMs: 60_000, max: 300 },
   media_upload: { windowMs: 60_000, max: 60 },
   media_send: { windowMs: 60_000, max: 30 },
+  tags_panel: { windowMs: 60_000, max: 60 },
 };
 
 /** Limite mais rígido para chamadas de webhook sem secret (por IP). */
