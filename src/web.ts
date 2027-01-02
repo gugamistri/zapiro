@@ -1022,6 +1022,24 @@ function renderInfoTooltip(input: { id: string; label: string; content: string }
         </div>`;
 }
 
+function renderActionTooltip(input: {
+  id: string;
+  label: string;
+  buttonClass: string;
+  icon: string;
+  formAttributes?: string;
+  hiddenInput?: string;
+}): string {
+  const button = `<button class="${input.buttonClass} outbound-webhook-icon-btn" type="submit" data-sync-history-tooltip-action-trigger aria-label="${esc(input.label)}" aria-describedby="${esc(input.id)}">${input.icon}</button>`;
+  const inner = input.formAttributes
+    ? `<form ${input.formAttributes}>${input.hiddenInput ?? ""}${button}</form>`
+    : button;
+  return `<div class="outbound-webhook-action-tooltip" data-sync-history-tooltip>
+          ${inner}
+          <div class="conn-popover sync-history-tooltip" id="${esc(input.id)}" role="tooltip" data-sync-history-tooltip-panel hidden>${esc(input.label)}</div>
+        </div>`;
+}
+
 function renderMediaPrivacyText(config: AppConfig): string {
   const base =
     "Imagens, vídeos, áudios, documentos e figurinhas não ficam guardados. O assistente só baixa quando pede para ver ou transcrever, e apenas de conversas liberadas. O arquivo é processado só em memória temporária e descartado logo depois.";
@@ -1063,6 +1081,8 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
   const configured = data.configured;
   const draftUrl = data.draftUrl ?? data.url;
   const scope = data.draftChatScope ?? data.chatScope;
+  const rawChatKind = data.draftChatKind ?? data.chatKind ?? "all";
+  const chatKind = rawChatKind === "contacts" || rawChatKind === "groups" ? rawChatKind : "all";
   const mentionsOnly = data.draftMentionsOnly ?? data.mentionsOnly;
   const autoDisabled = data.disabledReason === "consecutive_failures";
   const statusBadge = !configured
@@ -1089,27 +1109,48 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
         <div>
           <strong>O webhook foi desativado automaticamente após 10 falhas seguidas.</strong>
           <p>Reative para voltar a receber avisos. A contagem de falhas consecutivas será zerada.</p>
-          <form method="post" action="/settings/outbound-webhook/reactivate">
-            <button class="btn btn-secondary btn-sm" type="submit">Reativar webhook</button>
-          </form>
+          ${renderActionTooltip({
+            id: "outbound-webhook-reactivate-tooltip",
+            label: "Reativar webhook",
+            buttonClass: "btn btn-secondary btn-sm",
+            icon: ICONS.refresh,
+            formAttributes: 'method="post" action="/settings/outbound-webhook/reactivate"',
+          })}
         </div>
       </div>`
     : "";
+  const enabledLabel = data.enabled ? "Desativar webhook" : "Ativar webhook";
   const actions = configured
     ? `<div class="outbound-webhook-actions">
-        <form method="post" action="/settings/outbound-webhook/enabled">
-          <input type="hidden" name="enabled" value="${data.enabled ? "0" : "1"}">
-          <button class="btn btn-secondary btn-sm" type="submit">${data.enabled ? "Desativar webhook" : "Ativar webhook"}</button>
-        </form>
-        <form method="post" action="/settings/outbound-webhook/test">
-          <button class="btn btn-secondary btn-sm" type="submit">Enviar evento de teste</button>
-        </form>
-        <form method="post" action="/settings/outbound-webhook/rotate" data-confirm-title="Rotacionar segredo do webhook?" data-confirm-body="O segredo anterior deixa de valer imediatamente. O novo segredo será exibido uma única vez." data-confirm-label="Rotacionar segredo">
-          <button class="btn btn-secondary btn-sm" type="submit">Rotacionar segredo</button>
-        </form>
-        <form method="post" action="/settings/outbound-webhook/delete" data-confirm-title="Remover webhook de saída?" data-confirm-body="Remove a URL, o segredo e o histórico de entregas do webhook de saída. Você pode configurar outro depois." data-confirm-label="Remover webhook">
-          <button class="btn btn-danger-outline btn-sm" type="submit">${ICONS.trash} Remover webhook</button>
-        </form>
+        ${renderActionTooltip({
+          id: "outbound-webhook-enabled-tooltip",
+          label: enabledLabel,
+          buttonClass: "btn btn-secondary btn-sm",
+          icon: data.enabled ? ICONS.eyeOff : ICONS.check,
+          formAttributes: 'method="post" action="/settings/outbound-webhook/enabled"',
+          hiddenInput: `<input type="hidden" name="enabled" value="${data.enabled ? "0" : "1"}">`,
+        })}
+        ${renderActionTooltip({
+          id: "outbound-webhook-test-tooltip",
+          label: "Enviar evento de teste",
+          buttonClass: "btn btn-secondary btn-sm",
+          icon: ICONS.send,
+          formAttributes: 'method="post" action="/settings/outbound-webhook/test"',
+        })}
+        ${renderActionTooltip({
+          id: "outbound-webhook-rotate-tooltip",
+          label: "Rotacionar segredo",
+          buttonClass: "btn btn-secondary btn-sm",
+          icon: ICONS.rotate,
+          formAttributes: 'method="post" action="/settings/outbound-webhook/rotate" data-confirm-title="Rotacionar segredo do webhook?" data-confirm-body="O segredo anterior deixa de valer imediatamente. O novo segredo será exibido uma única vez." data-confirm-label="Rotacionar segredo"',
+        })}
+        ${renderActionTooltip({
+          id: "outbound-webhook-delete-tooltip",
+          label: "Remover webhook",
+          buttonClass: "btn btn-danger btn-sm",
+          icon: ICONS.trash,
+          formAttributes: 'method="post" action="/settings/outbound-webhook/delete" data-confirm-title="Remover webhook de saída?" data-confirm-body="Remove a URL, o segredo e o histórico de entregas do webhook de saída. Você pode configurar outro depois." data-confirm-label="Remover webhook"',
+        })}
       </div>`
     : "";
   const secretPreview = configured
@@ -1120,11 +1161,11 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
       <div>
         <h2 id="outbound-webhook-title">Webhook de saída</h2>
         <div class="privacy-info-row">
-          <p>Avisa sua URL, sem enviar o conteúdo.</p>
+          <p>Avisa sua URL em contato ou grupo liberado, sem enviar o conteúdo.</p>
           ${renderInfoTooltip({
             id: "outbound-webhook-intro-tooltip",
             label: "Entenda como o webhook de saída funciona",
-            content: "Avisa uma URL HTTPS pública quando chega mensagem nova ao vivo em conversa liberada. O aviso não leva texto, mídia, legenda nem telefone do remetente: o receptor recebe o <code>chat_id</code> e chama <code>get_messages</code> para ler a conversa. As mensagens são agrupadas em janela fixa de 60 segundos por conversa, contada da primeira mensagem do lote; mensagens seguintes não reiniciam nem estendem o prazo.",
+            content: "Avisa uma URL HTTPS pública quando chega mensagem nova ao vivo em conversa liberada, isto é, contato individual ou grupo. O aviso não leva texto, mídia, legenda nem telefone do remetente: o receptor recebe o <code>chat_id</code> e chama <code>get_messages</code> para ler a conversa. As mensagens são agrupadas em janela fixa de 60 segundos por conversa, contada da primeira mensagem do lote; mensagens seguintes não reiniciam nem estendem o prazo.",
           })}
         </div>
       </div>
@@ -1151,11 +1192,11 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
         <legend>Filtros</legend>
         <label class="outbound-webhook-filter">
           <input type="radio" name="chat_scope" value="allowed"${scope === "allowed" ? " checked" : ""}>
-          <span><strong>Conversas liberadas</strong> — inclui “Só leitura” e “Ler e enviar”.</span>
+          <span><strong>Conversas liberadas</strong> — contatos individuais e grupos, em “Só leitura” ou “Ler e enviar”.</span>
         </label>
         <label class="outbound-webhook-filter">
           <input type="radio" name="chat_scope" value="reply"${scope === "reply" ? " checked" : ""}>
-          <span><strong>Somente “Ler e enviar”</strong> — avisa apenas conversas com envio liberado.</span>
+          <span><strong>Somente “Ler e enviar”</strong> — contatos individuais e grupos com envio liberado.</span>
         </label>
         <label class="outbound-webhook-filter">
           <input type="checkbox" name="mentions_only" value="1"${mentionsOnly ? " checked" : ""}>
@@ -1170,8 +1211,36 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
           })}
         </div>
       </fieldset>
+      <fieldset class="outbound-webhook-filters">
+        <legend>Tipo de conversa</legend>
+        <label class="outbound-webhook-filter">
+          <input type="radio" name="chat_kind" value="all"${chatKind === "all" ? " checked" : ""}>
+          <span>Contatos e grupos</span>
+        </label>
+        <label class="outbound-webhook-filter">
+          <input type="radio" name="chat_kind" value="contacts"${chatKind === "contacts" ? " checked" : ""}>
+          <span>Só contatos</span>
+        </label>
+        <label class="outbound-webhook-filter">
+          <input type="radio" name="chat_kind" value="groups"${chatKind === "groups" ? " checked" : ""}>
+          <span>Só grupos</span>
+        </label>
+        <div class="privacy-info-row">
+          <p class="small muted">O padrão avisa contatos e grupos.</p>
+          ${renderInfoTooltip({
+            id: "outbound-webhook-chat-kind-tooltip",
+            label: "Entenda o filtro de tipo de conversa do webhook",
+            content: "Contatos e grupos mantém o comportamento atual. Só contatos ignora grupos. Só grupos ignora conversas individuais. A escolha combina com o filtro de conversas liberadas ou só “Ler e enviar” e com menção direta.",
+          })}
+        </div>
+      </fieldset>
       <div class="outbound-webhook-actions">
-        <button class="btn btn-primary btn-sm" type="submit">Salvar webhook</button>
+        ${renderActionTooltip({
+          id: "outbound-webhook-save-tooltip",
+          label: "Salvar webhook",
+          buttonClass: "btn btn-primary btn-sm",
+          icon: ICONS.save,
+        })}
       </div>
     </form>
     ${actions}
@@ -1258,6 +1327,7 @@ function renderPrivacyTab(input: {
       url: "",
       enabled: false,
       chatScope: "allowed",
+      chatKind: "all",
       mentionsOnly: false,
       maskedSecret: null,
       consecutiveFailures: 0,

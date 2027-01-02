@@ -132,11 +132,15 @@ function liveEvent(id: string, chat: string, opts: {
   };
 }
 
-async function configureWebhook(ctx: Ctx, input: Partial<{ chatScope: "allowed" | "reply"; mentionsOnly: boolean }> = {}) {
+async function configureWebhook(
+  ctx: Ctx,
+  input: Partial<{ chatScope: "allowed" | "reply"; mentionsOnly: boolean; chatKind: "all" | "contacts" | "groups" }> = {},
+) {
   const saved = await ctx.dispatcher.saveWebhook(ctx.user.id, {
     url: URL_HOOK,
     chatScope: input.chatScope ?? "allowed",
     mentionsOnly: input.mentionsOnly ?? false,
+    ...(input.chatKind ? { chatKind: input.chatKind } : {}),
   });
   expect(saved.secret).toMatch(/^whsec_/);
   return saved.secret!;
@@ -163,6 +167,7 @@ describe("entrega do webhook de saída", () => {
         secret_enc: encryptText(config.messageEncryptionKey, "whsec_janelafixa"),
         enabled: true,
         chat_scope: "allowed",
+        chat_kind: "all",
         mentions_only: false,
         consecutive_failures: 0,
         disabled_reason: null,
@@ -361,6 +366,110 @@ describe("entrega do webhook de saída", () => {
     await ctx.store.setChatPermission(ctx.user.id, GROUP, "blocked");
     await sleep(110);
     expect(ctx.calls).toHaveLength(1);
+  });
+
+  it("aplica chat_kind combinado com chat_scope e mentions_only", async () => {
+    const ctx = await setup({ OUTBOUND_WEBHOOK_DEBOUNCE_MS: "15" });
+    await configureWebhook(ctx, { chatKind: "contacts", chatScope: "allowed" });
+    await ctx.store.upsertChat(ctx.user.id, { jid: GROUP, name: "Grupo", isGroup: true });
+    await ctx.store.upsertChat(ctx.user.id, { jid: BOB, name: "Bob", isGroup: false });
+
+    // contacts + allowed: só contato individual.
+    await ctx.store.ingestWebhookEvent(ctx.user.id, liveEvent("kind-g1", GROUP, { sender: BOB }));
+    await sleep(60);
+    expect(ctx.calls).toHaveLength(0);
+    await ctx.store.ingestWebhookEvent(ctx.user.id, liveEvent("kind-c1", BOB, { sender: BOB }));
+    await waitFor(() => ctx.calls.length === 1);
+    expect(JSON.parse(ctx.calls[0]!.body)).toMatchObject({ chat_id: BOB, is_group: false });
+
+    // groups + reply: só grupo com envio liberado.
+    await ctx.dispatcher.saveWebhook(ctx.user.id, {
+      url: URL_HOOK,
+      chatScope: "reply",
+      chatKind: "groups",
+      mentionsOnly: false,
+    });
+    await ctx.store.setChatPermission(ctx.user.id, GROUP, "reply");
+    await ctx.store.setChatPermission(ctx.user.id, BOB, "reply");
+    await ctx.store.ingestWebhookEvent(ctx.user.id, liveEvent("kind-c2", BOB, { sender: BOB }));
+    await sleep(60);
+    expect(ctx.calls).toHaveLength(1);
+    await ctx.store.ingestWebhookEvent(ctx.user.id, liveEvent("kind-g2", GROUP, { sender: BOB }));
+    await waitFor(() => ctx.calls.length === 2);
+    expect(JSON.parse(ctx.calls[1]!.body)).toMatchObject({ chat_id: GROUP, is_group: true });
+
+    // groups + mentions_only: @todos não conta; menção direta envia.
+    await ctx.dispatcher.saveWebhook(ctx.user.id, {
+      url: URL_HOOK,
+      chatScope: "reply",
+      chatKind: "groups",
+      mentionsOnly: true,
+    });
+    await ctx.store.ingestWebhookEvent(ctx.user.id, liveEvent("kind-g3", GROUP, { sender: BOB, text: "@todos" }));
+    await sleep(60);
+    expect(ctx.calls).toHaveLength(2);
+    await ctx.store.ingestWebhookEvent(ctx.user.id, liveEvent("kind-g4", GROUP, {
+      sender: BOB,
+      mention: [OWNER_JID],
+      text: "chamando",
+    }));
+    await waitFor(() => ctx.calls.length === 3);
+    expect(JSON.parse(ctx.calls[2]!.body)).toMatchObject({ chat_id: GROUP, mentions_me: true });
+  });
+
+  it("descarta lote fora do filtro novo se o chat_kind mudar durante o debounce", async () => {
+    const ctx = await setup({ OUTBOUND_WEBHOOK_DEBOUNCE_MS: "60" });
+    await configureWebhook(ctx, { chatKind: "all" });
+    await ctx.store.upsertChat(ctx.user.id, { jid: GROUP, name: "Grupo", isGroup: true });
+    await ctx.store.ingestWebhookEvent(ctx.user.id, liveEvent("switch-debounce", GROUP, { sender: BOB }));
+    await ctx.dispatcher.saveWebhook(ctx.user.id, {
+      url: URL_HOOK,
+      chatScope: "allowed",
+      chatKind: "contacts",
+      mentionsOnly: false,
+    });
+    await sleep(120);
+    expect(ctx.calls).toHaveLength(0);
+    const deliveries = await ctx.db.query<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM outbound_webhook_deliveries WHERE user_id = $1",
+      [ctx.user.id],
+    );
+    expect(Number(deliveries.rows[0]!.n)).toBe(0);
+  });
+
+  it("não faz nova tentativa e registra a falha já ocorrida se o chat_kind mudar entre retries", async () => {
+    const ctx = await setup({
+      OUTBOUND_WEBHOOK_DEBOUNCE_MS: "5",
+      OUTBOUND_WEBHOOK_MAX_ATTEMPTS: "4",
+      OUTBOUND_WEBHOOK_RETRY_BASE_MS: "80",
+    });
+    await configureWebhook(ctx, { chatKind: "all" });
+    await ctx.store.upsertChat(ctx.user.id, { jid: GROUP, name: "Grupo", isGroup: true });
+    ctx.setResponder(() => ({ status: 500 }));
+    await ctx.store.ingestWebhookEvent(ctx.user.id, liveEvent("switch-retry", GROUP, { sender: BOB }));
+    await waitFor(() => ctx.calls.length === 1);
+    await ctx.dispatcher.saveWebhook(ctx.user.id, {
+      url: URL_HOOK,
+      chatScope: "allowed",
+      chatKind: "contacts",
+      mentionsOnly: false,
+    });
+    await waitFor(async () => {
+      const rows = await ctx.db.query<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM outbound_webhook_deliveries WHERE user_id = $1",
+        [ctx.user.id],
+      );
+      return Number(rows.rows[0]!.n) === 1;
+    });
+    await sleep(120);
+    expect(ctx.calls).toHaveLength(1);
+    const delivery = await ctx.db.query<{ ok: boolean; http_status: number; attempt_count: number }>(
+      "SELECT ok, http_status, attempt_count FROM outbound_webhook_deliveries WHERE user_id = $1",
+      [ctx.user.id],
+    );
+    expect(delivery.rows[0]).toMatchObject({ ok: false, http_status: 500, attempt_count: 1 });
+    const panel = await ctx.dispatcher.getPanelData(ctx.user.id);
+    expect(panel).toMatchObject({ consecutiveFailures: 1, lastHttpStatus: 500, lastError: "O receptor respondeu HTTP 500." });
   });
 
   it("não dispara para HistorySync, fromMe, broadcast/status, duplicada, edição, revogação ou voto", async () => {

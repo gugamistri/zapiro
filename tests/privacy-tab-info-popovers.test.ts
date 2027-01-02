@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { AppConfig } from "../src/config.js";
+import type { OutboundWebhookPanelData } from "../src/outbound-webhook.js";
 import { panelPage } from "../src/web.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -13,8 +14,18 @@ const EXPECTED_IDS = [
   "outbound-webhook-intro-tooltip",
   "outbound-webhook-url-tooltip",
   "outbound-webhook-mentions-tooltip",
+  "outbound-webhook-chat-kind-tooltip",
   "outbound-webhook-signing-tooltip",
   "privacy-media-tooltip",
+] as const;
+
+const ACTION_TOOLTIP_IDS = [
+  "outbound-webhook-save-tooltip",
+  "outbound-webhook-enabled-tooltip",
+  "outbound-webhook-reactivate-tooltip",
+  "outbound-webhook-test-tooltip",
+  "outbound-webhook-rotate-tooltip",
+  "outbound-webhook-delete-tooltip",
 ] as const;
 
 function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -49,7 +60,10 @@ function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   };
 }
 
-function renderPrivacyHtml(overrides: Partial<AppConfig> = {}): string {
+function renderPrivacyHtml(
+  overrides: Partial<AppConfig> = {},
+  outboundWebhook?: OutboundWebhookPanelData,
+): string {
   return panelPage({
     config: testConfig(overrides),
     email: "privacidade@example.com",
@@ -70,6 +84,7 @@ function renderPrivacyHtml(overrides: Partial<AppConfig> = {}): string {
     },
     agents: [],
     activeTab: "privacidade",
+    outboundWebhook,
   });
 }
 
@@ -116,8 +131,55 @@ describe("aba Privacidade com popovers reutilizados", () => {
       expect(label.trim().length).toBeGreaterThan(0);
     }
     expect(html.match(/data-sync-history-tooltip-trigger/g) ?? []).toHaveLength(EXPECTED_IDS.length);
-    expect(html.match(/data-sync-history-tooltip-panel/g) ?? []).toHaveLength(EXPECTED_IDS.length);
+    expect(html.match(/data-sync-history-tooltip-panel/g) ?? []).toHaveLength(EXPECTED_IDS.length + 1);
     expect(html.match(/class="sync-history-info"/g) ?? []).toHaveLength(EXPECTED_IDS.length);
+  });
+
+  it("usa IDs únicos nos tooltips de ação, sem gatilho de informação nem aria-expanded", () => {
+    const html = renderPrivacyHtml({}, {
+      configured: true,
+      url: "https://hooks.example.test/outbound",
+      enabled: false,
+      chatScope: "allowed",
+      chatKind: "all",
+      mentionsOnly: false,
+      maskedSecret: "whsec_…1234",
+      consecutiveFailures: 10,
+      disabledReason: "consecutive_failures",
+      disabledAt: "2027-01-01T12:00:00.000Z",
+      lastDeliveryAt: "2027-01-01T12:00:00.000Z",
+      lastDeliveryOk: false,
+      lastHttpStatus: 500,
+      lastError: "O receptor respondeu HTTP 500.",
+    });
+    for (const id of ACTION_TOOLTIP_IDS) {
+      expect(html.match(new RegExp(`id="${id}"`, "g")) ?? [], `id duplicado: ${id}`).toHaveLength(1);
+      const panel = extractPanel(html, id);
+      expect(panel).toContain('role="tooltip"');
+      expect(panel).toContain("data-sync-history-tooltip-panel");
+      expect(panel).toMatch(/\bhidden\b/);
+      expect(panel.replace(/<[^>]+>/g, "").trim().length).toBeGreaterThan(0);
+
+      const buttonMatch = new RegExp(`<button[^>]*aria-describedby="${id}"[^>]*>([\\s\\S]*?)<\\/button>`).exec(html);
+      expect(buttonMatch, `gatilho de ${id} não encontrado`).not.toBeNull();
+      const trigger = buttonMatch![0];
+      const inner = buttonMatch![1]!;
+      expect(trigger).toContain('type="submit"');
+      expect(trigger).toContain("data-sync-history-tooltip-action-trigger");
+      expect(trigger).not.toContain("data-sync-history-tooltip-trigger");
+      expect(trigger).not.toContain("aria-expanded");
+      expect(trigger).not.toMatch(/\stitle=/);
+      expect(/aria-label="([^"]+)"/.exec(trigger)?.[1]?.trim().length ?? 0).toBeGreaterThan(0);
+      expect(inner).toContain("<svg");
+      expect(inner).toContain('aria-hidden="true"');
+      expect(inner.replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<[^>]+>/g, "").trim()).toBe("");
+    }
+    expect(html.match(/data-sync-history-tooltip-trigger/g) ?? []).toHaveLength(EXPECTED_IDS.length);
+    expect(html.match(/data-sync-history-tooltip-action-trigger/g) ?? []).toHaveLength(ACTION_TOOLTIP_IDS.length);
+    expect(html).toContain('aria-label="Reativar webhook"');
+    expect(html).toContain('aria-label="Ativar webhook"');
+    const deleteButton = /<button[^>]*aria-describedby="outbound-webhook-delete-tooltip"[^>]*>/.exec(html)?.[0] ?? "";
+    expect(deleteButton).toContain("btn-danger");
   });
 
   it("mostra resumos curtos fora dos painéis e detalhes longos apenas dentro deles", () => {
@@ -137,8 +199,14 @@ describe("aba Privacidade com popovers reutilizados", () => {
       },
       {
         id: "outbound-webhook-intro-tooltip",
-        summary: "Avisa sua URL, sem enviar o conteúdo.",
-        details: ["não leva texto, mídia, legenda nem telefone do remetente", "chat_id", "get_messages", "60 segundos"],
+        summary: "Avisa sua URL em contato ou grupo liberado, sem enviar o conteúdo.",
+        details: [
+          "conversa liberada, isto é, contato individual ou grupo",
+          "não leva texto, mídia, legenda nem telefone do remetente",
+          "chat_id",
+          "get_messages",
+          "60 segundos",
+        ],
         hiddenFromVisible: ["não leva texto, mídia, legenda nem telefone do remetente"],
       },
       {
@@ -152,6 +220,17 @@ describe("aba Privacidade com popovers reutilizados", () => {
         summary: "Menções gerais não contam.",
         details: ["Menção direta é típica de grupos", "@todos", "@all"],
         hiddenFromVisible: ["Menção direta é típica de grupos"],
+      },
+      {
+        id: "outbound-webhook-chat-kind-tooltip",
+        summary: "O padrão avisa contatos e grupos.",
+        details: [
+          "Contatos e grupos mantém o comportamento atual.",
+          "Só contatos ignora grupos.",
+          "Só grupos ignora conversas individuais.",
+          "combina com o filtro de conversas liberadas",
+        ],
+        hiddenFromVisible: ["Só contatos ignora grupos."],
       },
       {
         id: "outbound-webhook-signing-tooltip",
@@ -198,9 +277,14 @@ describe("aba Privacidade com popovers reutilizados", () => {
       "Conversas e grupos novos começam em só leitura; o envio fica bloqueado até você liberar por conversa.",
       "Só em memória, criptografado e com expiração automática.",
       "Quanto maior o prazo, mais conteúdo de mensagens fica retido na memória temporária até expirar.",
-      "Conversas liberadas — inclui “Só leitura” e “Ler e enviar”.",
-      "Somente “Ler e enviar” — avisa apenas conversas com envio liberado.",
+      "Conversas liberadas — contatos individuais e grupos, em “Só leitura” ou “Ler e enviar”.",
+      "Somente “Ler e enviar” — contatos individuais e grupos com envio liberado.",
       "Somente quando eu for mencionado diretamente",
+      "Tipo de conversa",
+      "Contatos e grupos",
+      "Só contatos",
+      "Só grupos",
+      "O padrão avisa contatos e grupos.",
     ]) {
       expect(visibleText).toContain(text);
     }
@@ -297,11 +381,22 @@ describe("aba Privacidade com popovers reutilizados", () => {
     expect(mobileBlock).toContain("left: 12px");
     expect(mobileBlock).toContain("right: 12px");
 
+    const iconButtonBlock = /\.btn\.outbound-webhook-icon-btn\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(iconButtonBlock).toContain("width: 36px");
+    expect(iconButtonBlock).toContain("height: 36px");
+    const iconButtonMobile = /@media \(max-width: 760px\) \{\s*\.btn\.outbound-webhook-icon-btn\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(iconButtonMobile).toContain("width: 40px");
+    expect(iconButtonMobile).toContain("height: 40px");
+    expect(css).toMatch(/\.btn\.outbound-webhook-icon-btn:focus-visible\s*\{[^}]*outline:\s*2px solid/);
+
     const js = readFileSync(join(ROOT, "public/app.js"), "utf8");
     expect(js).toContain("data-sync-history-tooltip");
+    expect(js).toContain("data-sync-history-tooltip-action-trigger");
     expect(js).toContain('pointerType === "touch"');
     expect(js).toContain("aria-expanded");
     expect(js).toContain("Escape");
     expect(js).toContain("CLOSE_DELAY_MS");
+    expect(js).toContain("LONG_PRESS_MS");
+    expect(js).toContain("zapiro:close-tooltips");
   });
 });

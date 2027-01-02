@@ -59,7 +59,8 @@ export interface MigrateOptions {
  * - troca `send_log.chat_jid` por `jid_hash`;
  * - adiciona `users.retention_hours` (1, 6, 24, 72, 120 ou 168; padrão 24);
  * - adiciona `chats.sync_anchor_enc` (referência técnica cifrada para pedir histórico; nunca conteúdo);
- * - adiciona `pending_sync_anchors` para âncoras que chegaram antes de a conversa existir.
+ * - adiciona `pending_sync_anchors` para âncoras que chegaram antes de a conversa existir;
+ * - adiciona `outbound_webhooks.chat_kind` (padrão `all`) e sua constraint de forma aditiva.
  */
 export async function migrate(db: Db, options: MigrateOptions = {}): Promise<void> {
   await db.exec(schemaSql());
@@ -190,6 +191,7 @@ export async function migrate(db: Db, options: MigrateOptions = {}): Promise<voi
     secret_enc TEXT NOT NULL,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     chat_scope TEXT NOT NULL DEFAULT 'allowed',
+    chat_kind TEXT NOT NULL DEFAULT 'all',
     mentions_only BOOLEAN NOT NULL DEFAULT FALSE,
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     disabled_reason TEXT,
@@ -201,6 +203,7 @@ export async function migrate(db: Db, options: MigrateOptions = {}): Promise<voi
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT outbound_webhooks_chat_scope_chk CHECK (chat_scope IN ('allowed', 'reply')),
+    CONSTRAINT outbound_webhooks_chat_kind_chk CHECK (chat_kind IN ('all', 'contacts', 'groups')),
     CONSTRAINT outbound_webhooks_disabled_reason_chk CHECK (
       disabled_reason IS NULL OR disabled_reason IN ('consecutive_failures')
     )
@@ -219,6 +222,21 @@ export async function migrate(db: Db, options: MigrateOptions = {}): Promise<voi
   await db.exec(
     "CREATE INDEX IF NOT EXISTS outbound_webhook_deliveries_user_created_idx ON outbound_webhook_deliveries (user_id, created_at DESC)",
   );
+  // Tipo de conversa do webhook: aditivo e idempotente. Webhooks existentes
+  // recebem 'all' e continuam avisando contatos individuais e grupos.
+  await db.exec(
+    "ALTER TABLE outbound_webhooks ADD COLUMN IF NOT EXISTS chat_kind TEXT NOT NULL DEFAULT 'all'",
+  );
+  const chatKindConstraint = await db.query<{ n: string | number }>(
+    `SELECT COUNT(*) AS n FROM information_schema.table_constraints
+     WHERE table_schema = current_schema() AND table_name = 'outbound_webhooks'
+       AND constraint_name = 'outbound_webhooks_chat_kind_chk'`,
+  );
+  if (Number(chatKindConstraint.rows[0]?.n ?? 0) === 0) {
+    await db.exec(
+      "ALTER TABLE outbound_webhooks ADD CONSTRAINT outbound_webhooks_chat_kind_chk CHECK (chat_kind IN ('all', 'contacts', 'groups'))",
+    );
+  }
 
   // Coluna antiga de retenção em dias não é mais usada.
   if (await hasColumn(db, "users", "retention_days")) {

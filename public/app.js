@@ -325,6 +325,7 @@
   }
 
   function openModal(form) {
+    document.dispatchEvent(new window.Event("zapiro:close-tooltips"));
     pendingForm = form;
     lastFocused = form.querySelector("button[type=submit]") || form;
     modalTitle.textContent = form.getAttribute("data-confirm-title") || "Confirmar ação";
@@ -1227,8 +1228,11 @@
 (() => {
   const ROOT_SELECTOR = "[data-sync-history-tooltip]";
   const TRIGGER_SELECTOR = "[data-sync-history-tooltip-trigger]";
+  const ACTION_TRIGGER_SELECTOR = "[data-sync-history-tooltip-action-trigger]";
+  const ANY_TRIGGER_SELECTOR = `${TRIGGER_SELECTOR}, ${ACTION_TRIGGER_SELECTOR}`;
   const PANEL_SELECTOR = "[data-sync-history-tooltip-panel]";
   const CLOSE_DELAY_MS = 180;
+  const LONG_PRESS_MS = 500;
 
   const states = new WeakMap();
   let activeRoot = null;
@@ -1254,12 +1258,20 @@
     if (node && node.parentElement instanceof Element) return node.parentElement.closest(ROOT_SELECTOR);
     return null;
   };
-  const triggerFor = (root) => root.querySelector(TRIGGER_SELECTOR);
+  const triggerFor = (root) => root.querySelector(ANY_TRIGGER_SELECTOR);
   const panelFor = (root) => root.querySelector(PANEL_SELECTOR);
+  const isInfoTrigger = (trigger) => Boolean(trigger && trigger.matches(TRIGGER_SELECTOR));
   const stateFor = (root) => {
     let state = states.get(root);
     if (!state) {
-      state = { pinned: false, hovered: false, focused: false, closeTimer: null };
+      state = {
+        pinned: false,
+        hovered: false,
+        focused: false,
+        closeTimer: null,
+        longPressTimer: null,
+        suppressClick: false,
+      };
       states.set(root, state);
     }
     return state;
@@ -1268,6 +1280,12 @@
     if (state.closeTimer) {
       window.clearTimeout(state.closeTimer);
       state.closeTimer = null;
+    }
+  };
+  const clearLongPressTimer = (state) => {
+    if (state.longPressTimer) {
+      window.clearTimeout(state.longPressTimer);
+      state.longPressTimer = null;
     }
   };
   const isOpen = (root) => {
@@ -1303,13 +1321,14 @@
     const panel = panelFor(root);
     if (!trigger || !panel) return;
     panel.hidden = !open;
-    trigger.setAttribute("aria-expanded", open ? "true" : "false");
+    if (isInfoTrigger(trigger)) trigger.setAttribute("aria-expanded", open ? "true" : "false");
     if (open) placeTooltip(trigger, panel);
   };
   const closeTooltip = (root, restoreFocus) => {
     if (!root) return;
     const state = stateFor(root);
     clearCloseTimer(state);
+    clearLongPressTimer(state);
     state.pinned = false;
     state.hovered = false;
     state.focused = false;
@@ -1336,8 +1355,50 @@
     }, CLOSE_DELAY_MS);
   };
 
+  const actionTriggerFromNode = (node) => {
+    if (!isElement(node)) return null;
+    return node.closest(ACTION_TRIGGER_SELECTOR);
+  };
+  const endActionPress = (event) => {
+    const trigger = actionTriggerFromNode(event.target);
+    if (!trigger) return;
+    const root = rootFromNode(trigger);
+    if (!root) return;
+    clearLongPressTimer(stateFor(root));
+  };
+
   document.addEventListener("pointerdown", (event) => {
     lastPointerType = event.pointerType || "mouse";
+    const trigger = actionTriggerFromNode(event.target);
+    if (!trigger) return;
+    const root = rootFromNode(trigger);
+    if (!root) return;
+    const state = stateFor(root);
+    state.suppressClick = false;
+    if (event.pointerType !== "touch") return;
+    // Toque normal mostra o tooltip na hora, sem impedir nem atrasar a ação.
+    clearCloseTimer(state);
+    openTooltip(root);
+    clearLongPressTimer(state);
+    state.longPressTimer = window.setTimeout(() => {
+      state.longPressTimer = null;
+      state.suppressClick = true;
+    }, LONG_PRESS_MS);
+  }, true);
+  document.addEventListener("pointerup", endActionPress, true);
+  document.addEventListener("pointercancel", endActionPress, true);
+
+  // Toque longo cancela o clique seguinte (não salva, não testa, não abre confirmação).
+  document.addEventListener("click", (event) => {
+    const trigger = actionTriggerFromNode(event.target);
+    if (!trigger) return;
+    const root = rootFromNode(trigger);
+    if (!root) return;
+    const state = stateFor(root);
+    if (!state.suppressClick) return;
+    state.suppressClick = false;
+    event.preventDefault();
+    event.stopPropagation();
   }, true);
 
   const handlePointerOver = (event) => {
@@ -1374,7 +1435,7 @@
   document.addEventListener("focusin", (event) => {
     const target = event.target;
     if (!isElement(target)) return;
-    const trigger = target.closest(TRIGGER_SELECTOR);
+    const trigger = target.closest(ANY_TRIGGER_SELECTOR);
     if (!trigger) return;
     if (lastPointerType === "touch" || isCoarsePointer()) return;
     if (!isFocusVisible(trigger)) return;
@@ -1438,6 +1499,10 @@
     }
     event.preventDefault();
     closeTooltip(root, true);
+  });
+
+  document.addEventListener("zapiro:close-tooltips", () => {
+    if (activeRoot) closeTooltip(activeRoot, false);
   });
 
   const reposition = () => {
