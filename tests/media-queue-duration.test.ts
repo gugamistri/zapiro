@@ -180,6 +180,11 @@ describe("get_media com áudio longo", () => {
     wuz.audioBytes = tone;
   });
 
+  afterEach(async () => {
+    // db só existe se o beforeEach chegou a criar o banco.
+    await db?.close().catch(() => undefined);
+  });
+
   afterAll(() => undefined);
 
   async function setup(transcriber: Transcriber, seconds: number | undefined) {

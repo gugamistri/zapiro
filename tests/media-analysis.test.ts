@@ -1225,7 +1225,9 @@ describe("privacidade e landing para transcrição local", () => {
     expect(landing).not.toMatch(/Deepgram|Whisper/i);
     const privacy = privacyPage(localConfig);
     expect(privacy).toContain("Whisper local (ativo neste servidor)");
-    expect(privacy).toContain("29 de dezembro de 2026");
+    // A data de atualização é fixa no código da página e muda quando a política muda;
+    // o teste só garante que ela aparece no formato por extenso em PT-BR.
+    expect(privacy).toMatch(/Última atualização: \d{1,2} de [a-zç]+ de \d{4}/);
     expect(privacy).toContain("Mídia sob demanda:");
     expect(privacy).not.toMatch(/\bRAM\b/);
     const security = securityPage(localConfig);

@@ -155,15 +155,18 @@ describe("imagem og:image do Zapiro", () => {
 });
 
 let server: Server | null = null;
+const openDbs: Db[] = [];
 
 afterEach(async () => {
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = null;
+  while (openDbs.length) await openDbs.pop()!.close();
 });
 
 describe("entrega pública da og:image e das páginas", () => {
   async function start() {
     const db: Db = await createPgliteDb();
+    openDbs.push(db);
     await migrate(db);
     const wuz = new FakeWuzapi();
     const store = new Store(db, config, wuz, createTranscriber(config));

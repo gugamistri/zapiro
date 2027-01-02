@@ -170,7 +170,22 @@ npm test
 npm run build
 ```
 
-The tests use in-memory PostgreSQL (PGlite), a fake WuzAPI server, and mocked Clerk sessions. They do not need real credentials.
+`npm test` runs the full suite. Run it once, outside interactive coding/review sessions, before opening a pull request.
+
+During development and review, run only the tests affected by the change:
+
+```bash
+# Tests whose import graph depends on files changed since origin/main (committed or not).
+npm run test:changed
+# Compare against another ref:
+npm run test:changed -- --changed origin/some-branch
+# One or more specific files:
+npm run test:file -- tests/history-sync.test.ts
+```
+
+`test:changed` follows imports, so changes to files read from disk instead of imported (for example `src/schema.sql`, loaded with `fs`) may not select the tests that use them. In that case, run the related files with `test:file` or the full suite.
+
+The tests use in-memory PostgreSQL (PGlite, reused within each test file and reset between tests), a fake WuzAPI server, and mocked Clerk sessions. They do not need real credentials.
 
 ## Security
 

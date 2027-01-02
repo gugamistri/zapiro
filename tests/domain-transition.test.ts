@@ -11,14 +11,17 @@ import { FakeWuzapi } from "./fake-wuzapi.js";
 import { createPgliteDb } from "./pglite-db.js";
 
 let server: Server | null = null;
+const openDbs: Db[] = [];
 
 afterEach(async () => {
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = null;
+  while (openDbs.length) await openDbs.pop()!.close();
 });
 
 async function start(legacy: string | undefined) {
   const db: Db = await createPgliteDb();
+    openDbs.push(db);
   await migrate(db);
   const config = loadConfig({
     NODE_ENV: "test",
