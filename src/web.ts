@@ -1096,7 +1096,7 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
     <div class="panel-card-head">
       <div>
         <h2 id="outbound-webhook-title">Webhook de saída</h2>
-        <p>Avisa uma URL HTTPS pública quando chega mensagem nova ao vivo em conversa liberada. O aviso não leva texto, mídia, legenda nem telefone do remetente: o receptor recebe o <code>chat_id</code> e chama <code>get_messages</code> para ler a conversa.</p>
+        <p>Avisa uma URL HTTPS pública quando chega mensagem nova ao vivo em conversa liberada. O aviso não leva texto, mídia, legenda nem telefone do remetente: o receptor recebe o <code>chat_id</code> e chama <code>get_messages</code> para ler a conversa. As mensagens são agrupadas em janela fixa de 60 segundos por conversa, contada da primeira mensagem do lote; mensagens seguintes não reiniciam nem estendem o prazo.</p>
       </div>
       ${statusBadge}
     </div>

@@ -229,7 +229,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
   }
 
   private debounceMs(): number {
-    return positiveNumber(this.config.outboundWebhookDebounceMs, 15_000);
+    return positiveNumber(this.config.outboundWebhookDebounceMs, 60_000);
   }
 
   private maxAttempts(): number {
@@ -339,15 +339,12 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       : nowMs;
     const existing = this.debounceStates.get(key);
     if (existing) {
-      clearTimeout(existing.timer);
+      // Janela fixa: o prazo continua ancorado na primeira mensagem do lote.
       existing.count += 1;
       existing.firstMessageMs = Math.min(existing.firstMessageMs, sentMs);
       existing.lastMessageMs = Math.max(existing.lastMessageMs, sentMs);
       existing.mentionsMe = existing.mentionsMe || message.mentionsMe;
       existing.isGroup = message.isGroup;
-      const remainingWindow = existing.firstArrivalMs + this.maxBatchWindowMs - nowMs;
-      const delay = Math.max(0, Math.min(this.debounceMs(), remainingWindow));
-      existing.timer = setTimeout(() => this.flushKey(key), delay);
       return;
     }
     const state: DebounceState = {

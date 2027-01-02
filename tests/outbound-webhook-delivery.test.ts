@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { decryptText, encryptText, sha256Hex } from "../src/crypto.js";
@@ -143,6 +143,97 @@ async function configureWebhook(ctx: Ctx, input: Partial<{ chatScope: "allowed" 
 }
 
 describe("entrega do webhook de saída", () => {
+  it("usa janela fixa padrão de 60 s contada da primeira mensagem, sem reiniciar nem estender", async () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date("2027-01-01T12:00:00.000Z");
+      vi.setSystemTime(start);
+      const config = loadConfig({
+        NODE_ENV: "test",
+        MESSAGE_ENCRYPTION_KEY: KEY.toString("hex"),
+        TRANSCRIBE_PROVIDER: "none",
+      });
+      expect(config.outboundWebhookDebounceMs).toBe(60_000);
+
+      const calls: OutboundWebhookHttpRequest[] = [];
+      const userId = "user-fixed-window";
+      const webhookRow = {
+        user_id: userId,
+        url: URL_HOOK,
+        secret_enc: encryptText(config.messageEncryptionKey, "whsec_janelafixa"),
+        enabled: true,
+        chat_scope: "allowed",
+        mentions_only: false,
+        consecutive_failures: 0,
+        disabled_reason: null,
+        disabled_at: null,
+        last_delivery_at: null,
+        last_delivery_ok: null,
+        last_http_status: null,
+        last_error: null,
+        created_at: start,
+        updated_at: start,
+      };
+      const store = {
+        config,
+        jidHash: (jid: string) => jid,
+        db: {
+          query: async (sql: string) => {
+            if (sql.includes("SELECT * FROM outbound_webhooks")) return { rows: [webhookRow], rowCount: 1 };
+            return { rows: [], rowCount: 0 };
+          },
+        },
+        setOutboundWebhookSink: () => undefined,
+        getUser: async () => ({ id: userId, email: "fixed-window@example.com" }),
+        getReadableChatForOutbound: async () => ({
+          user_id: userId,
+          jid: GROUP,
+          name: "Grupo",
+          is_group: true,
+          permission: "allowed",
+          last_message_at: null,
+        }),
+      } as unknown as Store;
+      const dispatcher = new OutboundWebhookDispatcher(store, {
+        resolver: async () => ["93.184.216.34"],
+        transport: async (req) => {
+          calls.push(req);
+          return { status: 200 };
+        },
+      });
+      openDispatchers.push(dispatcher);
+
+      await dispatcher.handleLiveMessage(userId, {
+        chatJid: GROUP,
+        isGroup: true,
+        sentAt: start,
+        mentionsMe: false,
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      // Mensagem seguinte entra no mesmo lote, mas não reinicia nem estende o prazo.
+      await dispatcher.handleLiveMessage(userId, {
+        chatJid: GROUP,
+        isGroup: true,
+        sentAt: new Date(start.getTime() + 30_000),
+        mentionsMe: true,
+      });
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(calls).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      await dispatcher.waitForIdle(userId);
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(calls[0]!.body)).toMatchObject({
+        chat_id: GROUP,
+        message_count: 2,
+        first_message_at: start.toISOString(),
+        last_message_at: new Date(start.getTime() + 30_000).toISOString(),
+        mentions_me: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("envia message.received assinado após debounce, com payload mínimo e sem conteúdo/remetente", async () => {
     const ctx = await setup();
     const secret = await configureWebhook(ctx);

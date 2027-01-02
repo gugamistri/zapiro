@@ -49,8 +49,8 @@ Fluxo recomendado: Cursor/Claude → receptor HTTPS (n8n/Zapier/Cloudflare Worke
 - `account_ref` é um identificador opaco, sem e-mail ou telefone.
 - O receptor precisa ser uma URL `https://` pública. Endereços locais, privados ou reservados (incluindo loopback, link-local, multicast, IPv4-mapped e IPv6 com zona) são recusados ao salvar e revalidados a cada envio; o DNS é resolvido de novo a cada tentativa (proteção contra DNS rebinding) e redirecionamentos não são seguidos (3xx conta como falha).
 - Filtros: `chat_scope=allowed` (conversas liberadas, padrão) ou `reply` (somente “Ler e enviar”), e `mentions_only` (menção direta; `@all`/`@todos`/`@everyone` não conta e em conversa individual quase nunca dispara).
-- Debounce de 15 s por conversa (faixa documentada de 10–30 s), janela máxima de 60 s por lote, retentativas com backoff 1 s, 2 s e 4 s, auto-desativação após 10 falhas consecutivas de `message.received` e limites de 30 envios/minuto e 300/hora por usuário. O teste (`webhook.test`) não soma falha consecutiva nem desativa o webhook.
-- Mensagens `fromMe`, edições, revogações, votos de enquete, HistorySync, backfill sob demanda, broadcast/status, newsletter e conversas bloqueadas não disparam eventos. A fila fica em memória temporária do processo: reiniciar perde lotes ainda em debounce.
+- Janela fixa de 60 s por conversa (`OUTBOUND_WEBHOOK_DEBOUNCE_MS`, padrão 60 s; testes podem usar valores menores): o aviso é enviado 60 s após a primeira mensagem do lote e inclui todas as mensagens recebidas nessa janela; mensagens seguintes não reiniciam nem estendem o prazo. Retentativas com backoff 1 s, 2 s e 4 s, auto-desativação após 10 falhas consecutivas de `message.received` e limites de 30 envios/minuto e 300/hora por usuário. O teste (`webhook.test`) não soma falha consecutiva nem desativa o webhook.
+- Mensagens `fromMe`, edições, revogações, votos de enquete, HistorySync, backfill sob demanda, broadcast/status, newsletter e conversas bloqueadas não disparam eventos. A fila fica em memória temporária do processo: reiniciar perde lotes ainda na janela fixa de 60 s.
 
 ### Headers e payload
 

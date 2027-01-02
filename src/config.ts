@@ -44,7 +44,7 @@ export interface AppConfig {
   maxRecipientsPerContent: number;
   controllerName: string;
   privacyContactEmail: string;
-  /** Debounce por conversa do webhook de saída, em ms. Padrão 15000 (faixa documentada 10–30 s). */
+  /** Janela fixa por conversa do webhook de saída, em ms, contada da primeira mensagem do lote. Padrão 60000. */
   outboundWebhookDebounceMs?: number;
   /** Total de tentativas por entrega do webhook de saída. Padrão 4. */
   outboundWebhookMaxAttempts?: number;
@@ -134,7 +134,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxRecipientsPerContent: 5,
     controllerName: env.CONTROLLER_NAME?.trim() || "Zapiro (self-hosted)",
     privacyContactEmail: env.PRIVACY_CONTACT_EMAIL?.trim() || "privacy@example.com",
-    outboundWebhookDebounceMs: parsePositiveInt(env.OUTBOUND_WEBHOOK_DEBOUNCE_MS, 15_000),
+    outboundWebhookDebounceMs: parsePositiveInt(env.OUTBOUND_WEBHOOK_DEBOUNCE_MS, 60_000),
     outboundWebhookMaxAttempts: parsePositiveInt(env.OUTBOUND_WEBHOOK_MAX_ATTEMPTS, 4),
     outboundWebhookRetryBaseMs: parsePositiveInt(env.OUTBOUND_WEBHOOK_RETRY_BASE_MS, 1_000, 0),
     outboundWebhookDisableAfter: parsePositiveInt(env.OUTBOUND_WEBHOOK_DISABLE_AFTER, 10),
