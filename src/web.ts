@@ -1543,6 +1543,10 @@ function renderOutboundWebhookSection(
   const rawChatKind = data.draftChatKind ?? data.chatKind ?? "all";
   const chatKind = rawChatKind === "contacts" || rawChatKind === "groups" ? rawChatKind : "all";
   const mentionsOnly = data.draftMentionsOnly ?? data.mentionsOnly;
+  const selectedTagIds = new Set(data.draftTagIds ?? data.tagIds ?? []);
+  const includeTagNames = data.draftIncludeTagNames ?? data.includeTagNames ?? false;
+  const allowAssistantTagChanges = data.draftAllowAssistantTagChanges ?? data.allowAssistantTagChanges ?? false;
+  const tagOptions = data.tagOptions ?? [];
   const autoDisabled = data.disabledReason === "consecutive_failures";
   const statusBadge = !configured
     ? ""
@@ -1716,6 +1720,48 @@ function renderOutboundWebhookSection(
             content: "Contatos e grupos mantém o comportamento atual. Só contatos ignora grupos. Só grupos ignora conversas individuais. A escolha combina com o filtro de conversas liberadas ou só “Ler e enviar” e com menção direta.",
           })}
         </div>
+      </fieldset>
+      <fieldset class="outbound-webhook-filters outbound-webhook-tag-filter">
+        <legend>Filtrar por tags</legend>
+        <input type="hidden" name="tag_filter_submitted" value="1">
+        <div class="privacy-info-row">
+          <p class="small muted">Avisar quando a conversa tiver qualquer uma das tags selecionadas.</p>
+          ${renderInfoTooltip({
+            id: "outbound-webhook-tags-tooltip",
+            label: "Entenda o filtro de tags do webhook",
+            content: "Selecione as tags para receber avisos somente dessas conversas e grupos. Sem seleção, valem apenas os outros filtros.",
+          })}
+        </div>
+        ${tagOptions.length > 0
+          ? `<div class="outbound-webhook-tag-options" role="group" aria-label="Filtrar por tags">${tagOptions.map((tag) => {
+              const checked = selectedTagIds.has(tag.id);
+              const chipClass = tag.colorKey === "custom"
+                ? "tag-chip tag-chip-custom"
+                : `tag-chip tag-chip-${tag.colorKey}`;
+              return `<label class="outbound-webhook-tag-option">
+                <input type="checkbox" name="tag_ids" value="${esc(tag.id)}"${checked ? " checked" : ""}>
+                <span class="${esc(chipClass)}" style="background:${esc(tag.bg)};color:${esc(tag.fg)}">${esc(tag.name)}</span>
+              </label>`;
+            }).join("")}</div>`
+          : `<p class="small muted outbound-webhook-tag-empty">Você ainda não tem tags. Crie uma na aba Contatos ou Grupos para usar o filtro.</p>`}
+      </fieldset>
+      <fieldset class="outbound-webhook-filters outbound-webhook-tag-options-group">
+        <legend>Opções das tags</legend>
+        <input type="hidden" name="tag_options_submitted" value="1">
+        <label class="outbound-webhook-filter">
+          <input type="checkbox" name="include_tag_names" value="1"${includeTagNames ? " checked" : ""}>
+          <span>
+            <strong>Enviar nomes das tags no aviso</strong>
+            <span class="small muted outbound-webhook-option-help">Os nomes das tags serão enviados ao endereço configurado. Não use telefones ou informações sensíveis nos nomes.</span>
+          </span>
+        </label>
+        <label class="outbound-webhook-filter">
+          <input type="checkbox" name="allow_assistant_tag_changes" value="1"${allowAssistantTagChanges ? " checked" : ""}>
+          <span>
+            <strong>Permitir que o assistente altere quais conversas geram avisos</strong>
+            <span class="small muted outbound-webhook-option-help">Libera o assistente a adicionar ou remover tags usadas neste filtro via MCP. Excluir uma tag do filtro continua bloqueado.</span>
+          </span>
+        </label>
       </fieldset>
       <div class="outbound-webhook-actions">
         ${renderActionTooltip({

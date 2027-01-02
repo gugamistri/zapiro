@@ -9,7 +9,12 @@ import {
   type OutboundWebhookDnsResolver,
   type OutboundWebhookTransport,
 } from "./outbound-webhook-url.js";
-import { sanitizeChatName, type LiveMessageForOutboundWebhook, type OutboundWebhookSink, type Store } from "./store.js";
+import { sanitizeChatName, type LiveMessageForOutboundWebhook, type OutboundWebhookSink, type Store, type TagRecord } from "./store.js";
+import {
+  resolveTagColor,
+  TAG_ERROR_WEBHOOK_FILTER_INVALID,
+  TAG_WEBHOOK_FILTER_MAX,
+} from "./tags.js";
 
 export const OUTBOUND_WEBHOOK_EVENT_MESSAGE_RECEIVED = "message.received";
 export const OUTBOUND_WEBHOOK_EVENT_TEST = "webhook.test";
@@ -79,6 +84,14 @@ export interface OutboundWebhookPanelData {
   draftChatScope?: OutboundWebhookChatScope;
   draftChatKind?: OutboundWebhookChatKind;
   draftMentionsOnly?: boolean;
+  /** Filtro do webhook: ids de tags da conta. Opcional para não quebrar literais existentes. */
+  tagIds?: string[];
+  includeTagNames?: boolean;
+  allowAssistantTagChanges?: boolean;
+  tagOptions?: Array<{ id: string; name: string; colorKey: string; colorHex: string | null; bg: string; fg: string }>;
+  draftTagIds?: string[];
+  draftIncludeTagNames?: boolean;
+  draftAllowAssistantTagChanges?: boolean;
 }
 
 export interface OutboundWebhookOptions {
@@ -109,6 +122,9 @@ interface WebhookRow {
   last_error: string | null;
   created_at: Date | string;
   updated_at: Date | string;
+  include_tag_names?: boolean | null;
+  allow_assistant_tag_changes?: boolean | null;
+  tag_ids?: string[] | null;
 }
 
 interface DebounceState {
@@ -165,8 +181,9 @@ export function buildMessageReceivedPayload(input: {
   firstMessageAt: string;
   lastMessageAt: string;
   mentionsMe: boolean;
+  tags?: string[];
 }): Record<string, unknown> {
-  return {
+  const payload: Record<string, unknown> = {
     event: OUTBOUND_WEBHOOK_EVENT_MESSAGE_RECEIVED,
     delivery_id: input.deliveryId,
     account_ref: input.accountRef,
@@ -178,6 +195,8 @@ export function buildMessageReceivedPayload(input: {
     last_message_at: input.lastMessageAt,
     mentions_me: input.mentionsMe,
   };
+  if (input.tags !== undefined) payload.tags = [...input.tags];
+  return payload;
 }
 
 export function buildWebhookTestPayload(input: {
@@ -209,6 +228,66 @@ function isTimeoutError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const name = (error as { name?: unknown }).name;
   return name === "TimeoutError" || name === "AbortError";
+}
+
+const WEBHOOK_LOAD_SQL = `SELECT * FROM outbound_webhooks w
+LEFT JOIN LATERAL (
+  SELECT COALESCE(array_agg(tag_id ORDER BY tag_id), '{}'::TEXT[]) AS tag_ids
+  FROM outbound_webhook_tags
+  WHERE user_id = w.user_id
+) wt ON TRUE
+WHERE w.user_id = $1`;
+
+function webhookTagIds(row: { tag_ids?: unknown }): string[] {
+  const raw = row.tag_ids;
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string" || !item) continue;
+    if (seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+function normalizeWebhookTagIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    const value = item.trim();
+    if (!value) throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    if (seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  if (out.length > TAG_WEBHOOK_FILTER_MAX) {
+    throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+  }
+  return out;
+}
+
+function sortedTagNames(tags: TagRecord[]): string[] {
+  const key = (tag: TagRecord): string =>
+    tag.name_normalized || tag.name.toLocaleLowerCase("pt-BR").normalize("NFC");
+  return [...tags]
+    .sort((a, b) => {
+      const ak = key(a);
+      const bk = key(b);
+      return ak < bk ? -1 : ak > bk ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    })
+    .map((tag) => tag.name);
+}
+
+function sameTagNames(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
 }
 
 export class OutboundWebhookDispatcher implements OutboundWebhookSink {
@@ -329,11 +408,27 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
   }
 
   private async loadWebhook(userId: string): Promise<WebhookRow | null> {
-    const result = await this.store.db.query<WebhookRow>(
-      "SELECT * FROM outbound_webhooks WHERE user_id = $1",
-      [userId],
-    );
+    const result = await this.store.db.query<WebhookRow>(WEBHOOK_LOAD_SQL, [userId]);
     return result.rows[0] ?? null;
+  }
+
+  private async flushAliasesForDelivery(userId: string): Promise<boolean> {
+    if (typeof this.store.flushPendingTagAliases !== "function") return true;
+    try {
+      await this.store.flushPendingTagAliases(userId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async loadConversationTags(userId: string, chatJid: string): Promise<TagRecord[] | null> {
+    if (typeof this.store.getChatTags !== "function") return [];
+    try {
+      return await this.store.getChatTags(userId, chatJid);
+    } catch {
+      return null;
+    }
   }
 
   async handleLiveMessage(userId: string, message: LiveMessageForOutboundWebhook): Promise<void> {
@@ -445,12 +540,27 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     const row = await this.loadWebhook(userId);
     if (!row || !row.enabled) return;
     if (!(await this.store.getUser(userId))) return;
+    const filterTagIds = webhookTagIds(row);
+    const includeTagNames = row.include_tag_names === true;
+    const needsTags = filterTagIds.length > 0 || includeTagNames;
+    const flushed = await this.flushAliasesForDelivery(userId);
+    if (!flushed && needsTags) return;
+    let tags: TagRecord[] | null = null;
+    if (needsTags) {
+      tags = await this.loadConversationTags(userId, state.chatJid);
+      if (!tags) return;
+    }
     const chat = await this.store.getReadableChatForOutbound(userId, state.chatJid);
     if (!chat) return;
     if (row.chat_scope === "reply" && chat.permission !== "reply") return;
     if (row.mentions_only && !state.mentionsMe) return;
     if (!chatKindMatches(row.chat_kind, chat.is_group)) return;
+    if (filterTagIds.length > 0) {
+      const currentTags = tags ?? [];
+      if (!currentTags.some((tag) => filterTagIds.includes(tag.id))) return;
+    }
     const deliveryId = randomId();
+    const tagNames = includeTagNames ? sortedTagNames(tags ?? []) : undefined;
     const payload = buildMessageReceivedPayload({
       deliveryId,
       accountRef: opaqueId(this.config.messageEncryptionKey, "outbound-account", userId),
@@ -461,6 +571,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       firstMessageAt: new Date(state.firstMessageMs).toISOString(),
       lastMessageAt: new Date(state.lastMessageMs).toISOString(),
       mentionsMe: state.mentionsMe,
+      ...(includeTagNames ? { tags: tagNames ?? [] } : {}),
     });
     await this.deliver({
       userId,
@@ -472,6 +583,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       singleAttempt: false,
       chatJid: state.chatJid,
       mentionsMe: state.mentionsMe,
+      ...(includeTagNames ? { tagsPayload: { names: tagNames ?? [] } } : {}),
     });
   }
 
@@ -504,12 +616,18 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     row: WebhookRow;
     chatJid: string;
     mentionsMe: boolean;
+    tags?: TagRecord[] | null;
   }): Promise<boolean> {
     const chat = await this.store.getReadableChatForOutbound(input.userId, input.chatJid);
     if (!chat) return false;
     if (input.row.chat_scope === "reply" && chat.permission !== "reply") return false;
     if (input.row.mentions_only && !input.mentionsMe) return false;
     if (!chatKindMatches(input.row.chat_kind, chat.is_group)) return false;
+    const filterTagIds = webhookTagIds(input.row);
+    if (filterTagIds.length > 0) {
+      const tags = input.tags ?? [];
+      if (!tags.some((tag) => filterTagIds.includes(tag.id))) return false;
+    }
     return true;
   }
 
@@ -557,6 +675,8 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     singleAttempt: boolean;
     chatJid?: string;
     mentionsMe?: boolean;
+    /** Presente quando o corpo enviado tem a chave tags (include_tag_names ativo no flush). */
+    tagsPayload?: { names: string[] };
   }): Promise<DeliveryOutcome> {
     const { userId, deliveryId, event, body, epoch, countFailure, singleAttempt } = input;
     const maxAttempts = singleAttempt ? 1 : this.maxAttempts();
@@ -575,11 +695,27 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     });
     const messageOutOfFilter = async (row: WebhookRow): Promise<boolean> => {
       if (event !== OUTBOUND_WEBHOOK_EVENT_MESSAGE_RECEIVED || input.chatJid === undefined) return false;
+      const filterTagIds = webhookTagIds(row);
+      const includeTagNames = row.include_tag_names === true;
+      const needsTags = filterTagIds.length > 0 || includeTagNames || input.tagsPayload !== undefined;
+      const flushed = await this.flushAliasesForDelivery(userId);
+      if (!flushed && needsTags) return true;
+      let tags: TagRecord[] | null = null;
+      if (needsTags) {
+        tags = await this.loadConversationTags(userId, input.chatJid);
+        if (!tags) return true;
+      }
+      if (input.tagsPayload !== undefined) {
+        if (!includeTagNames) return true;
+        const currentNames = sortedTagNames(tags ?? []);
+        if (!sameTagNames(currentNames, input.tagsPayload.names)) return true;
+      }
       return !(await this.messageStillMatches({
         userId,
         row,
         chatJid: input.chatJid,
         mentionsMe: Boolean(input.mentionsMe),
+        tags,
       }));
     };
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -828,6 +964,25 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
 
   async getPanelData(userId: string): Promise<OutboundWebhookPanelData> {
     const row = await this.loadWebhook(userId);
+    let tagOptions: OutboundWebhookPanelData["tagOptions"] = [];
+    if (typeof this.store.listTags === "function") {
+      try {
+        const tags = await this.store.listTags(userId);
+        tagOptions = tags.map((tag) => {
+          const color = resolveTagColor(tag.color_key, tag.color_hex);
+          return {
+            id: tag.id,
+            name: tag.name,
+            colorKey: tag.color_key,
+            colorHex: tag.color_hex ?? null,
+            bg: color.bg,
+            fg: color.fg,
+          };
+        });
+      } catch {
+        tagOptions = [];
+      }
+    }
     if (!row) {
       return {
         configured: false,
@@ -844,6 +999,10 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
         lastDeliveryOk: null,
         lastHttpStatus: null,
         lastError: null,
+        tagIds: [],
+        includeTagNames: false,
+        allowAssistantTagChanges: false,
+        tagOptions,
       };
     }
     let maskedSecret: string | null = null;
@@ -867,6 +1026,10 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       lastDeliveryOk: row.last_delivery_ok === null || row.last_delivery_ok === undefined ? null : Boolean(row.last_delivery_ok),
       lastHttpStatus: row.last_http_status === null || row.last_http_status === undefined ? null : Number(row.last_http_status),
       lastError: row.last_error ?? null,
+      tagIds: webhookTagIds(row),
+      includeTagNames: row.include_tag_names === true,
+      allowAssistantTagChanges: row.allow_assistant_tag_changes === true,
+      tagOptions,
     };
   }
 
@@ -878,31 +1041,82 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       mentionsOnly: boolean;
       /** Ausente em formulário antigo: preserva o valor salvo ou usa 'all' na criação. */
       chatKind?: OutboundWebhookChatKind;
+      /** Ausente em formulário antigo: preserva o filtro salvo (ou vazio na criação). */
+      tagIds?: string[];
+      includeTagNames?: boolean;
+      allowAssistantTagChanges?: boolean;
     },
   ): Promise<{ created: boolean; secret: string | null }> {
     const trimmed = String(input.url ?? "").trim();
     await resolveOutboundWebhookUrl(trimmed, { resolver: this.resolver });
     const chatScope: OutboundWebhookChatScope = input.chatScope === "reply" ? "reply" : "allowed";
     const mentionsOnly = Boolean(input.mentionsOnly);
-    const existing = await this.loadWebhook(userId);
-    if (existing) {
-      const chatKind = normalizeOutboundWebhookChatKind(input.chatKind ?? existing.chat_kind);
-      await this.store.db.query(
-        `UPDATE outbound_webhooks
-         SET url = $2, chat_scope = $3, mentions_only = $4, chat_kind = $5, updated_at = NOW()
-         WHERE user_id = $1`,
-        [userId, trimmed, chatScope, mentionsOnly, chatKind],
+    return this.store.db.transaction(async (tx) => {
+      await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
+      const existingResult = await tx.query<WebhookRow>(WEBHOOK_LOAD_SQL, [userId]);
+      const existing = existingResult.rows[0] ?? null;
+      let requestedTagIds: string[] | undefined;
+      if (input.tagIds !== undefined) {
+        requestedTagIds = normalizeWebhookTagIds(input.tagIds);
+        if (requestedTagIds.length > 0) {
+          const placeholders = requestedTagIds.map((_, index) => `$${index + 2}`).join(", ");
+          const found = await tx.query<{ id: string }>(
+            `SELECT id FROM tags WHERE user_id = $1 AND id IN (${placeholders})`,
+            [userId, ...requestedTagIds],
+          );
+          const foundIds = new Set(found.rows.map((row) => row.id));
+          if (!requestedTagIds.every((id) => foundIds.has(id))) {
+            throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+          }
+        }
+      }
+      const includeTagNames = input.includeTagNames === undefined
+        ? Boolean(existing?.include_tag_names)
+        : Boolean(input.includeTagNames);
+      const allowAssistantTagChanges = input.allowAssistantTagChanges === undefined
+        ? Boolean(existing?.allow_assistant_tag_changes)
+        : Boolean(input.allowAssistantTagChanges);
+      const replaceTags = async (tagIds: string[]): Promise<void> => {
+        await tx.query("DELETE FROM outbound_webhook_tags WHERE user_id = $1", [userId]);
+        for (const tagId of tagIds) {
+          await tx.query(
+            "INSERT INTO outbound_webhook_tags (user_id, tag_id) VALUES ($1, $2)",
+            [userId, tagId],
+          );
+        }
+      };
+      if (existing) {
+        const chatKind = normalizeOutboundWebhookChatKind(input.chatKind ?? existing.chat_kind);
+        await tx.query(
+          `UPDATE outbound_webhooks
+           SET url = $2, chat_scope = $3, mentions_only = $4, chat_kind = $5,
+               include_tag_names = $6, allow_assistant_tag_changes = $7, updated_at = NOW()
+           WHERE user_id = $1`,
+          [userId, trimmed, chatScope, mentionsOnly, chatKind, includeTagNames, allowAssistantTagChanges],
+        );
+        if (requestedTagIds !== undefined) await replaceTags(requestedTagIds);
+        return { created: false, secret: null };
+      }
+      const chatKind = normalizeOutboundWebhookChatKind(input.chatKind ?? "all");
+      const secret = generateOutboundWebhookSecret();
+      await tx.query(
+        `INSERT INTO outbound_webhooks
+           (user_id, url, secret_enc, enabled, chat_scope, chat_kind, mentions_only, include_tag_names, allow_assistant_tag_changes)
+         VALUES ($1, $2, $3, TRUE, $4, $5, $6, $7, $8)`,
+        [
+          userId,
+          trimmed,
+          encryptText(this.config.messageEncryptionKey, secret),
+          chatScope,
+          chatKind,
+          mentionsOnly,
+          includeTagNames,
+          allowAssistantTagChanges,
+        ],
       );
-      return { created: false, secret: null };
-    }
-    const chatKind = normalizeOutboundWebhookChatKind(input.chatKind ?? "all");
-    const secret = generateOutboundWebhookSecret();
-    await this.store.db.query(
-      `INSERT INTO outbound_webhooks (user_id, url, secret_enc, enabled, chat_scope, chat_kind, mentions_only)
-       VALUES ($1, $2, $3, TRUE, $4, $5, $6)`,
-      [userId, trimmed, encryptText(this.config.messageEncryptionKey, secret), chatScope, chatKind, mentionsOnly],
-    );
-    return { created: true, secret };
+      if (requestedTagIds !== undefined && requestedTagIds.length > 0) await replaceTags(requestedTagIds);
+      return { created: true, secret };
+    });
   }
 
   async rotateSecret(userId: string): Promise<string> {

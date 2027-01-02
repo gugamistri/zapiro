@@ -15,6 +15,7 @@ const EXPECTED_IDS = [
   "outbound-webhook-url-tooltip",
   "outbound-webhook-mentions-tooltip",
   "outbound-webhook-chat-kind-tooltip",
+  "outbound-webhook-tags-tooltip",
   "outbound-webhook-signing-tooltip",
   "privacy-media-tooltip",
 ] as const;
@@ -263,6 +264,15 @@ describe("aba Privacidade com popovers reutilizados", () => {
         hiddenFromVisible: ["Só contatos ignora grupos."],
       },
       {
+        id: "outbound-webhook-tags-tooltip",
+        summary: "Avisar quando a conversa tiver qualquer uma das tags selecionadas.",
+        details: [
+          "Selecione as tags para receber avisos somente dessas conversas e grupos.",
+          "Sem seleção, valem apenas os outros filtros.",
+        ],
+        hiddenFromVisible: ["Selecione as tags para receber avisos somente dessas conversas e grupos."],
+      },
+      {
         id: "outbound-webhook-signing-tooltip",
         summary: "Avisos assinados; histórico sem conteúdo.",
         details: ["HMAC-SHA256", "300 segundos", "20 entregas", "nunca inclui o conteúdo"],
@@ -315,6 +325,9 @@ describe("aba Privacidade com popovers reutilizados", () => {
       "Só contatos",
       "Só grupos",
       "O padrão avisa contatos e grupos.",
+      "Avisar quando a conversa tiver qualquer uma das tags selecionadas.",
+      "Enviar nomes das tags no aviso",
+      "Permitir que o assistente altere quais conversas geram avisos",
     ]) {
       expect(visibleText).toContain(text);
     }
