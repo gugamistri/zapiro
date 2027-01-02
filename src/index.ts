@@ -5,6 +5,7 @@ import { createPgDb, migrate } from "./db.js";
 import { createMessageCache } from "./message-cache.js";
 import { cleanupExpiredMediaFiles, createMediaUploadStore } from "./media-send.js";
 import { reconnectAll } from "./pairing.js";
+import { OutboundWebhookDispatcher } from "./outbound-webhook.js";
 import { Store } from "./store.js";
 import { syncWebhooks } from "./webhook-migration.js";
 import { createTranscriber } from "./transcribe.js";
@@ -21,7 +22,8 @@ async function main() {
   const messages = await createMessageCache(config.redisUrl);
   const mediaUploads = await createMediaUploadStore(config.redisUrl);
   const store = new Store(db, config, createWuzapiClient(config.wuzapiBaseUrl, config.wuzapiAdminToken), createTranscriber(config), messages, mediaUploads);
-  const app = createApp({ config, store, mediaUploads });
+  const outboundWebhook = new OutboundWebhookDispatcher(store);
+  const app = createApp({ config, store, mediaUploads, outboundWebhook });
   const server = createServer(app);
   server.listen(config.port, "0.0.0.0", () => {
     console.log(`wa-mcp em ${config.publicBaseUrl}`);
@@ -53,7 +55,23 @@ async function main() {
     }
   };
   void tick();
-  setInterval(() => void tick(), 30_000);
+  const maintenanceTimer = setInterval(() => void tick(), 30_000);
+
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    // Cancela debounce, retentativas e esperas de limite do webhook de saída antes de sair.
+    outboundWebhook.stop();
+    clearInterval(maintenanceTimer);
+    server.closeAllConnections?.();
+    server.close(() => {
+      void db.close().finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(0), 5_000).unref();
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 }
 
 main().catch((error) => {

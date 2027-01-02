@@ -142,3 +142,42 @@ CREATE TABLE IF NOT EXISTS feedback (
 );
 
 CREATE INDEX IF NOT EXISTS feedback_user_created_idx ON feedback (user_id, created_at);
+
+-- Webhook de saída sem conteúdo: configuração por conta e metadados das entregas.
+-- Nunca guarda chat_id, nome de conversa, telefone, payload, corpo de resposta nem segredo em claro.
+CREATE TABLE IF NOT EXISTS outbound_webhooks (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  secret_enc TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  chat_scope TEXT NOT NULL DEFAULT 'allowed',
+  mentions_only BOOLEAN NOT NULL DEFAULT FALSE,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  disabled_reason TEXT,
+  disabled_at TIMESTAMPTZ,
+  last_delivery_at TIMESTAMPTZ,
+  last_delivery_ok BOOLEAN,
+  last_http_status INTEGER,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT outbound_webhooks_chat_scope_chk CHECK (chat_scope IN ('allowed', 'reply')),
+  CONSTRAINT outbound_webhooks_disabled_reason_chk CHECK (
+    disabled_reason IS NULL OR disabled_reason IN ('consecutive_failures')
+  )
+);
+
+CREATE TABLE IF NOT EXISTS outbound_webhook_deliveries (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  event TEXT NOT NULL,
+  ok BOOLEAN NOT NULL,
+  http_status INTEGER,
+  error_summary TEXT,
+  attempt_count INTEGER NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT outbound_webhook_deliveries_event_chk CHECK (event IN ('message.received', 'webhook.test'))
+);
+
+CREATE INDEX IF NOT EXISTS outbound_webhook_deliveries_user_created_idx
+  ON outbound_webhook_deliveries (user_id, created_at DESC);

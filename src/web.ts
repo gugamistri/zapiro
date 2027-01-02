@@ -3,6 +3,7 @@ import { FEEDBACK_ERRORS, FEEDBACK_MAX_CHARS } from "./feedback.js";
 import { isTinyAsrTranscriptionUrl, localTranscriptionEnabled, mcpResourceUrl } from "./config.js";
 import { canRead } from "./permissions.js";
 import { COUNTRY_OPTIONS, findCountry, inferCountryCode, isLidJid, nationalPhonePart } from "./phone.js";
+import type { OutboundWebhookPanelData } from "./outbound-webhook.js";
 import type { ActiveAgentRow, ChatListCounts, ChatPageResult, ChatRow, McpUsageSummary, PrivacySummary } from "./store.js";
 import {
   avatarColorIndex,
@@ -180,7 +181,7 @@ function phoneStatusPopover(connLabel: string, details: PhoneStatusDetails): str
             </section>
 
             <div class="conn-popover-foot">
-              <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio." data-confirm-label="Sim, desconectar e apagar tudo">
+              <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio, incluindo a configuração e o histórico do webhook de saída." data-confirm-label="Sim, desconectar e apagar tudo">
                 <button class="btn btn-danger-outline btn-sm conn-popover-disconnect" type="submit">Desconectar WhatsApp</button>
               </form>
               <p class="conn-popover-hint">Desconecta o WhatsApp do Zapiro e apaga os dados guardados. Pedimos confirmação antes.</p>
@@ -460,6 +461,20 @@ function noticeMessage(code?: string): { kind: "ok" | "warn" | "info"; text: str
       return { kind: "ok", text: "Permissões em lote aplicadas com sucesso." };
     case "wiped":
       return { kind: "info", text: "WhatsApp desconectado e todos os dados locais foram apagados." };
+    case "outbound_saved":
+      return { kind: "ok", text: "Webhook de saída salvo." };
+    case "outbound_enabled":
+      return { kind: "ok", text: "Webhook de saída ativado." };
+    case "outbound_disabled":
+      return { kind: "ok", text: "Webhook de saída desativado." };
+    case "outbound_reactivated":
+      return { kind: "ok", text: "Webhook de saída reativado. A contagem de falhas foi zerada." };
+    case "outbound_deleted":
+      return { kind: "ok", text: "Webhook de saída removido." };
+    case "outbound_test_sent":
+      return { kind: "ok", text: "Evento de teste enviado." };
+    case "outbound_test_failed":
+      return { kind: "warn", text: "O evento de teste falhou. Veja o status da última entrega." };
     case "feedback_sent":
       return { kind: "ok", text: "Feedback enviado. Obrigado por ajudar a melhorar o Zapiro!" };
     case "feedback_empty":
@@ -776,8 +791,8 @@ function renderGeneralSettings(input: { mode: PermissionMode; summary: PrivacySu
     <section class="settings-account-danger" aria-labelledby="settings-account-title">
       <p class="settings-account-kicker">Zona de risco</p>
       <h3 id="settings-account-title">Conta e conexão</h3>
-      <p class="settings-account-desc">Desconecta seu WhatsApp do Zapiro, revoga os agentes e apaga chats, mensagens e registros.</p>
-      <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio." data-confirm-label="Sim, desconectar e apagar tudo">
+      <p class="settings-account-desc">Desconecta seu WhatsApp do Zapiro, revoga os agentes e apaga chats, mensagens e registros. Também apaga a configuração e o histórico do webhook de saída.</p>
+      <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio, incluindo a configuração e o histórico do webhook de saída." data-confirm-label="Sim, desconectar e apagar tudo">
         <button class="btn btn-danger" type="submit">${ICONS.trash} Desconectar e apagar tudo</button>
       </form>
     </section>
@@ -1021,11 +1036,115 @@ function renderMediaPrivacyText(config: AppConfig): string {
   return `${base} A transcrição não está ativa neste servidor e nenhum áudio é enviado a terceiros.`;
 }
 
+function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
+  const configured = data.configured;
+  const draftUrl = data.draftUrl ?? data.url;
+  const scope = data.draftChatScope ?? data.chatScope;
+  const mentionsOnly = data.draftMentionsOnly ?? data.mentionsOnly;
+  const autoDisabled = data.disabledReason === "consecutive_failures";
+  const statusBadge = !configured
+    ? ""
+    : `<span class="badge ${data.enabled ? "badge-read" : "badge-blocked"}">${data.enabled ? "Ativado" : "Desativado"}</span>`;
+  const lastDelivery = data.lastDeliveryAt
+    ? `<p class="small"><strong>Última entrega:</strong> ${esc(formatDateTime(data.lastDeliveryAt))} · ${data.lastDeliveryOk ? "Sucesso" : "Falha"} · HTTP ${data.lastHttpStatus ?? "—"}</p>
+       ${data.lastError ? `<p class="small muted"><strong>Resumo do erro:</strong> ${esc(data.lastError)}</p>` : ""}`
+    : `<p class="small muted">Nenhuma entrega registrada ainda.</p>`;
+  const revealed = data.revealedSecret
+    ? `<div class="callout callout-ok outbound-webhook-secret-callout" role="status">
+        <div>
+          <strong>Segredo do webhook</strong>
+          <p>Copie agora: este segredo aparece só uma vez e não será mostrado novamente.</p>
+          <p><code data-outbound-secret>${esc(data.revealedSecret)}</code></p>
+        </div>
+      </div>`
+    : "";
+  const error = data.error
+    ? `<div class="callout callout-danger outbound-webhook-error" role="alert">${ICONS.alert}<div>${esc(data.error)}</div></div>`
+    : "";
+  const autoDisabledNotice = autoDisabled
+    ? `<div class="callout callout-warn" role="alert">
+        <div>
+          <strong>O webhook foi desativado automaticamente após 10 falhas seguidas.</strong>
+          <p>Reative para voltar a receber avisos. A contagem de falhas consecutivas será zerada.</p>
+          <form method="post" action="/settings/outbound-webhook/reactivate">
+            <button class="btn btn-secondary btn-sm" type="submit">Reativar webhook</button>
+          </form>
+        </div>
+      </div>`
+    : "";
+  const actions = configured
+    ? `<div class="outbound-webhook-actions">
+        <form method="post" action="/settings/outbound-webhook/enabled">
+          <input type="hidden" name="enabled" value="${data.enabled ? "0" : "1"}">
+          <button class="btn btn-secondary btn-sm" type="submit">${data.enabled ? "Desativar webhook" : "Ativar webhook"}</button>
+        </form>
+        <form method="post" action="/settings/outbound-webhook/test">
+          <button class="btn btn-secondary btn-sm" type="submit">Enviar evento de teste</button>
+        </form>
+        <form method="post" action="/settings/outbound-webhook/rotate" data-confirm-title="Rotacionar segredo do webhook?" data-confirm-body="O segredo anterior deixa de valer imediatamente. O novo segredo será exibido uma única vez." data-confirm-label="Rotacionar segredo">
+          <button class="btn btn-secondary btn-sm" type="submit">Rotacionar segredo</button>
+        </form>
+        <form method="post" action="/settings/outbound-webhook/delete" data-confirm-title="Remover webhook de saída?" data-confirm-body="Remove a URL, o segredo e o histórico de entregas do webhook de saída. Você pode configurar outro depois." data-confirm-label="Remover webhook">
+          <button class="btn btn-danger-outline btn-sm" type="submit">${ICONS.trash} Remover webhook</button>
+        </form>
+      </div>`
+    : "";
+  const secretPreview = configured
+    ? `<p class="small muted">Segredo atual: <code>${esc(data.maskedSecret ?? "whsec_…")}</code> — só os 4 últimos caracteres ficam visíveis.</p>`
+    : "";
+  return `<section class="panel-card outbound-webhook-section" id="outbound-webhook" aria-labelledby="outbound-webhook-title">
+    <div class="panel-card-head">
+      <div>
+        <h2 id="outbound-webhook-title">Webhook de saída</h2>
+        <p>Avisa uma URL HTTPS pública quando chega mensagem nova ao vivo em conversa liberada. O aviso não leva texto, mídia, legenda nem telefone do remetente: o receptor recebe o <code>chat_id</code> e chama <code>get_messages</code> para ler a conversa.</p>
+      </div>
+      ${statusBadge}
+    </div>
+    ${error}
+    ${revealed}
+    ${autoDisabledNotice}
+    ${secretPreview}
+    <form method="post" action="/settings/outbound-webhook" class="stack-sm outbound-webhook-form">
+      <div class="field">
+        <label for="outbound-webhook-url">URL do webhook</label>
+        <input id="outbound-webhook-url" name="url" type="url" maxlength="2048" value="${esc(draftUrl)}" placeholder="https://seu-receptor.example/webhook" autocomplete="off" spellcheck="false" aria-describedby="outbound-webhook-url-hint">
+        <span id="outbound-webhook-url-hint" class="small muted">Precisa ser uma URL HTTPS pública. Endereços locais, privados ou reservados são recusados e redirecionamentos não são seguidos.</span>
+      </div>
+      <fieldset class="outbound-webhook-filters">
+        <legend>Filtros</legend>
+        <label class="outbound-webhook-filter">
+          <input type="radio" name="chat_scope" value="allowed"${scope === "allowed" ? " checked" : ""}>
+          <span><strong>Conversas liberadas</strong> — inclui “Só leitura” e “Ler e enviar”.</span>
+        </label>
+        <label class="outbound-webhook-filter">
+          <input type="radio" name="chat_scope" value="reply"${scope === "reply" ? " checked" : ""}>
+          <span><strong>Somente “Ler e enviar”</strong> — avisa apenas conversas com envio liberado.</span>
+        </label>
+        <label class="outbound-webhook-filter">
+          <input type="checkbox" name="mentions_only" value="1"${mentionsOnly ? " checked" : ""}>
+          <span><strong>Somente quando eu for mencionado diretamente</strong></span>
+        </label>
+        <p class="small muted">Menção direta é típica de grupos; com este filtro, conversas individuais quase nunca disparam. Menções gerais como @todos ou @all não contam como menção direta.</p>
+      </fieldset>
+      <div class="outbound-webhook-actions">
+        <button class="btn btn-primary btn-sm" type="submit">Salvar webhook</button>
+      </div>
+    </form>
+    ${actions}
+    <div class="outbound-webhook-status">
+      ${lastDelivery}
+      <p class="small muted">Falhas consecutivas: <strong>${data.consecutiveFailures}</strong></p>
+      <p class="small muted">O payload é assinado com HMAC-SHA256 e tem janela de replay de 300 segundos. O histórico guarda no máximo 20 entregas e nunca inclui o conteúdo das mensagens.</p>
+    </div>
+  </section>`;
+}
+
 function renderPrivacyTab(input: {
   config: AppConfig;
   mode: PermissionMode;
   retention: number;
   summary: PrivacySummary;
+  outboundWebhook?: OutboundWebhookPanelData;
 }): string {
   const modeCard = (value: PermissionMode, title: string, desc: string) => `
     <form method="post" action="/settings/mode" style="display:contents;">
@@ -1075,6 +1194,22 @@ function renderPrivacyTab(input: {
       </div>
     </section>
 
+    ${renderOutboundWebhookSection(input.outboundWebhook ?? {
+      configured: false,
+      url: "",
+      enabled: false,
+      chatScope: "allowed",
+      mentionsOnly: false,
+      maskedSecret: null,
+      consecutiveFailures: 0,
+      disabledReason: null,
+      disabledAt: null,
+      lastDeliveryAt: null,
+      lastDeliveryOk: null,
+      lastHttpStatus: null,
+      lastError: null,
+    })}
+
     <section class="panel-card">
       <div class="panel-card-head">
         <div>
@@ -1086,7 +1221,7 @@ function renderPrivacyTab(input: {
         <form method="post" action="/settings/cache/clear" data-confirm-title="Limpar apenas o cache de mensagens?" data-confirm-body="Apaga o conteúdo das mensagens em cache. A referência técnica criptografada das conversas liberadas (identificador, direção e horário, sem conteúdo) permanece no banco para permitir buscar o histórico; a conexão e as permissões continuam." data-confirm-label="Limpar cache agora">
           <button class="btn btn-secondary" type="submit">${ICONS.trash} Limpar cache de mensagens</button>
         </form>
-        <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio." data-confirm-label="Sim, desconectar e apagar tudo">
+        <form method="post" action="/wipe" data-confirm-title="Desconectar e apagar tudo agora?" data-confirm-body="Encerra a sessão no WhatsApp, remove a integração não oficial, revoga os agentes OAuth e apaga chats, mensagens e registros de envio, incluindo a configuração e o histórico do webhook de saída." data-confirm-label="Sim, desconectar e apagar tudo">
           <button class="btn btn-danger" type="submit">${ICONS.trash} Desconectar e apagar tudo agora</button>
         </form>
       </div>
@@ -1189,6 +1324,8 @@ export function panelPage(input: {
   justConnected?: boolean;
   /** Uso do MCP (mcp_call_log) para o popover do status do número. */
   mcpUsage?: McpUsageSummary;
+  /** Configuração e status do webhook de saída exibidos na aba Privacidade. */
+  outboundWebhook?: OutboundWebhookPanelData;
 }): string {
   const activeTab: PanelTab = input.activeTab ?? "conversas";
   const notice = noticeMessage(input.noticeCode);
@@ -1213,7 +1350,7 @@ export function panelPage(input: {
   const content = activeTab === "agentes"
     ? renderAgentsTab({ config: input.config, agents: input.agents, summary: input.summary })
     : activeTab === "privacidade"
-      ? renderPrivacyTab({ config: input.config, mode: input.mode, retention: input.retention, summary: input.summary })
+      ? renderPrivacyTab({ config: input.config, mode: input.mode, retention: input.retention, summary: input.summary, outboundWebhook: input.outboundWebhook })
       : renderChatsTab({
           scope: activeTab === "grupos" ? "grupos" : "conversas",
           mode: input.mode,

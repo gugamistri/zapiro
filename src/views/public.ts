@@ -358,7 +358,7 @@ export function landingPage(config: AppConfig, isLoggedIn = false): string {
 }
 
 export function privacyPage(config: AppConfig, isLoggedIn = false): string {
-  const updated = "31 de dezembro de 2026";
+  const updated = "1 de janeiro de 2027";
   const body = `
     <div class="doc-wrap">
       <article class="doc-card">
@@ -447,6 +447,11 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
                   <td>Hash SHA-256 do conteúdo + hash HMAC-SHA256 do chat (sem telefone)</td>
                   <td>Aplicar a trava anti-spam (máximo de 5 destinatários para a mesma mensagem em 24h; para arquivos, no máximo 5 conversas para o mesmo arquivo em 24h, além de no máximo 10 envios de mídia por hora e 30 por dia).</td>
                 </tr>
+                <tr>
+                  <td>Webhook de saída (opcional)</td>
+                  <td>Banco Postgres interno: URL HTTPS escolhida por você, segredo criptografado (AES-256-GCM), filtros de conversas e de menções, contagem de falhas e status da última entrega; histórico das 20 últimas entregas com evento, sucesso ou falha, status HTTP, resumo de erro, número de tentativas e data. O payload enviado não é gravado e não contém conteúdo de mensagem, mídia, telefone ou JID do remetente.</td>
+                  <td>Avisar uma URL HTTPS pública cadastrada por você quando chega mensagem nova ao vivo em conversa liberada, para o assistente chamar <code>get_messages</code> com o <code>chat_id</code>. Apagado ao remover o webhook ou em “Desconectar e apagar tudo”.</td>
+                </tr>
               </tbody>
             </table>
           </div>
@@ -484,6 +489,7 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
             <li>Mídia sob demanda: imagem, vídeo, áudio, documento e figurinha só são baixados quando o assistente pede para ver ou transcrever, e apenas de conversas que você liberou. O arquivo é processado em memória temporária e descartado logo depois.</li>
             <li>Imagem ou PDF enviados: não ficam armazenados. O arquivo é verificado, imagens são reencodificadas em memória temporária para remover EXIF/GPS (WebP vira JPEG) e tudo é descartado em seguida; uploads temporários do fluxo em duas etapas ficam em tmpfs e são apagados após o uso.</li>
             <li><strong>Agentes de IA autorizados por você (OAuth 2.1):</strong> quando você clica em <em>Permitir</em> na tela de autorização OAuth, o agente passa a receber apenas os dados das conversas que você liberou. O tratamento posterior dessas informações pelo agente segue a política de privacidade do próprio provedor do agente que você escolheu.</li>
+            <li><strong>Webhook de saída (opcional, configurado por você):</strong> quando ativado, envia à URL HTTPS pública que você cadastrou um aviso leve sem texto, legenda, mídia, telefone ou JID do remetente. O aviso contém <code>account_ref</code> opaco, <code>chat_id</code> no mesmo formato JID usado por <code>get_messages</code> e <code>list_chats</code>, <code>chat_name</code> (quando houver; nome só de telefone vira nulo), <code>is_group</code>, contagem de mensagens, horários da primeira e da última mensagem do lote, <code>mentions_me</code> e assinatura HMAC-SHA256. <code>chat_id</code> e <code>chat_name</code> são dados pessoais: vão somente para o receptor HTTPS que você cadastrou e nunca para o banco em texto claro nem para o histórico de entregas. O receptor precisa ser HTTPS público; endereços locais, privados ou reservados são recusados, redirecionamentos não são seguidos e o DNS é revalidado antes de cada envio. A assinatura confere com HMAC-SHA256 de <code>timestamp</code> + ponto + corpo bruto usando o segredo <code>whsec_</code> exibido uma única vez, com janela de replay de 300 segundos. Revogar um agente não remove o webhook, que pertence à conta.</li>
           </ul>
         </section>
 
@@ -496,9 +502,9 @@ export function privacyPage(config: AppConfig, isLoggedIn = false): string {
           <h2>6. Seus direitos (LGPD) e exclusão imediata</h2>
           <p>Você pode exercer seus direitos de confirmação, acesso, correção, revogação de consentimento e eliminação de dados diretamente pelo painel ou entrando em contato em <a href="mailto:${esc(config.privacyContactEmail)}">${esc(config.privacyContactEmail)}</a>:</p>
           <ul>
-            <li><strong>Revogar agente:</strong> na aba <em>Agentes</em> do painel, encerre imediatamente os tokens OAuth de qualquer cliente conectado.</li>
+            <li><strong>Revogar agente:</strong> na aba <em>Agentes</em> do painel, encerre imediatamente os tokens OAuth de qualquer cliente conectado. Revogar um agente não apaga o webhook de saída, que pertence à conta.</li>
             <li><strong>Limpar cache:</strong> na aba <em>Privacidade &amp; Dados</em>, apague todo o conteúdo das mensagens em cache mantendo o aparelho conectado (a referência técnica das conversas liberadas permanece).</li>
-            <li><strong>Desconectar e apagar tudo agora:</strong> apaga o cache de mensagens, faz logout no WhatsApp, remove a integração não oficial e exclui do banco local suas conversas, incluindo as referências técnicas de sincronização (persistidas e pendentes), histórico de envio, feedbacks enviados, tokens OAuth e vínculo de aparelho.</li>
+            <li><strong>Desconectar e apagar tudo agora:</strong> apaga o cache de mensagens, faz logout no WhatsApp, remove a integração não oficial e exclui do banco local suas conversas, incluindo as referências técnicas de sincronização (persistidas e pendentes), histórico de envio, feedbacks enviados, a configuração e o histórico de entregas do webhook de saída, tokens OAuth e vínculo de aparelho. Entregas pendentes do webhook são canceladas.</li>
           </ul>
         </section>
 
@@ -612,7 +618,7 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
         <div class="stack-sm">
           <span class="badge badge-navy" style="width:fit-content;">Arquitetura verificável</span>
           <h1>Segurança &amp; Arquitetura</h1>
-          <p class="doc-meta">Resumo técnico fiel ao código em execução — sem promessas vagas.</p>
+          <p class="doc-meta">Resumo técnico fiel ao código em execução — sem promessas vagas. Última atualização: 1 de janeiro de 2027.</p>
         </div>
 
         <p>Projetamos o Zapiro para reduzir ao mínimo a superfície de risco: o agente de IA nunca recebe sua sessão do WhatsApp, nunca vê sua chave de criptografia e nunca tem permissão para mudar regras de acesso.</p>
@@ -658,6 +664,10 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               <tr>
                 <td><strong>Webhooks internos</strong></td>
                 <td>Cada conta possui uma chave própria, e cada webhook é autenticado por assinatura HMAC-SHA256 em tempo constante (<code>timingSafeEqual</code>), sem segredo na URL.</td>
+              </tr>
+              <tr>
+                <td><strong>Webhook de saída</strong></td>
+                <td>Opcional e por conta. Envia somente metadados sem conteúdo (<code>account_ref</code> opaco, <code>chat_id</code> no formato das tools, <code>chat_name</code>, <code>is_group</code>, contagem, horários e <code>mentions_me</code>) para uma URL HTTPS pública cadastrada pelo usuário. Nunca envia texto, legenda, mídia, telefone ou JID do remetente nem e-mail da conta. A validação HTTPS e o bloqueio de IP local, privado, reservado, loopback, link-local, multicast, IPv4-mapped e IPv6 com zona são refeitos ao salvar e antes de cada tentativa, inclusive retentativas e teste; o DNS é resolvido de novo a cada envio e a conexão usa lookup preso aos IPs validados (proteção contra DNS rebinding), sem seguir redirecionamentos (3xx é falha), com timeout de 5 s e corpo de resposta não lido além de um teto curto e nunca gravado. O segredo <code>whsec_</code> usa 32 bytes aleatórios, fica só criptografado (AES-256-GCM) e aparece uma única vez. Os cabeçalhos incluem <code>X-Zapiro-Event</code>, <code>X-Zapiro-Delivery</code>, <code>X-Zapiro-Timestamp</code> e <code>X-Zapiro-Signature</code> (<code>v1=</code> + HMAC-SHA256 de <code>timestamp</code> + ponto + corpo bruto, janela de replay de 300 s). O payload nunca é gravado; o histórico guarda no máximo 20 entregas por conta, e “Desconectar e apagar tudo” cancela entregas pendentes e apaga configuração e histórico.</td>
               </tr>
               <tr>
                 <td><strong>Privacidade no navegador</strong></td>
