@@ -2005,6 +2005,58 @@ body:not(.login-body) textarea {
   gap: 0.65rem;
 }
 
+.outbound-webhook-form {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.outbound-webhook-filters {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 0.8rem 0.9rem;
+  display: grid;
+  gap: 0.55rem;
+  margin: 0;
+}
+
+.outbound-webhook-filters legend {
+  padding: 0 0.35rem;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.outbound-webhook-filter {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.86rem;
+  color: var(--ink-soft);
+}
+
+.outbound-webhook-filter input {
+  margin-top: 0.2rem;
+}
+
+.outbound-webhook-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  align-items: center;
+}
+
+.outbound-webhook-secret-callout code,
+.outbound-webhook-section code {
+  word-break: break-all;
+}
+
+.outbound-webhook-status {
+  display: grid;
+  gap: 0.2rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
 /* ---------------- OAuth Authorize ---------------- */
 
 .oauth-wrap {

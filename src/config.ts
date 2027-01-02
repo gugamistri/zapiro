@@ -44,6 +44,24 @@ export interface AppConfig {
   maxRecipientsPerContent: number;
   controllerName: string;
   privacyContactEmail: string;
+  /** Janela fixa por conversa do webhook de saída, em ms, contada da primeira mensagem do lote. Padrão 60000. */
+  outboundWebhookDebounceMs?: number;
+  /** Total de tentativas por entrega do webhook de saída. Padrão 4. */
+  outboundWebhookMaxAttempts?: number;
+  /** Base do backoff exponencial do webhook de saída, em ms. Padrão 1000. */
+  outboundWebhookRetryBaseMs?: number;
+  /** Falhas consecutivas de message.received antes de desativar. Padrão 10. */
+  outboundWebhookDisableAfter?: number;
+  /** Limite de envios por usuário a cada minuto. Padrão 30. */
+  outboundWebhookRatePerMinute?: number;
+  /** Limite de envios por usuário a cada hora. Padrão 300. */
+  outboundWebhookRatePerHour?: number;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number, min = 1): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  return Math.floor(parsed);
 }
 
 function requiredInProd(name: string, value: string | undefined, nodeEnv: string): string {
@@ -116,6 +134,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxRecipientsPerContent: 5,
     controllerName: env.CONTROLLER_NAME?.trim() || "Zapiro (self-hosted)",
     privacyContactEmail: env.PRIVACY_CONTACT_EMAIL?.trim() || "privacy@example.com",
+    outboundWebhookDebounceMs: parsePositiveInt(env.OUTBOUND_WEBHOOK_DEBOUNCE_MS, 60_000),
+    outboundWebhookMaxAttempts: parsePositiveInt(env.OUTBOUND_WEBHOOK_MAX_ATTEMPTS, 4),
+    outboundWebhookRetryBaseMs: parsePositiveInt(env.OUTBOUND_WEBHOOK_RETRY_BASE_MS, 1_000, 0),
+    outboundWebhookDisableAfter: parsePositiveInt(env.OUTBOUND_WEBHOOK_DISABLE_AFTER, 10),
+    outboundWebhookRatePerMinute: parsePositiveInt(env.OUTBOUND_WEBHOOK_RATE_PER_MINUTE, 30),
+    outboundWebhookRatePerHour: parsePositiveInt(env.OUTBOUND_WEBHOOK_RATE_PER_HOUR, 300),
   };
 }
 

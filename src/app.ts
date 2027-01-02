@@ -32,6 +32,14 @@ import {
 } from "./oauth.js";
 import { refreshConnection, startPhonePairing, startQrPairing } from "./pairing.js";
 import { canRead } from "./permissions.js";
+import {
+  OutboundWebhookDispatcher,
+  OutboundWebhookPanelError,
+  OUTBOUND_WEBHOOK_MESSAGES,
+  type OutboundWebhookOptions,
+  type OutboundWebhookPanelData,
+} from "./outbound-webhook.js";
+import { OutboundWebhookUrlError } from "./outbound-webhook-url.js";
 import { normalizeRetentionHours, type AccountRow, type ActiveAgentRow, type ChatFilter, type ChatPageResult, type PrivacySummary, type Store } from "./store.js";
 import { APP_JS_VERSION, STYLES_CSS_VERSION } from "./views/layout.js";
 import { landingPage, privacyPage, securityPage, termsPage } from "./views/public.js";
@@ -173,6 +181,10 @@ export interface AppDeps {
   auth?: AuthGateway;
   rateLimit?: RateLimitOptions;
   mediaUploads?: MediaUploadStore;
+  /** Dispatcher do webhook de saída; em produção é criado no index e parado no encerramento. */
+  outboundWebhook?: OutboundWebhookDispatcher;
+  /** Opções de transporte/DNS para testes quando o dispatcher não é injetado diretamente. */
+  outboundWebhookOptions?: OutboundWebhookOptions;
 }
 
 class RawBodyTooLargeError extends Error {
@@ -394,7 +406,10 @@ export function createApp(deps: AppDeps): Express {
   const { config, store } = deps;
   const mediaUploads = deps.mediaUploads ?? store.mediaUploads;
   const auth = createAuthFromConfig(config, deps.auth);
+  const outboundWebhook = deps.outboundWebhook ?? new OutboundWebhookDispatcher(store, deps.outboundWebhookOptions);
+  store.setOutboundWebhookSink(outboundWebhook);
   const app = express();
+  app.locals.outboundWebhook = outboundWebhook;
   app.set("trust proxy", 1);
   app.use((req, res, next) => {
     res.setHeader("X-Frame-Options", "DENY");
@@ -811,6 +826,37 @@ export function createApp(deps: AppDeps): Express {
     return user;
   }
 
+  async function sendPrivacidadePanel(
+    res: Response,
+    user: { id: string; email: string },
+    options: {
+      status?: number;
+      outbound?: Partial<OutboundWebhookPanelData>;
+    } = {},
+  ): Promise<void> {
+    res.setHeader("Cache-Control", "no-store");
+    const account = await store.getAccount(user.id);
+    const full = await store.getUser(user.id);
+    const summary = await store.getPrivacySummary(user.id, { includeMessageCache: true });
+    const mcpUsage = await store.getMcpUsageSummary(user.id, 7);
+    const base = await outboundWebhook.getPanelData(user.id);
+    const outboundWebhookData: OutboundWebhookPanelData = { ...base, ...(options.outbound ?? {}) };
+    res.status(options.status ?? 200).type("html").send(panelPage({
+      config,
+      email: user.email,
+      phone: store.accountPhone(account),
+      mode: full?.permission_mode ?? "except_blocked",
+      retention: normalizeRetentionHours(full?.retention_hours ?? 24),
+      chats: [],
+      summary,
+      agents: [],
+      activeTab: "privacidade",
+      selectedJid: null,
+      mcpUsage,
+      outboundWebhook: outboundWebhookData,
+    }));
+  }
+
   app.get("/", async (req, res) => {
     const user = await resolveAppUser(store, auth, req);
     if (!user) {
@@ -908,6 +954,9 @@ export function createApp(deps: AppDeps): Express {
     }
     // Popover do status do número: só metadados de uso; nunca derruba o painel.
     const mcpUsage = await store.getMcpUsageSummary(user.id, 7);
+    const outboundWebhookData = activeTab === "privacidade"
+      ? await outboundWebhook.getPanelData(user.id)
+      : undefined;
     res.type("html").send(panelPage({
       config,
       email: user.email,
@@ -923,6 +972,7 @@ export function createApp(deps: AppDeps): Express {
       noticeCode: req.query.notice ? String(req.query.notice) : undefined,
       justConnected: req.query.just_connected === "1",
       mcpUsage,
+      outboundWebhook: outboundWebhookData,
     }));
   });
 
@@ -1462,6 +1512,114 @@ export function createApp(deps: AppDeps): Express {
       notice = "sync_history_failed";
     }
     res.redirect(`/?tab=privacidade&notice=${notice}`);
+  });
+
+  app.post("/settings/outbound-webhook", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const rawUrl = String(req.body?.url ?? "");
+    const chatScope = String(req.body?.chat_scope ?? "allowed") === "reply" ? "reply" : "allowed";
+    const mentionsRaw = req.body?.mentions_only;
+    const mentionsOnly = mentionsRaw === "1" || mentionsRaw === "on" || mentionsRaw === "true";
+    try {
+      const result = await outboundWebhook.saveWebhook(user.id, {
+        url: rawUrl,
+        chatScope,
+        mentionsOnly,
+      });
+      if (result.created && result.secret) {
+        await sendPrivacidadePanel(res, user, {
+          outbound: {
+            revealedSecret: result.secret,
+            draftUrl: rawUrl.trim(),
+            draftChatScope: chatScope,
+            draftMentionsOnly: mentionsOnly,
+          },
+        });
+      } else {
+        res.redirect("/?tab=privacidade&notice=outbound_saved");
+      }
+    } catch (error) {
+      const message = error instanceof OutboundWebhookUrlError || error instanceof OutboundWebhookPanelError
+        ? error.message
+        : "Não foi possível salvar o webhook de saída agora. Tente novamente em instantes.";
+      await sendPrivacidadePanel(res, user, {
+        status: 400,
+        outbound: {
+          error: message,
+          draftUrl: rawUrl,
+          draftChatScope: chatScope,
+          draftMentionsOnly: mentionsOnly,
+        },
+      });
+    }
+  });
+
+  app.post("/settings/outbound-webhook/enabled", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const raw = String(req.body?.enabled ?? "");
+    const enabled = raw === "1" || raw === "on" || raw === "true";
+    await outboundWebhook.setEnabled(user.id, enabled);
+    res.redirect(`/?tab=privacidade&notice=${enabled ? "outbound_enabled" : "outbound_disabled"}`);
+  });
+
+  app.post("/settings/outbound-webhook/rotate", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    try {
+      const secret = await outboundWebhook.rotateSecret(user.id);
+      await sendPrivacidadePanel(res, user, {
+        outbound: { revealedSecret: secret },
+      });
+    } catch (error) {
+      const message = error instanceof OutboundWebhookPanelError
+        ? error.message
+        : "Não foi possível rotacionar o segredo do webhook agora. Tente novamente em instantes.";
+      await sendPrivacidadePanel(res, user, {
+        status: 400,
+        outbound: { error: message },
+      });
+    }
+  });
+
+  app.post("/settings/outbound-webhook/test", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    try {
+      const result = await outboundWebhook.sendTest(user.id);
+      if (result.preconditionError) {
+        await sendPrivacidadePanel(res, user, {
+          status: 400,
+          outbound: { error: result.preconditionError },
+        });
+        return;
+      }
+      res.redirect(`/?tab=privacidade&notice=${result.ok ? "outbound_test_sent" : "outbound_test_failed"}`);
+    } catch {
+      res.redirect("/?tab=privacidade&notice=outbound_test_failed");
+    }
+  });
+
+  app.post("/settings/outbound-webhook/reactivate", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    await outboundWebhook.reactivate(user.id);
+    res.redirect("/?tab=privacidade&notice=outbound_reactivated");
+  });
+
+  app.post("/settings/outbound-webhook/delete", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const deleted = await outboundWebhook.deleteWebhook(user.id);
+    if (!deleted) {
+      await sendPrivacidadePanel(res, user, {
+        status: 400,
+        outbound: { error: OUTBOUND_WEBHOOK_MESSAGES.noWebhookToDelete },
+      });
+      return;
+    }
+    res.redirect("/?tab=privacidade&notice=outbound_deleted");
   });
 
   app.post("/settings/cache/clear", async (req, res) => {

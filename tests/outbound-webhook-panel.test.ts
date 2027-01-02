@@ -1,0 +1,448 @@
+import { readFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createApp } from "../src/app.js";
+import { createTestAuth, testAuthCookie } from "../src/auth.js";
+import { loadConfig, type AppConfig } from "../src/config.js";
+import { decryptText, encryptText, sha256Hex } from "../src/crypto.js";
+import { migrate, type Db } from "../src/db.js";
+import { OutboundWebhookDispatcher } from "../src/outbound-webhook.js";
+import type { OutboundWebhookHttpRequest } from "../src/outbound-webhook-url.js";
+import { Store } from "../src/store.js";
+import { createTranscriber } from "../src/transcribe.js";
+import { FakeWuzapi } from "./fake-wuzapi.js";
+import { createPgliteDb } from "./pglite-db.js";
+
+const GROUP = "120363000000000001@g.us";
+const BOB = "5511922222222@s.whatsapp.net";
+const URL_HOOK = "https://hooks.example.test/outbound";
+
+let db: Db;
+let store: Store;
+let config: AppConfig;
+let dispatcher: OutboundWebhookDispatcher;
+let server: Server;
+let base: string;
+let calls: OutboundWebhookHttpRequest[];
+let responder: (req: OutboundWebhookHttpRequest, callNumber: number) => { status: number } | Promise<{ status: number }>;
+let cookie: string;
+let userId: string;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+beforeEach(async () => {
+  db = await createPgliteDb();
+  await migrate(db);
+  config = loadConfig({
+    NODE_ENV: "test",
+    MESSAGE_ENCRYPTION_KEY: "a".repeat(64),
+    TRANSCRIBE_PROVIDER: "none",
+    OUTBOUND_WEBHOOK_DEBOUNCE_MS: "200",
+    OUTBOUND_WEBHOOK_MAX_ATTEMPTS: "1",
+    OUTBOUND_WEBHOOK_RETRY_BASE_MS: "5",
+    OUTBOUND_WEBHOOK_DISABLE_AFTER: "10",
+  });
+  const wuz = new FakeWuzapi();
+  store = new Store(db, config, wuz, createTranscriber(config));
+  calls = [];
+  responder = () => ({ status: 200 });
+  dispatcher = new OutboundWebhookDispatcher(store, {
+    resolver: async () => ["93.184.216.34"],
+    transport: async (req) => {
+      calls.push(req);
+      return responder(req, calls.length);
+    },
+  });
+  const app = createApp({ config, store, auth: createTestAuth(), outboundWebhook: dispatcher });
+  server = createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  base = `http://127.0.0.1:${port}`;
+  const user = await store.ensureUser("painel-webhook@example.com");
+  userId = user.id;
+  await db.query(
+    `INSERT INTO wa_accounts (user_id, phone_hash, phone_enc, wuzapi_user_id, wuzapi_token_enc, webhook_secret_hash, status)
+     VALUES ($1,$2,$3,$4,$5,$6,'connected')`,
+    [
+      userId,
+      store.phoneHash("5511999999999"),
+      encryptText(config.messageEncryptionKey, "5511999999999"),
+      "w1",
+      encryptText(config.messageEncryptionKey, "tok-1"),
+      sha256Hex("sec-1"),
+    ],
+  );
+  cookie = testAuthCookie("painel-webhook@example.com");
+});
+
+afterEach(async () => {
+  dispatcher.stop();
+  server.closeAllConnections?.();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await db.close();
+});
+
+function origin(): string {
+  return new URL(base).origin;
+}
+
+function postForm(
+  path: string,
+  fields: Record<string, string> = {},
+  options: { cookie?: string | null; origin?: string | null } = {},
+): Promise<Response> {
+  const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded" };
+  const cookieValue = options.cookie === undefined ? cookie : options.cookie;
+  if (cookieValue) headers.cookie = cookieValue;
+  const originValue = options.origin === undefined ? origin() : options.origin;
+  if (originValue) headers.origin = originValue;
+  return fetch(base + path, {
+    method: "POST",
+    headers,
+    body: new URLSearchParams(fields),
+    redirect: "manual",
+  });
+}
+
+async function getPanel(notice?: string): Promise<string> {
+  const query = notice ? `/?tab=privacidade&notice=${notice}` : "/?tab=privacidade";
+  const res = await fetch(`${base}${query}`, { headers: { cookie } });
+  expect(res.status).toBe(200);
+  return res.text();
+}
+
+function extractSecret(html: string): string {
+  const match = /<code data-outbound-secret>([^<]+)<\/code>/.exec(html);
+  if (!match) throw new Error("segredo não encontrado no HTML");
+  return match[1]!;
+}
+
+async function createWebhook(fields: Record<string, string> = {}): Promise<{ secret: string; html: string }> {
+  const res = await postForm("/settings/outbound-webhook", {
+    url: URL_HOOK,
+    chat_scope: "allowed",
+    ...fields,
+  });
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  const secret = extractSecret(html);
+  return { secret, html };
+}
+
+describe("painel do webhook de saída", () => {
+  it("mostra a seção em PT-BR depois de Sincronizar histórico e antes de Controle e exclusão, sem a palavra RAM", async () => {
+    const html = await getPanel();
+    const sync = html.indexOf("Sincronizar histórico");
+    const section = html.indexOf("Webhook de saída");
+    const control = html.indexOf("Controle e exclusão");
+    expect(sync).toBeGreaterThan(-1);
+    expect(section).toBeGreaterThan(sync);
+    expect(control).toBeGreaterThan(section);
+    expect(html).toContain('action="/settings/outbound-webhook"');
+    expect(html).toContain('name="chat_scope" value="allowed"');
+    expect(html).toContain('name="chat_scope" value="reply"');
+    expect(html).toContain('name="mentions_only"');
+    expect(html).toContain("Menção direta é típica de grupos");
+    expect(html).toContain("não leva texto, mídia, legenda nem telefone do remetente");
+    expect(html).toContain("O payload é assinado com HMAC-SHA256");
+    expect(html).not.toMatch(/\bRAM\b/);
+    expect(html).toContain("Desconectar e apagar tudo");
+    expect(html).toContain("webhook de saída");
+    expect(html).not.toContain("webhooks.example.test/outbound");
+  });
+
+  it("valida URLs com mensagens exatas, exige sessão e CSRF, e salva mostrando o segredo uma única vez", async () => {
+    const invalidCases: Array<[Record<string, string>, string]> = [
+      [{ url: "" }, "Informe a URL do webhook."],
+      [{ url: "   " }, "Informe a URL do webhook."],
+      [{ url: "http://hooks.example.test/outbound" }, "A URL do webhook deve começar com https://."],
+      [{ url: "https://user:pass@hooks.example.test/outbound" }, "A URL do webhook não pode conter usuário ou senha."],
+      [{ url: "https://127.0.0.1/hook" }, "Não é permitido usar endereço local, privado ou reservado no webhook."],
+      [{ url: "https://localhost/hook" }, "Não é permitido usar endereço local, privado ou reservado no webhook."],
+      [{ url: `https://hooks.example.test/${"a".repeat(2050)}` }, "A URL do webhook é longa demais."],
+      [{ url: "https://exa mple.test/hook" }, "A URL do webhook é inválida."],
+    ];
+    for (const [fields, message] of invalidCases) {
+      const res = await postForm("/settings/outbound-webhook", { chat_scope: "allowed", ...fields });
+      expect(res.status).toBe(400);
+      const html = await res.text();
+      expect(html).toContain(message);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    }
+    expect((await db.query("SELECT 1 FROM outbound_webhooks WHERE user_id = $1", [userId])).rows).toHaveLength(0);
+
+    // Sem sessão redireciona para login.
+    for (const path of [
+      "/settings/outbound-webhook",
+      "/settings/outbound-webhook/enabled",
+      "/settings/outbound-webhook/rotate",
+      "/settings/outbound-webhook/test",
+      "/settings/outbound-webhook/reactivate",
+      "/settings/outbound-webhook/delete",
+    ]) {
+      const anon = await postForm(path, {}, { cookie: null });
+      expect(anon.status).toBe(302);
+      expect(anon.headers.get("location") ?? "").toContain("/login");
+    }
+
+    // CSRF: origem diferente, ausente ou cruzada é recusada sem salvar.
+    const cross = await postForm("/settings/outbound-webhook", { url: URL_HOOK, chat_scope: "allowed" }, { origin: "https://evil.example" });
+    expect(cross.status).toBe(403);
+    expect(await cross.json()).toEqual({ error: "origem não permitida" });
+    const missing = await postForm("/settings/outbound-webhook", { url: URL_HOOK, chat_scope: "allowed" }, { origin: null });
+    expect(missing.status).toBe(403);
+    const enabledCsrf = await postForm("/settings/outbound-webhook/delete", {}, { origin: "https://evil.example" });
+    expect(enabledCsrf.status).toBe(403);
+    expect((await db.query("SELECT 1 FROM outbound_webhooks WHERE user_id = $1", [userId])).rows).toHaveLength(0);
+
+    // Criação: HTML no-store com segredo uma única vez; banco guarda só secret_enc.
+    const created = await postForm("/settings/outbound-webhook", {
+      url: URL_HOOK,
+      chat_scope: "reply",
+      mentions_only: "1",
+    });
+    expect(created.status).toBe(200);
+    expect(created.headers.get("cache-control")).toBe("no-store");
+    expect(created.headers.get("location")).toBeNull();
+    const createdHtml = await created.text();
+    const secret = extractSecret(createdHtml);
+    expect(secret).toMatch(/^whsec_[A-Za-z0-9_-]{43}$/);
+    expect(createdHtml).toContain("Copie agora: este segredo aparece só uma vez");
+    const row = await db.query<{ url: string; secret_enc: string; chat_scope: string; mentions_only: boolean; enabled: boolean }>(
+      "SELECT url, secret_enc, chat_scope, mentions_only, enabled FROM outbound_webhooks WHERE user_id = $1",
+      [userId],
+    );
+    expect(row.rows[0]).toMatchObject({ url: URL_HOOK, chat_scope: "reply", mentions_only: true, enabled: true });
+    expect(row.rows[0]!.secret_enc).not.toBe(secret);
+    expect(row.rows[0]!.secret_enc).not.toContain(secret);
+    expect(decryptText(config.messageEncryptionKey, row.rows[0]!.secret_enc)).toBe(secret);
+
+    // Recarregar o painel não mostra o segredo completo, só whsec_ + 4 últimos.
+    const reload = await getPanel();
+    expect(reload).not.toContain(secret);
+    expect(reload).toContain(`whsec_…${secret.slice(-4)}`);
+    expect(reload).toContain("Ativado");
+    expect(reload).not.toMatch(/\bRAM\b/);
+  });
+
+  it("salvar alterações existentes redireciona com aviso; ativar/desativar e testar seguem os avisos", async () => {
+    const { secret } = await createWebhook();
+    // Atualizar URL/filtros sem rotacionar segredo.
+    const updated = await postForm("/settings/outbound-webhook", {
+      url: "https://hooks2.example.test/outbound",
+      chat_scope: "allowed",
+    });
+    expect(updated.status).toBe(302);
+    expect(updated.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_saved");
+    const afterSave = await getPanel("outbound_saved");
+    expect(afterSave).toContain("Webhook de saída salvo.");
+    expect(afterSave).toContain("https://hooks2.example.test/outbound");
+    expect(afterSave).not.toContain(secret);
+
+    // Desativar / ativar.
+    const disabled = await postForm("/settings/outbound-webhook/enabled", { enabled: "0" });
+    expect(disabled.status).toBe(302);
+    expect(disabled.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_disabled");
+    expect(await getPanel("outbound_disabled")).toContain("Webhook de saída desativado.");
+    expect((await dispatcher.getPanelData(userId)).enabled).toBe(false);
+
+    // Teste com webhook desativado exibe mensagem exata no painel.
+    const testDisabled = await postForm("/settings/outbound-webhook/test");
+    expect(testDisabled.status).toBe(400);
+    expect(await testDisabled.text()).toContain("O webhook está desativado. Reative-o antes de enviar o teste.");
+    expect(calls).toHaveLength(0);
+
+    const enabled = await postForm("/settings/outbound-webhook/enabled", { enabled: "1" });
+    expect(enabled.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_enabled");
+    expect(await getPanel("outbound_enabled")).toContain("Webhook de saída ativado.");
+
+    // Teste com sucesso: redireciona e envia webhook.test sem campos de conversa.
+    const tested = await postForm("/settings/outbound-webhook/test");
+    expect(tested.status).toBe(302);
+    expect(tested.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_test_sent");
+    expect(calls).toHaveLength(1);
+    const body = JSON.parse(calls[0]!.body);
+    expect(Object.keys(body).sort()).toEqual(["account_ref", "delivery_id", "event", "sent_at"]);
+    const noticePage = await fetch(`${base}/?tab=privacidade&notice=outbound_test_sent`, { headers: { cookie } });
+    expect(await noticePage.text()).toContain("Evento de teste enviado.");
+
+    // Teste com falha: aviso e status de falha sem auto-desativar.
+    responder = () => ({ status: 503 });
+    const failed = await postForm("/settings/outbound-webhook/test");
+    expect(failed.status).toBe(302);
+    expect(failed.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_test_failed");
+    const failedPage = await fetch(`${base}/?tab=privacidade&notice=outbound_test_failed`, { headers: { cookie } });
+    const failedHtml = await failedPage.text();
+    expect(failedHtml).toContain("O evento de teste falhou. Veja o status da última entrega.");
+    expect(failedHtml).toContain("O receptor respondeu HTTP 503.");
+    const status = await dispatcher.getPanelData(userId);
+    expect(status).toMatchObject({ enabled: true, consecutiveFailures: 0, lastHttpStatus: 503, lastDeliveryOk: false });
+  });
+
+  it("rotacionar mostra segredo novo uma vez e invalida o anterior; remover apaga configuração e histórico", async () => {
+    const { secret: oldSecret } = await createWebhook();
+    await postForm("/settings/outbound-webhook/test");
+    expect(calls).toHaveLength(1);
+    const rotated = await postForm("/settings/outbound-webhook/rotate");
+    expect(rotated.status).toBe(200);
+    expect(rotated.headers.get("cache-control")).toBe("no-store");
+    expect(rotated.headers.get("location")).toBeNull();
+    const rotatedHtml = await rotated.text();
+    const newSecret = extractSecret(rotatedHtml);
+    expect(newSecret).not.toBe(oldSecret);
+    expect(rotatedHtml).not.toContain(oldSecret);
+    expect(rotatedHtml).toContain("Copie agora: este segredo aparece só uma vez");
+    const reload = await getPanel();
+    expect(reload).not.toContain(newSecret);
+    expect(reload).not.toContain(oldSecret);
+    expect(reload).toContain(`whsec_…${newSecret.slice(-4)}`);
+
+    // Assinatura nova confere com o segredo novo e não com o anterior.
+    responder = () => ({ status: 200 });
+    const tested = await postForm("/settings/outbound-webhook/test");
+    expect(tested.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_test_sent");
+    const call = calls[1]!;
+    const timestamp = call.headers["X-Zapiro-Timestamp"]!;
+    const expectedNew = `v1=${createHmac("sha256", newSecret).update(`${timestamp}.${call.body}`).digest("hex")}`;
+    const expectedOld = `v1=${createHmac("sha256", oldSecret).update(`${timestamp}.${call.body}`).digest("hex")}`;
+    expect(call.headers["X-Zapiro-Signature"]).toBe(expectedNew);
+    expect(call.headers["X-Zapiro-Signature"]).not.toBe(expectedOld);
+    expect(timingSafeEqual(Buffer.from(call.headers["X-Zapiro-Signature"]!), Buffer.from(expectedNew))).toBe(true);
+
+    // Remover.
+    const deleted = await postForm("/settings/outbound-webhook/delete");
+    expect(deleted.status).toBe(302);
+    expect(deleted.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_deleted");
+    expect(await getPanel("outbound_deleted")).toContain("Webhook de saída removido.");
+    const remaining = await db.query<{ n: number }>(
+      "SELECT (SELECT COUNT(*) FROM outbound_webhooks WHERE user_id = $1) + (SELECT COUNT(*) FROM outbound_webhook_deliveries WHERE user_id = $1) AS n",
+      [userId],
+    );
+    expect(Number(remaining.rows[0]!.n)).toBe(0);
+    const none = await postForm("/settings/outbound-webhook/delete");
+    expect(none.status).toBe(400);
+    expect(await none.text()).toContain("Não há webhook de saída para remover.");
+    const noUrlTest = await postForm("/settings/outbound-webhook/test");
+    expect(noUrlTest.status).toBe(400);
+    expect(await noUrlTest.text()).toContain("Salve uma URL de webhook antes de enviar o teste.");
+  });
+
+  it("mostra aviso de auto-desativação com reativar; revogar agente não apaga o webhook", async () => {
+    await createWebhook();
+    await db.query(
+      `UPDATE outbound_webhooks
+       SET enabled = FALSE, consecutive_failures = 10, disabled_reason = 'consecutive_failures',
+           disabled_at = NOW(), last_delivery_at = NOW(), last_delivery_ok = FALSE,
+           last_http_status = 500, last_error = 'O receptor respondeu HTTP 500.'
+       WHERE user_id = $1`,
+      [userId],
+    );
+    const html = await getPanel();
+    expect(html).toContain("O webhook foi desativado automaticamente após 10 falhas seguidas.");
+    expect(html).toContain('action="/settings/outbound-webhook/reactivate"');
+    expect(html).toContain("Reativar webhook");
+    expect(html).toContain("Falhas consecutivas: <strong>10</strong>");
+    expect(html).toContain("O receptor respondeu HTTP 500.");
+    expect(html).toContain("HTTP 500");
+
+    const reactivated = await postForm("/settings/outbound-webhook/reactivate");
+    expect(reactivated.status).toBe(302);
+    expect(reactivated.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_reactivated");
+    const state = await dispatcher.getPanelData(userId);
+    expect(state).toMatchObject({ enabled: true, consecutiveFailures: 0, disabledReason: null, disabledAt: null });
+    const after = await getPanel("outbound_reactivated");
+    expect(after).toContain("Webhook de saída reativado. A contagem de falhas foi zerada.");
+
+    // Revogar agente OAuth não remove o webhook de saída (pertence à conta).
+    await db.query(
+      "INSERT INTO oauth_clients (client_id, client_name, redirect_uris) VALUES ($1,$2,$3)",
+      ["client-webhook", "Assistente", "[]"],
+    );
+    await db.query(
+      "INSERT INTO oauth_tokens (token_hash, client_id, user_id, resource, scope, expires_at) VALUES ($1,$2,$3,$4,$5, NOW() + INTERVAL '1 day')",
+      [sha256Hex("token-webhook"), "client-webhook", userId, `${base}/mcp`, "mcp"],
+    );
+    const revoked = await postForm("/agents/revoke", { client_id: "client-webhook" });
+    expect(revoked.status).toBe(302);
+    expect(revoked.headers.get("location")).toBe("/?tab=agentes&notice=agent_revoked");
+    const token = await db.query<{ revoked_at: Date | null }>("SELECT revoked_at FROM oauth_tokens WHERE token_hash = $1", [sha256Hex("token-webhook")]);
+    expect(token.rows[0]!.revoked_at).not.toBeNull();
+    expect((await db.query("SELECT 1 FROM outbound_webhooks WHERE user_id = $1", [userId])).rows).toHaveLength(1);
+  });
+
+  it("wipe cancela entrega em debounce e apaga as duas tabelas; confirmação cita a configuração do webhook", async () => {
+    await createWebhook();
+    await store.upsertChat(userId, { jid: GROUP, name: "Grupo", isGroup: true });
+    const panel = await getPanel();
+    expect(panel).toContain("incluindo a configuração e o histórico do webhook de saída");
+    await store.ingestWebhookEvent(userId, {
+      Info: {
+        ID: "wipe-live",
+        Chat: GROUP,
+        Sender: BOB,
+        PushName: "Bob",
+        Timestamp: new Date().toISOString(),
+        IsGroup: true,
+      },
+      Message: { conversation: "mensagem que não pode vazar" },
+    });
+    const wiped = await postForm("/wipe");
+    expect(wiped.status).toBe(302);
+    expect(wiped.headers.get("location")).toBe("/?notice=wiped");
+    await sleep(260);
+    expect(calls).toHaveLength(0);
+    const remaining = await db.query<{ n: number }>(
+      "SELECT (SELECT COUNT(*) FROM outbound_webhooks WHERE user_id = $1) + (SELECT COUNT(*) FROM outbound_webhook_deliveries WHERE user_id = $1) AS n",
+      [userId],
+    );
+    expect(Number(remaining.rows[0]!.n)).toBe(0);
+  });
+
+  it("páginas públicas, README e SECURITY descrevem o webhook sem a palavra RAM", async () => {
+    const privacyRes = await fetch(`${base}/privacidade`);
+    const privacy = await privacyRes.text();
+    expect(privacyRes.status).toBe(200);
+    expect(privacy).toContain("1 de janeiro de 2027");
+    expect(privacy).toContain("Webhook de saída");
+    expect(privacy).toContain("get_messages");
+    expect(privacy).toContain("chat_id");
+    expect(privacy).toContain("300 segundos");
+    expect(privacy).toContain("HMAC-SHA256");
+    expect(privacy).toContain("Desconectar e apagar tudo");
+    expect(privacy).not.toMatch(/\bRAM\b/);
+
+    const securityRes = await fetch(`${base}/seguranca`);
+    const security = await securityRes.text();
+    expect(securityRes.status).toBe(200);
+    expect(security).toContain("1 de janeiro de 2027");
+    expect(security).toContain("Webhook de saída");
+    expect(security).toContain("DNS rebinding");
+    expect(security).toContain("redirecionamentos");
+    expect(security).toContain("AES-256-GCM");
+    expect(security).toContain("X-Zapiro-Signature");
+    expect(security).not.toMatch(/\bRAM\b/);
+
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    expect(readme).toContain("Webhook de saída");
+    expect(readme).toContain("X-Zapiro-Signature");
+    expect(readme).toContain("createHmac");
+    expect(readme).toContain("timingSafeEqual");
+    expect(readme).toContain("300");
+    expect(readme).toContain("get_messages");
+    expect(readme).toContain("chat_id");
+    expect(readme).toContain("dados pessoais");
+    expect(readme).not.toMatch(/\bRAM\b/);
+
+    const securityDoc = readFileSync(new URL("../SECURITY.md", import.meta.url), "utf8");
+    expect(securityDoc).toContain("SSRF");
+    expect(securityDoc).toContain("DNS rebinding");
+    expect(securityDoc).toContain("redirecionamentos");
+    expect(securityDoc).toContain("whsec_");
+    expect(securityDoc).toContain("Desconectar e apagar tudo");
+    expect(securityDoc).not.toMatch(/\bRAM\b/);
+  });
+});

@@ -97,6 +97,20 @@ export interface HistorySyncResult {
   skippedOld: number;
 }
 
+/** Metadados mínimos de uma mensagem nova ao vivo para o debounce do webhook de saída. Nunca inclui conteúdo. */
+export interface LiveMessageForOutboundWebhook {
+  chatJid: string;
+  isGroup: boolean;
+  sentAt: Date;
+  mentionsMe: boolean;
+}
+
+/** Gancho em processo do webhook de saída; falhas aqui nunca interrompem a ingestão. */
+export interface OutboundWebhookSink {
+  handleLiveMessage(userId: string, message: LiveMessageForOutboundWebhook): void | Promise<void>;
+  cancelUser(userId: string): void;
+}
+
 export interface UserRow {
   id: string;
   email: string;
@@ -463,6 +477,54 @@ export class Store {
   private readonly identityContactsRetryAt = new Map<string, number>();
   private readonly identityGroupInfoTimes = new Map<string, number[]>();
   private readonly identityGroupInfoFailedAt = new Map<string, number>();
+  private outboundWebhookSink: OutboundWebhookSink | null = null;
+
+  setOutboundWebhookSink(sink: OutboundWebhookSink | null): void {
+    this.outboundWebhookSink = sink;
+  }
+
+  cancelOutboundWebhookForUser(userId: string): void {
+    try {
+      this.outboundWebhookSink?.cancelUser(userId);
+    } catch {
+      // Cancelamento é auxiliar: o wipe segue mesmo se o gancho falhar.
+    }
+  }
+
+  private async emitLiveMessageForOutbound(userId: string, parsed: ParsedMessage): Promise<void> {
+    if (
+      !this.outboundWebhookSink ||
+      parsed.fromMe ||
+      isBroadcastJid(parsed.chatJid) ||
+      parsed.revokeTargetId ||
+      parsed.pollVoteTargetId ||
+      parsed.editTargetId
+    ) {
+      return;
+    }
+    try {
+      const account = await this.getAccount(userId);
+      const ownerPhone = (account ? this.accountPhone(account) : null) ?? this.identity.ownerPhone(userId);
+      if (ownerPhone) this.identity.rememberOwnerPhone(userId, ownerPhone);
+      const mentionResult = this.identity.applyMentions(userId, {
+        text: parsed.text,
+        mentionJids: parsed.mentionJids ?? [],
+        groupMentionLabels: parsed.groupMentionLabels ?? [],
+        mentionAllHint: parsed.mentionAllHint === true,
+        groupJid: parsed.isGroup ? parsed.chatJid : null,
+        ownerPhone,
+        ownerLid: this.identity.ownerLid(userId),
+      });
+      await this.outboundWebhookSink.handleLiveMessage(userId, {
+        chatJid: parsed.chatJid,
+        isGroup: parsed.isGroup,
+        sentAt: parsed.sentAt,
+        mentionsMe: mentionResult.mentionsMe,
+      });
+    } catch {
+      // O webhook de saída nunca pode derrubar a ingestão nem o POST /webhooks/wuzapi.
+    }
+  }
 
   async withUserQueue<T>(userId: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.userQueues.get(userId) ?? Promise.resolve();
@@ -1036,6 +1098,30 @@ export class Store {
     );
     const row = result.rows[0];
     return row ? this.toChat(row) : null;
+  }
+
+  /**
+   * Reconsulta a conversa no flush do webhook de saída: exige que ainda exista,
+   * que seja legível pelo modo atual e que nenhum alias conhecido do par 1:1
+   * esteja bloqueado. Devolve o nome já sanitizado (nome só de telefone vira null).
+   */
+  async getReadableChatForOutbound(userId: string, jid: string): Promise<ChatRow | null> {
+    const user = await this.getUser(userId);
+    if (!user) return null;
+    const chat = await this.getChat(userId, jid);
+    if (!chat) return null;
+    if (!canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
+      return null;
+    }
+    const normalized = normalizeChatJid(chat.jid);
+    for (const related of this.relatedChatJids(userId, chat.jid)) {
+      if (related === normalized) continue;
+      const row = await this.getChat(userId, related);
+      if (row && !canRead(user.permission_mode, { jid: row.jid, isGroup: row.is_group, permission: row.permission })) {
+        return null;
+      }
+    }
+    return { ...chat, name: sanitizeChatName(chat.name) };
   }
 
   async upsertChat(userId: string, input: { jid: string; name?: string | null; isGroup: boolean; at?: Date }): Promise<void> {
@@ -1731,9 +1817,10 @@ export class Store {
     }
   }
 
-  async ingestParsed(userId: string, parsed: ParsedMessage): Promise<void> {
+  /** Retorna true quando gravou uma mensagem nova (não duplicada) no cache. */
+  async ingestParsed(userId: string, parsed: ParsedMessage): Promise<boolean> {
     // Status/listas de transmissão/canais não são conversas: nada é gravado (nem âncora).
-    if (isBroadcastJid(parsed.chatJid)) return;
+    if (isBroadcastJid(parsed.chatJid)) return false;
     // Aprende o par @lid <-> telefone trazido pelo evento antes de qualquer checagem de alias.
     if (!parsed.isGroup && parsed.altChatJid) {
       this.identity.rememberPair(userId, parsed.chatJid, parsed.altChatJid);
@@ -1742,20 +1829,20 @@ export class Store {
     // não criam conversa, não viram âncora e não atualizam preview/last_message_at.
     if (parsed.revokeTargetId) {
       const user = await this.getUser(userId);
-      if (!user) return;
+      if (!user) return false;
       await this.revokeCachedMessage(userId, user, parsed, parsed.revokeTargetId);
-      return;
+      return false;
     }
     if (parsed.pollVoteTargetId) {
       await this.applyPollVote(userId, parsed, parsed.pollVoteTargetId);
-      return;
+      return false;
     }
     if (parsed.editTargetId) {
       await this.applyEdit(userId, parsed, parsed.editTargetId);
-      return;
+      return false;
     }
     const user = await this.getUser(userId);
-    if (!user) return;
+    if (!user) return false;
     const sameChatAsSender =
       !parsed.isGroup &&
       parsed.fromMe &&
@@ -1813,18 +1900,18 @@ export class Store {
     // Mensagens de conversas bloqueadas não entram no cache (economia de memória temporária e privacidade).
     const chat = await this.getChat(userId, parsed.chatJid);
     if (!chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
-      return;
+      return false;
     }
     // Em conversas 1:1 o bloqueio pode estar no telefone ou no @lid da mesma pessoa.
-    if (await this.isBlockedChat(userId, user, altChatJid)) return;
+    if (await this.isBlockedChat(userId, user, altChatJid)) return false;
     await this.learnFromParsed(userId, parsed);
     const hours = normalizeRetentionHours(user.retention_hours);
     const expiresAtMs = parsed.sentAt.getTime() + hours * HOUR_MS;
     if (existingEntry && existingHash) {
       // Undecryptable tardio nunca sobrescreve conteúdo real já gravado.
-      if (parsed.undecryptable) return;
+      if (parsed.undecryptable) return false;
       const decoded = this.decode(existingEntry);
-      if (!decoded) return;
+      if (!decoded) return false;
       if (this.isPlaceholderPayload(decoded) && !parsed.unsupported && parsed.kind !== "unsupported") {
         const payload = this.buildPayload(
           parsed,
@@ -1834,16 +1921,16 @@ export class Store {
         );
         await this.replaceCachedPayload(userId, existingHash, parsed.waId, payload);
       }
-      return;
+      return false;
     }
-    if (expiresAtMs <= Date.now()) return;
+    if (expiresAtMs <= Date.now()) return false;
     const payload = this.buildPayload(
       parsed,
       parsed.chatJid,
       parsed.sentAt.toISOString(),
       new Date(expiresAtMs).toISOString(),
     );
-    await this.messages.put(
+    return this.messages.put(
       {
         userId,
         chatHash,
@@ -1874,13 +1961,24 @@ export class Store {
     return null;
   }
 
-  async ingestWebhookEvent(userId: string, event: Record<string, unknown>): Promise<void> {
+  /**
+   * Ingestão ao vivo de mensagem. Retorna true quando gravou uma mensagem nova
+   * (não duplicada) no cache. Só este caminho e o de UndecryptableMessage
+   * disparam o webhook de saída; HistorySync e backfill sob demanda não.
+   */
+  async ingestWebhookEvent(userId: string, event: Record<string, unknown>): Promise<boolean> {
     const parsed = parseMessageEvent(event);
-    if (!parsed) return;
+    if (!parsed) return false;
     const unavailableRequestId = this.readUnavailableRequestId(event);
     const pending = this.matchPendingUnavailable(userId, parsed, unavailableRequestId);
-    await this.ingestParsed(userId, parsed);
-    if (pending) await this.finishRequestedUnavailableMessage(userId, parsed, pending);
+    const storedNew = await this.ingestParsed(userId, parsed);
+    if (pending) {
+      await this.finishRequestedUnavailableMessage(userId, parsed, pending);
+      // A chegada só cumpriu um pedido de mensagem indisponível (backfill): não é mensagem nova.
+      return storedNew;
+    }
+    if (storedNew) await this.emitLiveMessageForOutbound(userId, parsed);
+    return storedNew;
   }
 
   private matchPendingUnavailable(
@@ -1927,10 +2025,12 @@ export class Store {
   }
 
   /** Webhook UndecryptableMessage: grava placeholder transparente, sem âncora, respeitando bloqueio e retenção. */
-  async ingestUndecryptableEvent(userId: string, event: Record<string, unknown>): Promise<void> {
+  async ingestUndecryptableEvent(userId: string, event: Record<string, unknown>): Promise<boolean> {
     const parsed = parseUndecryptableEvent(event);
-    if (!parsed) return;
-    await this.ingestParsed(userId, parsed);
+    if (!parsed) return false;
+    const storedNew = await this.ingestParsed(userId, parsed);
+    if (storedNew) await this.emitLiveMessageForOutbound(userId, parsed);
+    return storedNew;
   }
 
   /**

@@ -24,8 +24,11 @@ export async function disconnectAndWipe(store: Store, userId: string): Promise<v
 
   // Espera uma importação de HistorySync em andamento terminar antes de apagar, para ela não regravar depois.
   await store.withUserQueue(userId, async () => {
+    store.cancelOutboundWebhookForUser(userId);
     await store.messages.clearUser(userId);
     store.clearOnDemandState(userId);
+    await store.db.query("DELETE FROM outbound_webhook_deliveries WHERE user_id = $1", [userId]);
+    await store.db.query("DELETE FROM outbound_webhooks WHERE user_id = $1", [userId]);
   });
   await store.mediaUploads.cleanupUser(userId).catch(() => undefined);
   await store.db.query("DELETE FROM chats WHERE user_id = $1", [userId]);
