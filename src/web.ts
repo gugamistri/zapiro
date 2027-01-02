@@ -1045,18 +1045,18 @@ function renderMediaPrivacyText(config: AppConfig): string {
 
 function renderMediaPrivacySummary(config: AppConfig): string {
   if (localTranscriptionEnabled(config)) {
-    return "Mídias não ficam guardadas. Transcrição local no Zapiro.";
+    return "Sem guardar mídias. Transcrição local no Zapiro.";
   }
   if (config.transcribeUrl) {
-    return "Mídias não ficam guardadas. Transcrição por serviço externo.";
+    return "Sem guardar mídias. Transcrição: serviço externo.";
   }
   if (config.transcribeProvider === "deepgram") {
-    return "Mídias não ficam guardadas. Transcrição externa pelo Deepgram.";
+    return "Sem guardar mídias. Transcrição: Deepgram (externa).";
   }
   if (config.transcribeProvider === "openai") {
-    return "Mídias não ficam guardadas. Transcrição externa pela OpenAI.";
+    return "Sem guardar mídias. Transcrição: OpenAI (externa).";
   }
-  return "Mídias não ficam guardadas. Transcrição desativada.";
+  return "Sem guardar mídias. Transcrição desativada.";
 }
 
 function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
@@ -1120,7 +1120,7 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
       <div>
         <h2 id="outbound-webhook-title">Webhook de saída</h2>
         <div class="privacy-info-row">
-          <p>Avisa sua URL quando chega mensagem nova, sem enviar o conteúdo.</p>
+          <p>Avisa sua URL, sem enviar o conteúdo.</p>
           ${renderInfoTooltip({
             id: "outbound-webhook-intro-tooltip",
             label: "Entenda como o webhook de saída funciona",
@@ -1162,7 +1162,7 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
           <span><strong>Somente quando eu for mencionado diretamente</strong></span>
         </label>
         <div class="privacy-info-row">
-          <p class="small muted">Menções gerais como @todos não contam.</p>
+          <p class="small muted">Menções gerais não contam.</p>
           ${renderInfoTooltip({
             id: "outbound-webhook-mentions-tooltip",
             label: "Entenda como funciona o filtro de menções diretas",
@@ -1179,7 +1179,7 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
       ${lastDelivery}
       <p class="small muted">Falhas consecutivas: <strong>${data.consecutiveFailures}</strong></p>
       <div class="privacy-info-row">
-        <p class="small muted">Os avisos são assinados e o histórico não guarda o conteúdo.</p>
+        <p class="small muted">Avisos assinados; histórico sem conteúdo.</p>
         ${renderInfoTooltip({
           id: "outbound-webhook-signing-tooltip",
           label: "Entenda a assinatura e o histórico do webhook",
@@ -1222,7 +1222,7 @@ function renderPrivacyTab(input: {
         <span class="open-source-card-kicker">Open source · Licença MIT</span>
         <h2 id="open-source-panel-title">Código aberto para você auditar ou rodar no seu servidor</h2>
         <div class="privacy-info-row">
-          <p>Audite o código no GitHub ou rode o Zapiro no seu servidor.</p>
+          <p>Audite ou hospede no seu servidor.</p>
           ${renderInfoTooltip({
             id: "privacy-open-source-tooltip",
             label: "Entenda a licença e o código aberto do Zapiro",
@@ -1239,7 +1239,6 @@ function renderPrivacyTab(input: {
       <div class="panel-card-head">
         <div>
           <h2>Sincronizar histórico</h2>
-          <p>Pede ao celular as mensagens recentes das conversas liberadas.</p>
         </div>
       </div>
       <div class="danger-actions">

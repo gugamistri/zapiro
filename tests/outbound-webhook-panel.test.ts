@@ -180,10 +180,10 @@ describe("painel do webhook de saída", () => {
     expect(urlPanel).toContain("redirecionamentos não são seguidos");
     expect(html).toContain('aria-describedby="outbound-webhook-url-hint outbound-webhook-url-tooltip"');
     const visible = visibleWithoutPanels(html);
-    expect(visible).toContain("Avisa sua URL quando chega mensagem nova, sem enviar o conteúdo.");
+    expect(visible).toContain("Avisa sua URL, sem enviar o conteúdo.");
     expect(visible).toContain("Use uma URL HTTPS pública.");
-    expect(visible).toContain("Menções gerais como @todos não contam.");
-    expect(visible).toContain("Os avisos são assinados e o histórico não guarda o conteúdo.");
+    expect(visible).toContain("Menções gerais não contam.");
+    expect(visible).toContain("Avisos assinados; histórico sem conteúdo.");
     expect(visible).not.toContain("Menção direta é típica de grupos");
     expect(visible).not.toContain("não leva texto, mídia, legenda nem telefone do remetente");
     expect(visible).not.toContain("O payload é assinado com HMAC-SHA256");

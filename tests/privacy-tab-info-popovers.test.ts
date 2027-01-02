@@ -124,22 +124,20 @@ describe("aba Privacidade com popovers reutilizados", () => {
     const html = renderPrivacyHtml();
     const visible = visibleWithoutPanels(html);
 
+    expect(visible).not.toContain("Pede ao celular as mensagens recentes das conversas liberadas.");
+    const syncPanel = extractPanel(html, "sync-history-tooltip");
+    expect(syncPanel).toContain("A referência técnica (identificador, direção e horário, sem conteúdo)");
+    expect(syncPanel).toContain("memória temporária");
     const cases: Array<{ id: string; summary: string; details: string[]; hiddenFromVisible: string[] }> = [
       {
-        id: "sync-history-tooltip",
-        summary: "Pede ao celular as mensagens recentes das conversas liberadas.",
-        details: ["A referência técnica (identificador, direção e horário, sem conteúdo)", "memória temporária"],
-        hiddenFromVisible: ["A referência técnica (identificador, direção e horário, sem conteúdo)"],
-      },
-      {
         id: "privacy-open-source-tooltip",
-        summary: "Audite o código no GitHub ou rode o Zapiro no seu servidor.",
+        summary: "Audite ou hospede no seu servidor.",
         details: ["projeto open source sob licença MIT", "self-hosted"],
         hiddenFromVisible: ["projeto open source sob licença MIT"],
       },
       {
         id: "outbound-webhook-intro-tooltip",
-        summary: "Avisa sua URL quando chega mensagem nova, sem enviar o conteúdo.",
+        summary: "Avisa sua URL, sem enviar o conteúdo.",
         details: ["não leva texto, mídia, legenda nem telefone do remetente", "chat_id", "get_messages", "60 segundos"],
         hiddenFromVisible: ["não leva texto, mídia, legenda nem telefone do remetente"],
       },
@@ -151,19 +149,19 @@ describe("aba Privacidade com popovers reutilizados", () => {
       },
       {
         id: "outbound-webhook-mentions-tooltip",
-        summary: "Menções gerais como @todos não contam.",
+        summary: "Menções gerais não contam.",
         details: ["Menção direta é típica de grupos", "@todos", "@all"],
         hiddenFromVisible: ["Menção direta é típica de grupos"],
       },
       {
         id: "outbound-webhook-signing-tooltip",
-        summary: "Os avisos são assinados e o histórico não guarda o conteúdo.",
+        summary: "Avisos assinados; histórico sem conteúdo.",
         details: ["HMAC-SHA256", "300 segundos", "20 entregas", "nunca inclui o conteúdo"],
         hiddenFromVisible: ["HMAC-SHA256"],
       },
       {
         id: "privacy-media-tooltip",
-        summary: "Mídias não ficam guardadas. Transcrição desativada.",
+        summary: "Sem guardar mídias. Transcrição desativada.",
         details: ["Imagens, vídeos, áudios, documentos e figurinhas não ficam guardados", "nenhum áudio é enviado a terceiros"],
         hiddenFromVisible: ["Imagens, vídeos, áudios, documentos e figurinhas não ficam guardados"],
       },
@@ -239,32 +237,32 @@ describe("aba Privacidade com popovers reutilizados", () => {
     }> = [
       {
         config: { transcribeUrl: "http://transcribe-tinyasr:8000", transcribeProvider: "none" },
-        summary: "Mídias não ficam guardadas. Transcrição local no Zapiro.",
+        summary: "Sem guardar mídias. Transcrição local no Zapiro.",
         details: ["TinyASR local", "Apache 2.0", "Silero VAD"],
       },
       {
         config: { transcribeUrl: "http://transcribe:8000", transcribeProvider: "none" },
-        summary: "Mídias não ficam guardadas. Transcrição local no Zapiro.",
+        summary: "Sem guardar mídias. Transcrição local no Zapiro.",
         details: ["Whisper local", "sem serviço externo"],
       },
       {
         config: { transcribeUrl: "https://transcribe.example.test", transcribeProvider: "none" },
-        summary: "Mídias não ficam guardadas. Transcrição por serviço externo.",
+        summary: "Sem guardar mídias. Transcrição: serviço externo.",
         details: ["serviço configurado pelo operador (externo)", "buffer em memória é zerado"],
       },
       {
         config: { transcribeProvider: "deepgram", transcribeUrl: null },
-        summary: "Mídias não ficam guardadas. Transcrição externa pelo Deepgram.",
+        summary: "Sem guardar mídias. Transcrição: Deepgram (externa).",
         details: ["Deepgram (serviço externo)", "pt-BR", "buffer em memória é zerado"],
       },
       {
         config: { transcribeProvider: "openai", transcribeUrl: null },
-        summary: "Mídias não ficam guardadas. Transcrição externa pela OpenAI.",
+        summary: "Sem guardar mídias. Transcrição: OpenAI (externa).",
         details: ["OpenAI / Whisper (serviço externo)", "português", "buffer em memória é zerado"],
       },
       {
         config: { transcribeProvider: "none", transcribeUrl: null },
-        summary: "Mídias não ficam guardadas. Transcrição desativada.",
+        summary: "Sem guardar mídias. Transcrição desativada.",
         details: ["nenhum áudio é enviado a terceiros"],
       },
     ];
@@ -283,6 +281,13 @@ describe("aba Privacidade com popovers reutilizados", () => {
 
   it("preserva CSS mobile e seletores do JS do tooltip existente", () => {
     const css = readFileSync(join(ROOT, "public/styles.css"), "utf8");
+    const rowBlock = /\.privacy-info-row\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(rowBlock).toContain("flex-wrap: nowrap");
+    const rowTextBlock = /\.privacy-info-row > p,\s*\.privacy-info-row > span\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(rowTextBlock).toContain("flex: 0 1 auto");
+    expect(rowTextBlock).toContain("min-width: 0");
+    const rowInfoBlock = /\.privacy-info-row > \.sync-history-info\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(rowInfoBlock).toContain("flex-shrink: 0");
     const tooltipBlock = /\.sync-history-tooltip\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
     expect(tooltipBlock).toContain("position: fixed");
     expect(tooltipBlock).toContain("overflow-wrap: anywhere");

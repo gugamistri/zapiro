@@ -7108,7 +7108,7 @@ button.conn-pill-btn:focus-visible {
 
 .privacy-info-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 0.35rem;
   min-width: 0;
@@ -7116,7 +7116,13 @@ button.conn-pill-btn:focus-visible {
 
 .privacy-info-row > p,
 .privacy-info-row > span {
+  flex: 0 1 auto;
+  min-width: 0;
   margin: 0;
+}
+
+.privacy-info-row > .sync-history-info {
+  flex-shrink: 0;
 }
 
 .sync-history-info-trigger {
