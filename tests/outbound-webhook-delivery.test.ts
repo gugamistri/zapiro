@@ -277,7 +277,9 @@ describe("entrega do webhook de saída", () => {
     const timestamp = call.headers["X-Zapiro-Timestamp"]!;
     expect(timestamp).toMatch(/^\d+$/);
     expect(call.headers["X-Zapiro-Signature"]).toBe(signOutboundWebhook(secret, timestamp, call.body));
-    const expected = `v1=${createHmac("sha256", secret).update(`${timestamp}.${call.body}`).digest("hex")}`;
+    const expected = `t=${timestamp},v1=${createHmac("sha256", secret).update(`${timestamp}.${call.body}`).digest("hex")}`;
+    expect(call.headers["X-Zapiro-Signature"]).toMatch(/^t=\d{10},v1=[0-9a-f]{64}$/);
+    expect(call.headers["X-Zapiro-Signature"]!.startsWith(`t=${timestamp},`)).toBe(true);
     expect(timingSafeEqual(Buffer.from(call.headers["X-Zapiro-Signature"]!), Buffer.from(expected))).toBe(true);
 
     // Conteúdo, mídia e JID do remetente nunca aparecem no payload nem nas tabelas.

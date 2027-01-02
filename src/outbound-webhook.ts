@@ -130,12 +130,12 @@ export function maskOutboundWebhookSecret(secret: string): string {
   return `whsec_…${secret.slice(-4)}`;
 }
 
-/** Assinatura `v1=` + HMAC-SHA256 hex de `${timestamp}.${rawBody}` usando o segredo whsec_ como chave. */
+/** Assinatura no formato Stripe: `t=<segundos Unix>,v1=<HMAC-SHA256 hex de "${t}.${rawBody}">` usando o segredo whsec_ como chave. */
 export function signOutboundWebhook(secret: string, timestamp: string | number, rawBody: string): string {
   const digest = createHmac("sha256", secret)
     .update(`${timestamp}.${rawBody}`, "utf8")
     .digest("hex");
-  return `v1=${digest}`;
+  return `t=${timestamp},v1=${digest}`;
 }
 
 export function buildMessageReceivedPayload(input: {

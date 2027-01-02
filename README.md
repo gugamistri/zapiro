@@ -59,7 +59,7 @@ Headers enviados no `POST` (`Content-Type: application/json; charset=utf-8` e `U
 - `X-Zapiro-Event`: `message.received` ou `webhook.test`
 - `X-Zapiro-Delivery`: o mesmo `delivery_id` do corpo
 - `X-Zapiro-Timestamp`: segundos Unix em decimal
-- `X-Zapiro-Signature`: `v1=` + HMAC-SHA256 em hexadecimal de `` `${timestamp}.${rawBody}` ``, usando o segredo `whsec_...` como chave
+- `X-Zapiro-Signature`: no formato Stripe, `t=<segundos Unix>,v1=<HMAC-SHA256 em hexadecimal de "<t>.<corpo bruto>">`, usando o segredo `whsec_...` como chave. O `t` é o mesmo valor de `X-Zapiro-Timestamp`
 
 `message.received`:
 
@@ -99,16 +99,19 @@ Compare sempre com `timingSafeEqual` e recuse timestamps fora da janela de 300 s
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 export function verifyZapiroWebhook(rawBody, headers, secret) {
-  const timestamp = headers["x-zapiro-timestamp"];
-  const signature = headers["x-zapiro-signature"];
-  if (!/^\d+$/.test(timestamp) || !signature) return false;
+  const signature = String(headers["x-zapiro-signature"] ?? "");
+  const parts = Object.fromEntries(signature.split(",").map((part) => {
+    const i = part.indexOf("=");
+    return i < 0 ? [part, ""] : [part.slice(0, i).trim(), part.slice(i + 1).trim()];
+  }));
+  const timestamp = parts.t;
+  const v1 = parts.v1;
+  if (!timestamp || !/^\d+$/.test(timestamp) || !v1 || !/^[0-9a-f]{64}$/.test(v1)) return false;
   if (Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp)) > 300) return false;
-  const expected = "v1=" + createHmac("sha256", secret)
+  const expected = createHmac("sha256", secret)
     .update(`${timestamp}.${rawBody}`, "utf8")
     .digest("hex");
-  const a = Buffer.from(signature);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
+  return timingSafeEqual(Buffer.from(v1, "hex"), Buffer.from(expected, "hex"));
 }
 ```
 
