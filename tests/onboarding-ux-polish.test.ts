@@ -264,10 +264,15 @@ describe("Agentes: always-on, guia compacto, rodapé simples e plural correto", 
     expect(text).toContain("configurações de conectores do assistente");
     expect(text).not.toMatch(/\bMCP\b/);
     expect(text).toContain(
-      "exatamente 10 ações: listar tags, listar conversas, ler, buscar, sincronizar histórico, ver ou transcrever mídia, enviar mensagens, enviar imagens ou PDF, preparar link para enviar arquivo e enviar feedback",
+      "exatamente 12 ações: listar tags, gerenciar tags, atribuir ou remover tags de conversas e grupos, listar conversas, ler, buscar, sincronizar histórico, ver ou transcrever mídia, enviar mensagens, enviar imagens ou PDF, preparar link para enviar arquivo e enviar feedback",
     );
+    expect(text).toContain("Tags nunca mudam permissões");
+    expect(text).toContain("permissões só podem ser alteradas aqui neste painel autenticado");
+    expect(html).not.toMatch(/\bRAM\b/);
     for (const tool of [
       "list_tags",
+      "manage_tags",
+      "tag_chats",
       "list_chats",
       "get_messages",
       "search_messages",

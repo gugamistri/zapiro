@@ -651,7 +651,7 @@ export function securityPage(config: AppConfig, isLoggedIn = false): string {
               </tr>
               <tr>
                 <td><strong>Isolamento das ferramentas do agente</strong></td>
-                <td>São 10 tools: <code>list_tags</code>, <code>list_chats</code>, <code>get_messages</code>, <code>search_messages</code>, <code>send_message</code>, <code>send_media</code>, <code>prepare_media_upload</code>, <code>sync_chat_history</code>, <code>get_media</code> e <code>send_feedback</code>. Nenhuma tool consegue alterar permissões ou modo da conta.</td>
+                <td>São 12 tools: <code>list_tags</code>, <code>manage_tags</code>, <code>tag_chats</code>, <code>list_chats</code>, <code>get_messages</code>, <code>search_messages</code>, <code>send_message</code>, <code>send_media</code>, <code>prepare_media_upload</code>, <code>sync_chat_history</code>, <code>get_media</code> e <code>send_feedback</code>. Nenhuma tool consegue alterar permissões ou modo da conta; tags servem apenas para organização.</td>
               </tr>
               <tr>
                 <td><strong>Travas fixas de envio</strong></td>

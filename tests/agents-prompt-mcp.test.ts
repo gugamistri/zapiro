@@ -289,7 +289,7 @@ describe("servidor MCP: instructions e prompts", () => {
     }
   });
 
-  it("prompts/list traz os 3 prompts, prompts/get inclui o assunto e tools/list mantém exatamente 10 ferramentas", async () => {
+  it("prompts/list traz os 3 prompts, prompts/get inclui o assunto e tools/list mantém exatamente 12 ferramentas", async () => {
     const cookie = await login("prompts@example.com");
     const token = await oauthToken(cookie);
 
@@ -317,7 +317,7 @@ describe("servidor MCP: instructions e prompts", () => {
     const tools = parseMcp((await mcp(token, "tools/list")).text);
     const names = (tools.result.tools as Array<{ name: string }>).map((tool) => tool.name).sort();
     expect(names).toEqual([...MCP_TOOL_NAMES].sort());
-    expect(tools.result.tools).toHaveLength(10);
+    expect(tools.result.tools).toHaveLength(12);
   });
 });
 

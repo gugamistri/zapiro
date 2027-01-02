@@ -1,19 +1,33 @@
 import { createServer, type Server } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
-import { createTestAuth } from "../src/auth.js";
+import { createTestAuth, testAuthCookie } from "../src/auth.js";
 import { loadConfig } from "../src/config.js";
 import { encryptText, sha256Hex } from "../src/crypto.js";
 import { migrate, type Db } from "../src/db.js";
 import type { ParsedMessage } from "../src/events.js";
 import { MemoryMessageCache } from "../src/message-cache.js";
 import { startPhonePairing } from "../src/pairing.js";
+import type { RateLimitOptions } from "../src/rate-limit.js";
 import { Store } from "../src/store.js";
 import {
+  TAG_ERROR_ACTION_INVALID,
+  TAG_ERROR_ADD_REMOVE_OVERLAP,
+  TAG_ERROR_ASSISTANT_DISABLED,
+  TAG_ERROR_CHAT_INVALID,
   TAG_ERROR_CHAT_TAGS_MISMATCH,
   TAG_ERROR_FILTER_INVALID,
+  TAG_ERROR_IDENTIFIER,
+  TAG_ERROR_INVALID_DATA,
   TAG_ERROR_MATCH_INVALID,
   TAG_ERROR_MATCH_WITHOUT_TAGS,
+  TAG_ERROR_NO_CHATS,
+  TAG_ERROR_NO_TAGS,
+  TAG_ERROR_NOT_FOUND,
+  TAG_ERROR_RATE_LIMIT,
+  TAG_ERROR_TOO_MANY_MCP,
+  TAG_ERROR_WEBHOOK_FILTER_DELETE,
+  TAG_ERROR_WEBHOOK_FILTER_LINK,
 } from "../src/tags.js";
 import { createTranscriber } from "../src/transcribe.js";
 import { FakeWuzapi } from "./fake-wuzapi.js";
@@ -22,6 +36,7 @@ import { createPgliteDb } from "./pglite-db.js";
 const CHAT_A = "5511911111111@s.whatsapp.net";
 const CHAT_B = "5511922222222@s.whatsapp.net";
 const CHAT_C = "5511933333333@s.whatsapp.net";
+const GROUP_A = "120363000000000099@g.us";
 const LID_A = "300000000000001@lid";
 
 interface Ctx {
@@ -32,6 +47,8 @@ interface Ctx {
   server: Server;
   base: string;
   transcriber: { calls: number };
+  clock: { now: number };
+  rateLimit: RateLimitOptions;
 }
 
 interface LogRow {
@@ -87,10 +104,12 @@ beforeEach(async () => {
     }),
     cache,
   );
-  const app = createApp({ config, store, auth: createTestAuth() });
+  const clock = { now: Date.now() };
+  const rateLimit: RateLimitOptions = { now: () => clock.now, limits: {} };
+  const app = createApp({ config, store, auth: createTestAuth(), rateLimit });
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
-  ctx = { db, store, wuz, cache, server, base, transcriber };
+  ctx = { db, store, wuz, cache, server, base, transcriber, clock, rateLimit };
 });
 
 afterEach(async () => {
@@ -206,14 +225,63 @@ async function ingestMessage(
   return stored;
 }
 
-async function tokenFor(userId: string, scope: string): Promise<string> {
+async function tokenFor(
+  userId: string,
+  scope: string,
+  options: { clientId?: string; clientName?: string } = {},
+): Promise<string> {
   const token = "tok-" + Math.random().toString(36).slice(2) + "-" + Date.now();
+  const clientId = options.clientId ?? "client-tags-test";
+  if (options.clientName !== undefined) {
+    await ctx.db.query(
+      `INSERT INTO oauth_clients (client_id, client_name, redirect_uris)
+       VALUES ($1, $2, '["http://localhost/callback"]')
+       ON CONFLICT (client_id) DO UPDATE SET client_name = EXCLUDED.client_name`,
+      [clientId, options.clientName],
+    );
+  }
   await ctx.db.query(
     `INSERT INTO oauth_tokens (token_hash, refresh_hash, client_id, user_id, resource, scope, expires_at)
      VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '1 day')`,
-    [sha256Hex(token), sha256Hex(token + "-refresh"), "client-tags-test", userId, ctx.base + "/mcp", scope],
+    [sha256Hex(token), sha256Hex(token + "-refresh"), clientId, userId, ctx.base + "/mcp", scope],
   );
   return token;
+}
+
+function parseRateLimitError(result: { content: Array<{ text: string }> }): { error: string; retry_after: number } {
+  const body = JSON.parse(result.content[0]!.text) as { error: string; retry_after: number };
+  expect(body.error).toBe(TAG_ERROR_RATE_LIMIT);
+  expect(Number.isInteger(body.retry_after)).toBe(true);
+  expect(body.retry_after).toBeGreaterThan(0);
+  return body;
+}
+
+async function postPanelTag(email: string, fields: Record<string, string>) {
+  const params = new URLSearchParams(fields);
+  return fetch(`${ctx.base}/settings/tags`, {
+    method: "POST",
+    headers: {
+      origin: new URL(ctx.base).origin,
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: testAuthCookie(email),
+    },
+    body: params.toString(),
+    redirect: "manual",
+  });
+}
+
+async function postPanelTagUpdate(email: string, fields: Record<string, string>) {
+  const params = new URLSearchParams(fields);
+  return fetch(`${ctx.base}/settings/tags/update`, {
+    method: "POST",
+    headers: {
+      origin: new URL(ctx.base).origin,
+      "content-type": "application/x-www-form-urlencoded",
+      cookie: testAuthCookie(email),
+    },
+    body: params.toString(),
+    redirect: "manual",
+  });
 }
 
 async function callTool(token: string, name: string, args: Record<string, unknown>) {
@@ -760,5 +828,895 @@ describe("telemetria MCP de tags", () => {
     }
     expect(dump).not.toMatch(/@(s\.whatsapp\.net|g\.us|lid|broadcast)/);
     expect(dump).not.toMatch(/\b\d{8,}\b/);
+  });
+});
+
+describe("manage_tags", () => {
+  it("expõe anotações fixas, cria de forma idempotente, renomeia e recorre com mensagens exatas", async () => {
+    const user = await seedConnected("manage-tags@example.com");
+    const clientId = "client-manage-tags";
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send", {
+      clientId,
+      clientName: "Assistente Tags",
+    });
+
+    const tools = await listTools(token);
+    const manage = tools.find((tool) => tool.name === "manage_tags");
+    expect(manage?.annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    });
+    expect(manage?.inputSchema?.properties?.action).toMatchObject({
+      type: "string",
+      enum: ["create", "rename", "recolor", "delete"],
+    });
+
+    const created = await callJson(token, "manage_tags", { action: "create", name: "Família", color: "rose" });
+    expect(created).toEqual({
+      ok: true,
+      created: true,
+      tag: { tag_id: expect.any(String), name: "Família", color: "rose" },
+    });
+    const tagId = created.tag.tag_id as string;
+    expect((await ctx.store.listTags(user.id))[0]).toMatchObject({
+      id: tagId,
+      name: "Família",
+      color_key: "rose",
+      created_by: "assistant",
+      created_by_client_name: "Assistente Tags",
+    });
+    expect(await ctx.store.getAssistantTagActivity(user.id)).toMatchObject({
+      action: "create",
+      changed_count: 1,
+      client_name: "Assistente Tags",
+    });
+
+    const repeated = await callJson(token, "manage_tags", { action: "create", name: "família" });
+    expect(repeated).toEqual({
+      ok: true,
+      created: false,
+      tag: { tag_id: tagId, name: "Família", color: "rose" },
+    });
+    expect(repeated.note).toBeUndefined();
+    expect(await ctx.store.listTags(user.id)).toHaveLength(1);
+
+    const mismatch = await callJson(token, "manage_tags", { action: "create", name: "FAMÍLIA", color: "blue" });
+    expect(mismatch).toMatchObject({
+      ok: true,
+      created: false,
+      tag: { tag_id: tagId, name: "Família", color: "rose" },
+    });
+    expect(mismatch.note).toContain("recolor");
+
+    const hex = await callJson(token, "manage_tags", { action: "create", name: "Trabalho", color: "#0ea5e9" });
+    expect(hex.tag).toMatchObject({ name: "Trabalho", color: "#0EA5E9" });
+
+    const renamedById = await callJson(token, "manage_tags", {
+      action: "rename",
+      tag_id: tagId,
+      new_name: "Casa",
+    });
+    expect(renamedById).toEqual({
+      ok: true,
+      changed: true,
+      tag: { tag_id: tagId, name: "Casa", color: "rose" },
+    });
+    const renamedSame = await callJson(token, "manage_tags", {
+      action: "rename",
+      tag_id: tagId,
+      new_name: "Casa",
+    });
+    expect(renamedSame).toMatchObject({ ok: true, changed: false });
+    const renamedByName = await callJson(token, "manage_tags", {
+      action: "rename",
+      name: "casa",
+      new_name: "Lar",
+    });
+    expect(renamedByName.tag.name).toBe("Lar");
+    const caseOnly = await callJson(token, "manage_tags", {
+      action: "rename",
+      tag_id: tagId,
+      new_name: "LAR",
+    });
+    expect(caseOnly).toMatchObject({ ok: true, changed: true });
+    expect(caseOnly.tag.name).toBe("LAR");
+
+    const conflict = await callTool(token, "manage_tags", {
+      action: "rename",
+      tag_id: tagId,
+      new_name: "Trabalho",
+    });
+    expect(conflict.isError).toBe(true);
+    expect(conflict.content[0]?.text).toBe("Já existe uma tag com esse nome.");
+
+    for (const args of [
+      { action: "rename", new_name: "X" },
+      { action: "rename", tag_id: tagId, name: "LAR", new_name: "X" },
+      { action: "rename", tag_id: "", name: "Foo", new_name: "X" },
+      { action: "recolor", color: "blue" },
+    ]) {
+      const result = await callTool(token, "manage_tags", args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toBe("Informe tag_id ou name, apenas um dos dois.");
+    }
+    const emptyIdWithName = await callTool(token, "manage_tags", {
+      action: "delete",
+      tag_id: "",
+      name: "Foo",
+      confirm: true,
+    });
+    expect(emptyIdWithName.isError).toBe(true);
+    expect(emptyIdWithName.content[0]?.text).toBe(TAG_ERROR_IDENTIFIER);
+
+    const recolored = await callJson(token, "manage_tags", {
+      action: "recolor",
+      tag_id: tagId,
+      color: "blue",
+    });
+    expect(recolored).toEqual({
+      ok: true,
+      changed: true,
+      tag: { tag_id: tagId, name: "LAR", color: "blue" },
+    });
+    const recoloredSame = await callJson(token, "manage_tags", {
+      action: "recolor",
+      name: "lar",
+      color: "blue",
+    });
+    expect(recoloredSame).toMatchObject({ ok: true, changed: false });
+    const noColor = await callTool(token, "manage_tags", { action: "recolor", tag_id: tagId });
+    expect(noColor.isError).toBe(true);
+    expect(noColor.content[0]?.text).toBe("Cor inválida. Use uma cor da paleta ou um hex #RRGGBB.");
+
+    for (const args of [{}, { action: "remove", tag_id: tagId }]) {
+      const result = await callTool(token, "manage_tags", args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toBe(TAG_ERROR_ACTION_INVALID);
+    }
+    const extra = await callTool(token, "manage_tags", {
+      action: "create",
+      name: "Extra",
+      confirm: true,
+    });
+    expect(extra.isError).toBe(true);
+    expect(extra.content[0]?.text).toBe(TAG_ERROR_INVALID_DATA);
+    const wrongType = await callTool(token, "manage_tags", {
+      action: "delete",
+      tag_id: tagId,
+      confirm: "true",
+    });
+    expect(wrongType.isError).toBe(true);
+    expect(wrongType.content[0]?.text).toBe(TAG_ERROR_INVALID_DATA);
+    const wrongNameType = await callTool(token, "manage_tags", {
+      action: "create",
+      name: 123,
+    });
+    expect(wrongNameType.isError).toBe(true);
+    expect(wrongNameType.content[0]?.text).toBe("O nome da tag é inválido.");
+
+    expect(await ctx.store.getAssistantTagActivity(user.id)).toMatchObject({
+      action: "recolor",
+      changed_count: 1,
+      client_name: "Assistente Tags",
+    });
+  });
+
+  it("confirma exclusão, recusa tag no filtro do webhook, conta só conversas legíveis e limita 10 exclusões por hora", async () => {
+    const user = await seedConnected("delete-tags@example.com");
+    await seedChat(user.id, CHAT_A);
+    await seedChat(user.id, CHAT_B);
+    await seedChat(user.id, CHAT_C);
+    await ctx.store.setChatPermission(user.id, CHAT_C, "blocked");
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send", {
+      clientId: "client-delete-tags",
+      clientName: "Assistente Exclusão",
+    });
+    const familia = await createTag(user.id, "Família", "rose");
+    await assign(user.id, [CHAT_A, CHAT_B, CHAT_C], [familia.id]);
+
+    const preview = await callJson(token, "manage_tags", { action: "delete", tag_id: familia.id });
+    expect(preview).toEqual({
+      ok: true,
+      deleted: false,
+      confirmation_required: true,
+      affected_chats: 2,
+      message: "Excluir esta tag remove seus vínculos. Confirme somente se o usuário pediu a exclusão.",
+    });
+    expect(await ctx.store.listTags(user.id)).toHaveLength(1);
+
+    // Sem confirmar não consome a cota de exclusões.
+    for (let i = 0; i < 10; i += 1) {
+      const repeat = await callJson(token, "manage_tags", { action: "delete", name: "família" });
+      expect(repeat.confirmation_required).toBe(true);
+    }
+    expect(await ctx.store.getAssistantTagActivity(user.id)).toBeNull();
+
+    const missing = await callJson(token, "manage_tags", {
+      action: "delete",
+      tag_id: "nao-existe",
+      confirm: true,
+    });
+    expect(missing).toEqual({ ok: true, deleted: false });
+    const missingByName = await callJson(token, "manage_tags", { action: "delete", name: "Inexistente" });
+    expect(missingByName).toEqual({ ok: true, deleted: false });
+
+    const deleted = await callJson(token, "manage_tags", { action: "delete", tag_id: familia.id, confirm: true });
+    expect(deleted).toEqual({ ok: true, deleted: true });
+    expect(await ctx.store.listTags(user.id)).toHaveLength(0);
+    expect(await ctx.store.getAssistantTagActivity(user.id)).toMatchObject({
+      action: "delete",
+      changed_count: 1,
+      client_name: "Assistente Exclusão",
+    });
+    const deletedAgain = await callJson(token, "manage_tags", {
+      action: "delete",
+      tag_id: familia.id,
+      confirm: true,
+    });
+    expect(deletedAgain).toEqual({ ok: true, deleted: false });
+
+    // Tag usada no filtro do webhook é recusada com ou sem confirmação.
+    const protectedTag = await createTag(user.id, "Avisos", "amber");
+    await seedWebhookFilter(user.id, [protectedTag.id]);
+    for (const args of [
+      { action: "delete", tag_id: protectedTag.id },
+      { action: "delete", tag_id: protectedTag.id, confirm: true },
+      { action: "delete", name: "avisos", confirm: true },
+    ]) {
+      const result = await callTool(token, "manage_tags", args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toBe(TAG_ERROR_WEBHOOK_FILTER_DELETE);
+    }
+    await ctx.db.query("UPDATE outbound_webhooks SET allow_assistant_tag_changes = TRUE WHERE user_id = $1", [user.id]);
+    const stillProtected = await callTool(token, "manage_tags", {
+      action: "delete",
+      tag_id: protectedTag.id,
+      confirm: true,
+    });
+    expect(stillProtected.isError).toBe(true);
+    expect(stillProtected.content[0]?.text).toBe(TAG_ERROR_WEBHOOK_FILTER_DELETE);
+    expect((await ctx.store.listTags(user.id)).map((tag) => tag.id)).toContain(protectedTag.id);
+  });
+
+  it("limita a 10 exclusões efetivas por hora sem consumir cota em falhas e libera após a janela", async () => {
+    const user = await seedConnected("delete-quota@example.com");
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send");
+    const tags = [];
+    for (let i = 0; i < 11; i += 1) {
+      tags.push(await createTag(user.id, `Excluir ${i}`, "slate"));
+    }
+    for (let i = 0; i < 9; i += 1) {
+      const result = await callJson(token, "manage_tags", {
+        action: "delete",
+        tag_id: tags[i]!.id,
+        confirm: true,
+      });
+      expect(result).toEqual({ ok: true, deleted: true });
+    }
+    // Prévia sem confirmação e tag inexistente não gastam a cota.
+    await callJson(token, "manage_tags", { action: "delete", tag_id: tags[9]!.id });
+    await callJson(token, "manage_tags", { action: "delete", tag_id: "nao-existe", confirm: true });
+    expect(
+      await callJson(token, "manage_tags", { action: "delete", tag_id: tags[9]!.id, confirm: true }),
+    ).toEqual({ ok: true, deleted: true });
+
+    const limited = await callTool(token, "manage_tags", {
+      action: "delete",
+      tag_id: tags[10]!.id,
+      confirm: true,
+    });
+    expect(limited.isError).toBe(true);
+    parseRateLimitError(limited);
+    expect((await ctx.store.listTags(user.id)).map((tag) => tag.id)).toContain(tags[10]!.id);
+
+    // Com a cota de exclusões esgotada, a checagem barra antes de consultar o banco.
+    const missing = await callTool(token, "manage_tags", {
+      action: "delete",
+      tag_id: "continua-nao-existe",
+      confirm: true,
+    });
+    expect(missing.isError).toBe(true);
+    parseRateLimitError(missing);
+
+    ctx.clock.now += 60 * 60 * 1000 + 1;
+    const afterWindow = await callJson(token, "manage_tags", {
+      action: "delete",
+      tag_id: tags[10]!.id,
+      confirm: true,
+    });
+    expect(afterWindow).toEqual({ ok: true, deleted: true });
+  });
+
+  it("serializa exclusões concorrentes confirmadas do mesmo tag_id e conta só uma na cota", async () => {
+    const user = await seedConnected("delete-concurrent@example.com");
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send");
+    const target = await createTag(user.id, "Alvo Concorrente", "rose");
+    const extras = [];
+    for (let i = 0; i < 10; i += 1) {
+      extras.push(await createTag(user.id, `Extra ${i}`, "slate"));
+    }
+
+    const [first, second] = await Promise.all([
+      callTool(token, "manage_tags", { action: "delete", tag_id: target.id, confirm: true }),
+      callTool(token, "manage_tags", { action: "delete", tag_id: target.id, confirm: true }),
+    ]);
+    expect(first!.isError).toBeFalsy();
+    expect(second!.isError).toBeFalsy();
+    const deletedFlags = [first!, second!]
+      .map((result) => (JSON.parse(result.content[0]!.text) as { deleted: boolean }).deleted)
+      .sort();
+    expect(deletedFlags).toEqual([false, true]);
+    expect(await ctx.store.listTags(user.id)).not.toContainEqual(expect.objectContaining({ id: target.id }));
+
+    // Apenas 1 unidade foi consumida: restam 9 exclusões até o limite de 10/h.
+    for (let i = 0; i < 9; i += 1) {
+      expect(
+        await callJson(token, "manage_tags", { action: "delete", tag_id: extras[i]!.id, confirm: true }),
+      ).toEqual({ ok: true, deleted: true });
+    }
+    const limited = await callTool(token, "manage_tags", {
+      action: "delete",
+      tag_id: extras[9]!.id,
+      confirm: true,
+    });
+    expect(limited.isError).toBe(true);
+    parseRateLimitError(limited);
+    expect((await ctx.store.listTags(user.id)).map((tag) => tag.id)).toContain(extras[9]!.id);
+  });
+
+  it("não consome cota e não vaza erro bruto quando store.deleteTag falha", async () => {
+    const user = await seedConnected("delete-failure@example.com");
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send", {
+      clientId: "client-delete-failure",
+      clientName: "Assistente Falha",
+    });
+    const target = await createTag(user.id, "TagFalhaSecreta", "rose");
+    const extras = [];
+    for (let i = 0; i < 10; i += 1) {
+      extras.push(await createTag(user.id, `Saudável ${i}`, "slate"));
+    }
+    const rawError = "segredo-bruto-do-postgres-TagFalhaSecreta";
+    vi.spyOn(ctx.store, "deleteTag").mockRejectedValueOnce(new Error(rawError));
+
+    const failed = await callTool(token, "manage_tags", {
+      action: "delete",
+      tag_id: target.id,
+      confirm: true,
+    });
+    expect(failed.isError).toBe(true);
+    expect(failed.content[0]?.text).toBe("Não foi possível atualizar as tags agora. Tente novamente em instantes.");
+    expect(failed.content[0]?.text).not.toContain(rawError);
+
+    const rows = await waitForLogs(1);
+    const failureRow = rows.find((row) => row.tool_name === "manage_tags");
+    expect(failureRow).toMatchObject({
+      outcome: "error",
+      error_code: "tag_internal",
+      client_id: "client-delete-failure",
+      client_name: "Assistente Falha",
+    });
+    const dump = JSON.stringify(rows);
+    expect(dump).not.toContain(rawError);
+    expect(dump).not.toContain("TagFalhaSecreta");
+
+    // A falha não gastou cota: as 10 exclusões seguintes cabem na janela.
+    for (const extra of extras) {
+      expect(
+        await callJson(token, "manage_tags", { action: "delete", tag_id: extra.id, confirm: true }),
+      ).toEqual({ ok: true, deleted: true });
+    }
+    const limited = await callTool(token, "manage_tags", {
+      action: "delete",
+      tag_id: target.id,
+      confirm: true,
+    });
+    expect(limited.isError).toBe(true);
+    parseRateLimitError(limited);
+  });
+
+  it("não zera a nova janela de exclusão quando uma operação cruza o resetAt", async () => {
+    const user = await seedConnected("delete-window-reset@example.com");
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send");
+    const tags = [];
+    for (let i = 0; i < 12; i += 1) {
+      tags.push(await createTag(user.id, `Janela ${i}`, "slate"));
+    }
+    const start = ctx.clock.now;
+    const resetAt = start + 60 * 60_000;
+    expect(
+      await callJson(token, "manage_tags", { action: "delete", tag_id: tags[0]!.id, confirm: true }),
+    ).toEqual({ ok: true, deleted: true });
+
+    ctx.clock.now = resetAt - 1_000;
+    const originalDelete = ctx.store.deleteTag.bind(ctx.store);
+    vi.spyOn(ctx.store, "deleteTag").mockImplementationOnce(async (...args) => {
+      const result = await originalDelete(...args);
+      ctx.clock.now = resetAt + 1;
+      return result;
+    });
+    expect(
+      await callJson(token, "manage_tags", { action: "delete", tag_id: tags[1]!.id, confirm: true }),
+    ).toEqual({ ok: true, deleted: true });
+
+    // A operação que cruzou o resetAt conta na janela nova (1/10).
+    for (let i = 0; i < 9; i += 1) {
+      expect(
+        await callJson(token, "manage_tags", { action: "delete", tag_id: tags[i + 2]!.id, confirm: true }),
+      ).toEqual({ ok: true, deleted: true });
+    }
+    const limited = await callTool(token, "manage_tags", {
+      action: "delete",
+      tag_id: tags[11]!.id,
+      confirm: true,
+    });
+    expect(limited.isError).toBe(true);
+    parseRateLimitError(limited);
+    expect((await ctx.store.listTags(user.id)).map((tag) => tag.id)).toContain(tags[11]!.id);
+  });
+});
+
+describe("tag_chats", () => {
+  it("aplica lote em contatos e grupos, é idempotente, remove e valida entradas", async () => {
+    const user = await seedConnected("tag-chats@example.com");
+    await seedChat(user.id, CHAT_A);
+    await seedChat(user.id, CHAT_B);
+    await seedChat(user.id, GROUP_A, { isGroup: true, name: "Grupo" });
+    const clientId = "client-tag-chats";
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send", {
+      clientId,
+      clientName: "Assistente Lote",
+    });
+    const tools = await listTools(token);
+    const tagChats = tools.find((tool) => tool.name === "tag_chats");
+    expect(tagChats?.annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    expect(tagChats?.inputSchema?.properties?.chat_ids).toMatchObject({
+      type: "array",
+      minItems: 1,
+      maxItems: 20,
+    });
+    expect(tagChats?.inputSchema?.properties?.add).toMatchObject({ maxItems: 8 });
+    expect(tagChats?.inputSchema?.properties?.remove).toMatchObject({ maxItems: 40 });
+
+    const familia = await createTag(user.id, "Família", "rose");
+    await createTag(user.id, "Trabalho", "blue");
+
+    const added = await callJson(token, "tag_chats", {
+      chat_ids: [CHAT_A, CHAT_B, GROUP_A],
+      add: ["família"],
+    });
+    expect(added).toEqual({ ok: true, updated: 3, unchanged: 0, added_links: 3, removed_links: 0 });
+    expect((await ctx.store.getChatTags(user.id, CHAT_A)).map((tag) => tag.id)).toEqual([familia.id]);
+    expect((await ctx.store.getChatTags(user.id, GROUP_A)).map((tag) => tag.id)).toEqual([familia.id]);
+    expect(await ctx.store.getAssistantTagActivity(user.id)).toMatchObject({
+      action: "assign",
+      changed_count: 3,
+      client_name: "Assistente Lote",
+    });
+
+    const repeated = await callJson(token, "tag_chats", {
+      chat_ids: [GROUP_A, CHAT_B, CHAT_A],
+      add: ["FAMÍLIA"],
+    });
+    expect(repeated).toEqual({ ok: true, updated: 0, unchanged: 3, added_links: 0, removed_links: 0 });
+
+    const mixed = await callJson(token, "tag_chats", {
+      chat_ids: [CHAT_A, CHAT_B],
+      add: ["Trabalho"],
+      remove: ["família"],
+    });
+    expect(mixed).toEqual({ ok: true, updated: 2, unchanged: 0, added_links: 2, removed_links: 2 });
+    expect((await ctx.store.getChatTags(user.id, CHAT_A)).map((tag) => tag.name).sort()).toEqual(["Trabalho"]);
+    expect(await ctx.store.getAssistantTagActivity(user.id)).toMatchObject({
+      action: "update_links",
+      changed_count: 2,
+      client_name: "Assistente Lote",
+    });
+
+    const unknown = await callTool(token, "tag_chats", { chat_ids: [CHAT_A], add: ["NaoExiste"] });
+    expect(unknown.isError).toBe(true);
+    expect(unknown.content[0]?.text).toBe(TAG_ERROR_NOT_FOUND);
+    expect(await ctx.store.listTags(user.id)).toHaveLength(2);
+
+    const overlap = await callTool(token, "tag_chats", {
+      chat_ids: [CHAT_A],
+      add: ["Família"],
+      remove: ["família"],
+    });
+    expect(overlap.isError).toBe(true);
+    expect(overlap.content[0]?.text).toBe(TAG_ERROR_ADD_REMOVE_OVERLAP);
+
+    const noTags = await callTool(token, "tag_chats", { chat_ids: [CHAT_A] });
+    expect(noTags.isError).toBe(true);
+    expect(noTags.content[0]?.text).toBe(TAG_ERROR_NO_TAGS);
+
+    const noChats = await callTool(token, "tag_chats", { chat_ids: [], add: ["Família"] });
+    expect(noChats.isError).toBe(true);
+    expect(noChats.content[0]?.text).toBe(TAG_ERROR_NO_CHATS);
+
+    const tooMany = await callTool(token, "tag_chats", {
+      chat_ids: Array.from({ length: 21 }, (_, index) => `551191111${String(index).padStart(4, "0")}@s.whatsapp.net`),
+      add: ["Família"],
+    });
+    expect(tooMany.isError).toBe(true);
+    expect(tooMany.content[0]?.text).toBe(TAG_ERROR_TOO_MANY_MCP);
+
+    const extraField = await callTool(token, "tag_chats", {
+      chat_ids: [CHAT_A],
+      add: ["Família"],
+      client_name: "Outro assistente",
+    });
+    expect(extraField.isError).toBe(true);
+    expect(extraField.content[0]?.text).toBe(TAG_ERROR_INVALID_DATA);
+
+    const wrongType = await callTool(token, "tag_chats", {
+      chat_ids: "5511911111111@s.whatsapp.net",
+      add: ["Família"],
+    });
+    expect(wrongType.isError).toBe(true);
+    expect(wrongType.content[0]?.text).toBe(TAG_ERROR_INVALID_DATA);
+
+    const tooManyAdd = await callTool(token, "tag_chats", {
+      chat_ids: [CHAT_A],
+      add: Array.from({ length: 9 }, (_, index) => `Tag ${index}`),
+    });
+    expect(tooManyAdd.isError).toBe(true);
+    expect(tooManyAdd.content[0]?.text).toBe(TAG_ERROR_INVALID_DATA);
+
+    const emptyItem = await callTool(token, "tag_chats", {
+      chat_ids: [CHAT_A, "  "],
+      add: ["Família"],
+    });
+    expect(emptyItem.isError).toBe(true);
+    expect(emptyItem.content[0]?.text).toBe(TAG_ERROR_INVALID_DATA);
+  });
+
+  it("deduplica aliases e recusa lote inteiro com conversa bloqueada, inexistente ou de outra conta", async () => {
+    const user = await seedConnected("tag-chats-batch@example.com");
+    await seedChat(user.id, CHAT_A);
+    await seedChat(user.id, LID_A);
+    await seedAliasPair(user.id, CHAT_A, LID_A);
+    await seedChat(user.id, CHAT_B);
+    await ctx.store.setChatPermission(user.id, CHAT_B, "blocked");
+    const other = await seedConnected("tag-chats-other@example.com");
+    await seedChat(other.id, CHAT_C);
+    const tag = await createTag(user.id, "Família", "rose");
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send");
+
+    const alias = await callJson(token, "tag_chats", {
+      chat_ids: [CHAT_A, LID_A],
+      add: ["Família"],
+    });
+    expect(alias).toEqual({ ok: true, updated: 1, unchanged: 0, added_links: 1, removed_links: 0 });
+    expect((await ctx.store.getChatTags(user.id, CHAT_A)).map((item) => item.id)).toEqual([tag.id]);
+
+    for (const badChat of [CHAT_B, CHAT_C, "5511999999999@s.whatsapp.net"]) {
+      const result = await callTool(token, "tag_chats", {
+        chat_ids: [CHAT_A, badChat],
+        remove: ["Família"],
+      });
+      expect(result.isError, badChat).toBe(true);
+      expect(result.content[0]?.text, badChat).toBe(TAG_ERROR_CHAT_INVALID);
+    }
+    // Tudo ou nada: a conversa válida do lote inválido não foi alterada.
+    expect((await ctx.store.getChatTags(user.id, CHAT_A)).map((item) => item.id)).toEqual([tag.id]);
+  });
+
+  it("aceita chat_id com sufixo de dispositivo exatamente como list_chats devolve", async () => {
+    const user = await seedConnected("tag-chats-device@example.com");
+    const deviceJid = "5511944444444:12@s.whatsapp.net";
+    await seedChatDirect(user.id, deviceJid, { name: "Contato Dispositivo" });
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send");
+    const tag = await createTag(user.id, "Dispositivo", "blue");
+
+    const listed = await callJson(token, "list_chats", {});
+    const chat = listed.chats.find((item: any) => item.chat_id === deviceJid);
+    expect(chat).toBeDefined();
+
+    const added = await callJson(token, "tag_chats", {
+      chat_ids: [deviceJid],
+      add: ["Dispositivo"],
+    });
+    expect(added).toEqual({ ok: true, updated: 1, unchanged: 0, added_links: 1, removed_links: 0 });
+    expect((await ctx.store.getChatTags(user.id, deviceJid)).map((item) => item.id)).toEqual([tag.id]);
+
+    const removed = await callJson(token, "tag_chats", {
+      chat_ids: [deviceJid],
+      remove: ["Dispositivo"],
+    });
+    expect(removed).toEqual({ ok: true, updated: 1, unchanged: 0, added_links: 0, removed_links: 1 });
+  });
+
+  it("protege tags do filtro do webhook salvo opção liberada e respeita assistant_tags_enabled", async () => {
+    const user = await seedConnected("tag-chats-protected@example.com");
+    await seedChat(user.id, CHAT_A);
+    const filtered = await createTag(user.id, "Avisos", "amber");
+    const other = await createTag(user.id, "Trabalho", "blue");
+    await seedWebhookFilter(user.id, [filtered.id]);
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send");
+
+    const blockedAdd = await callTool(token, "tag_chats", {
+      chat_ids: [CHAT_A],
+      add: ["Avisos"],
+    });
+    expect(blockedAdd.isError).toBe(true);
+    expect(blockedAdd.content[0]?.text).toBe(TAG_ERROR_WEBHOOK_FILTER_LINK);
+
+    await assign(user.id, [CHAT_A], [filtered.id]);
+    const noopAdd = await callJson(token, "tag_chats", { chat_ids: [CHAT_A], add: ["Avisos"] });
+    expect(noopAdd).toEqual({ ok: true, updated: 0, unchanged: 1, added_links: 0, removed_links: 0 });
+    const blockedRemove = await callTool(token, "tag_chats", {
+      chat_ids: [CHAT_A],
+      remove: ["Avisos"],
+    });
+    expect(blockedRemove.isError).toBe(true);
+    expect(blockedRemove.content[0]?.text).toBe(TAG_ERROR_WEBHOOK_FILTER_LINK);
+
+    await ctx.db.query("UPDATE outbound_webhooks SET allow_assistant_tag_changes = TRUE WHERE user_id = $1", [user.id]);
+    const allowedRemove = await callJson(token, "tag_chats", {
+      chat_ids: [CHAT_A],
+      remove: ["Avisos"],
+    });
+    expect(allowedRemove).toMatchObject({ ok: true, updated: 1, removed_links: 1 });
+    const allowedAdd = await callJson(token, "tag_chats", {
+      chat_ids: [CHAT_A],
+      add: ["Avisos", "Trabalho"],
+    });
+    expect(allowedAdd).toMatchObject({ ok: true, updated: 1, added_links: 2 });
+    expect((await ctx.store.getChatTags(user.id, CHAT_A)).map((item) => item.id).sort()).toEqual(
+      [filtered.id, other.id].sort(),
+    );
+
+    await ctx.store.setAssistantTagsEnabled(user.id, false);
+    const disabledChats = await callTool(token, "tag_chats", {
+      chat_ids: [CHAT_A],
+      add: ["Trabalho"],
+    });
+    expect(disabledChats.isError).toBe(true);
+    expect(disabledChats.content[0]?.text).toBe(TAG_ERROR_ASSISTANT_DISABLED);
+    const disabledManage = await callTool(token, "manage_tags", { action: "create", name: "Nova" });
+    expect(disabledManage.isError).toBe(true);
+    expect(disabledManage.content[0]?.text).toBe(TAG_ERROR_ASSISTANT_DISABLED);
+    const disabledDelete = await callTool(token, "manage_tags", { action: "delete", name: "Trabalho" });
+    expect(disabledDelete.isError).toBe(true);
+    expect(disabledDelete.content[0]?.text).toBe(TAG_ERROR_ASSISTANT_DISABLED);
+  });
+});
+
+describe("autorização, limites e telemetria de escrita de tags", () => {
+  it("exige whatsapp.read e whatsapp.send (legado mcp passa) e resolve client_name só no servidor", async () => {
+    const user = await seedConnected("write-scopes@example.com");
+    await seedChat(user.id, CHAT_A);
+    await createTag(user.id, "Família", "rose");
+
+    const readOnly = await tokenFor(user.id, "mcp whatsapp.read");
+    const readOnlyManage = await callTool(readOnly, "manage_tags", { action: "create", name: "X" });
+    expect(readOnlyManage.isError).toBe(true);
+    expect(readOnlyManage.content[0]?.text).toBe("Escopo insuficiente: whatsapp.send é necessário.");
+    const readOnlyChats = await callTool(readOnly, "tag_chats", { chat_ids: [CHAT_A], add: ["Família"] });
+    expect(readOnlyChats.isError).toBe(true);
+    expect(readOnlyChats.content[0]?.text).toBe("Escopo insuficiente: whatsapp.send é necessário.");
+
+    const sendOnly = await tokenFor(user.id, "mcp whatsapp.send");
+    const sendOnlyManage = await callTool(sendOnly, "manage_tags", { action: "create", name: "X" });
+    expect(sendOnlyManage.isError).toBe(true);
+    expect(sendOnlyManage.content[0]?.text).toBe("Escopo insuficiente: whatsapp.read é necessário.");
+    const sendOnlyChats = await callTool(sendOnly, "tag_chats", { chat_ids: [CHAT_A], add: ["Família"] });
+    expect(sendOnlyChats.isError).toBe(true);
+    expect(sendOnlyChats.content[0]?.text).toBe("Escopo insuficiente: whatsapp.read é necessário.");
+
+    const legacy = await tokenFor(user.id, "mcp");
+    const legacyCreated = await callJson(legacy, "manage_tags", {
+      action: "create",
+      name: "Legado",
+      color: "green",
+    });
+    expect(legacyCreated.created).toBe(true);
+    const legacyChats = await callJson(legacy, "tag_chats", { chat_ids: [CHAT_A], add: ["Família"] });
+    expect(legacyChats.updated).toBe(1);
+
+    const both = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send", {
+      clientId: "client-server-name",
+      clientName: "Nome do Servidor",
+    });
+    const withSpoof = await callTool(both, "tag_chats", {
+      chat_ids: [CHAT_A],
+      add: ["Família"],
+      client_name: "Nome Falso",
+    });
+    expect(withSpoof.isError).toBe(true);
+    expect(withSpoof.content[0]?.text).toBe(TAG_ERROR_INVALID_DATA);
+    const created = await callJson(both, "manage_tags", { action: "create", name: "Servidor", color: "teal" });
+    expect(created.created).toBe(true);
+    expect((await ctx.store.listTags(user.id)).find((tag) => tag.id === created.tag.tag_id)).toMatchObject({
+      created_by_client_name: "Nome do Servidor",
+    });
+    expect(await ctx.store.getAssistantTagActivity(user.id)).toMatchObject({
+      action: "create",
+      client_name: "Nome do Servidor",
+    });
+  });
+
+  it("aplica 30/min e 200/h por usuário nas escritas MCP sem afetar o painel", async () => {
+    const user = await seedConnected("write-rate@example.com");
+    await seedChat(user.id, CHAT_A);
+    await createTag(user.id, "Família", "rose");
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send");
+    const call = () => callTool(token, "tag_chats", { chat_ids: [CHAT_A], add: ["Família"] });
+
+    const start = ctx.clock.now;
+    for (let i = 0; i < 30; i += 1) {
+      const result = await call();
+      expect(result.isError, `chamada ${i + 1}`).toBeFalsy();
+    }
+    const minuteLimited = await call();
+    expect(minuteLimited.isError).toBe(true);
+    parseRateLimitError(minuteLimited);
+
+    // Avança o relógio minuto a minuto: a janela horária continua contando.
+    ctx.clock.now = start + 60_000 + 1;
+    for (let i = 0; i < 170; i += 1) {
+      if (i > 0 && i % 30 === 0) ctx.clock.now += 60_000 + 1;
+      const result = await call();
+      expect(result.isError, `chamada horária ${i + 1}`).toBeFalsy();
+    }
+    const hourLimited = await call();
+    expect(hourLimited.isError).toBe(true);
+    const body = parseRateLimitError(hourLimited);
+    expect(body.retry_after).toBeGreaterThan(3000);
+
+    // O balde do painel é independente: mesmo com o MCP esgotado, o usuário humano continua podendo escrever.
+    const panel = await postPanelTag("write-rate@example.com", {
+      name: "Painel independente",
+      color: "blue",
+      tab: "conversas",
+    });
+    expect(panel.status).toBe(302);
+  });
+
+  it("compartilha o balde entre clientes OAuth do mesmo usuário, isola o painel (60/min) e respeita disabled", async () => {
+    const email = "write-rate-shared@example.com";
+    const user = await seedConnected(email);
+    await seedChat(user.id, CHAT_A);
+    await createTag(user.id, "Família", "rose");
+    const tokenA = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send", {
+      clientId: "client-shared-a",
+      clientName: "Cliente A",
+    });
+    const tokenB = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send", {
+      clientId: "client-shared-b",
+      clientName: "Cliente B",
+    });
+    const call = (token: string) => callTool(token, "tag_chats", { chat_ids: [CHAT_A], add: ["Família"] });
+
+    const start = ctx.clock.now;
+    for (let i = 0; i < 30; i += 1) {
+      const token = i % 2 === 0 ? tokenA : tokenB;
+      const result = await call(token);
+      expect(result.isError, `chamada compartilhada ${i + 1}`).toBeFalsy();
+    }
+    const limitedA = await call(tokenA);
+    expect(limitedA.isError).toBe(true);
+    parseRateLimitError(limitedA);
+    const limitedB = await call(tokenB);
+    expect(limitedB.isError).toBe(true);
+    parseRateLimitError(limitedB);
+
+    // O painel tem balde próprio de 60/min e continua funcionando com o MCP esgotado.
+    const panelTag = await createTag(user.id, "Painel Independente", "blue");
+    const panelPayload = {
+      tag_id: panelTag.id,
+      name: "Painel Independente",
+      color: "blue",
+      tab: "conversas",
+    };
+    for (let i = 0; i < 60; i += 1) {
+      const response = await postPanelTagUpdate(email, panelPayload);
+      expect(response.status, `painel ${i + 1}`).toBe(302);
+    }
+    const panelLimited = await postPanelTagUpdate(email, panelPayload);
+    expect(panelLimited.status).toBe(429);
+    expect(panelLimited.headers.get("retry-after")).toBeTruthy();
+
+    // A janela horária (200/h) também é compartilhada entre os dois clientes.
+    ctx.clock.now = start + 60_001;
+    for (let i = 0; i < 170; i += 1) {
+      if (i > 0 && i % 30 === 0) ctx.clock.now += 60_000 + 1;
+      const token = i % 2 === 0 ? tokenA : tokenB;
+      const result = await call(token);
+      expect(result.isError, `chamada horária compartilhada ${i + 1}`).toBeFalsy();
+    }
+    const hourLimited = await call(tokenB);
+    expect(hourLimited.isError).toBe(true);
+    const hourBody = parseRateLimitError(hourLimited);
+    expect(hourBody.retry_after).toBeGreaterThan(3000);
+
+    // Com rateLimit.disabled=true, escrita MCP, painel e cota de exclusão ficam liberados.
+    const deleteTags = [];
+    for (let i = 0; i < 11; i += 1) {
+      deleteTags.push(await createTag(user.id, `Desativado ${i}`, "slate"));
+    }
+    ctx.rateLimit.disabled = true;
+    expect((await postPanelTagUpdate(email, panelPayload)).status).toBe(302);
+    expect((await call(tokenA)).isError).toBeFalsy();
+    for (const tag of deleteTags) {
+      expect(
+        await callJson(tokenA, "manage_tags", { action: "delete", tag_id: tag.id, confirm: true }),
+      ).toEqual({ ok: true, deleted: true });
+    }
+  });
+
+  it("grava assistant_tag_activity e mcp_call_log apenas com metadados, sem nomes de tags nem chat_id", async () => {
+    const user = await seedConnected("write-telemetry@example.com");
+    await seedChat(user.id, CHAT_A);
+    const token = await tokenFor(user.id, "mcp whatsapp.read whatsapp.send", {
+      clientId: "client-write-telemetry",
+      clientName: "Assistente Telemetria",
+    });
+
+    const created = await callJson(token, "manage_tags", {
+      action: "create",
+      name: "TagSecretaEscrita",
+      color: "violet",
+    });
+    expect(created.created).toBe(true);
+    const chats = await callJson(token, "tag_chats", {
+      chat_ids: [CHAT_A],
+      add: ["TagSecretaEscrita"],
+    });
+    expect(chats).toMatchObject({ ok: true, updated: 1, added_links: 1, removed_links: 0 });
+    const notFound = await callTool(token, "manage_tags", {
+      action: "rename",
+      name: "OutraTagSecreta",
+      new_name: "NovaTagSecreta",
+    });
+    expect(notFound.isError).toBe(true);
+    expect(notFound.content[0]?.text).toBe(TAG_ERROR_NOT_FOUND);
+
+    expect(await ctx.store.getAssistantTagActivity(user.id)).toMatchObject({
+      action: "assign",
+      changed_count: 1,
+      client_name: "Assistente Telemetria",
+    });
+
+    const rows = await waitForLogs(3);
+    expect(rows).toHaveLength(3);
+    const byTool = Object.fromEntries(rows.map((row) => [row.tool_name, row]));
+    expect(byTool.manage_tags).toBeDefined();
+    expect(byTool.tag_chats).toMatchObject({
+      outcome: "ok",
+      error_code: null,
+      result_count: 1,
+      is_group: null,
+    });
+    const manageRows = rows.filter((row) => row.tool_name === "manage_tags");
+    expect(manageRows).toHaveLength(2);
+    expect(manageRows.find((row) => row.error_code === null)).toMatchObject({
+      outcome: "ok",
+      error_code: null,
+      result_count: null,
+    });
+    expect(manageRows.find((row) => row.error_code !== null)).toMatchObject({
+      outcome: "error",
+      error_code: "tag_not_found",
+    });
+
+    const dump = JSON.stringify(rows);
+    for (const secret of [
+      "TagSecretaEscrita",
+      "OutraTagSecreta",
+      "NovaTagSecreta",
+      CHAT_A,
+      "5511911111111",
+    ]) {
+      expect(dump).not.toContain(secret);
+    }
+    expect(dump).not.toMatch(/@(s\.whatsapp\.net|g\.us|lid|broadcast)/);
   });
 });

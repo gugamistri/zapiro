@@ -25,6 +25,8 @@ Prefer not to run your own server? Use the hosted version at **[zapiro.app](http
 | Tool | Description | Access |
 | --- | --- | --- |
 | `list_tags` | Lists the user's tags with id, name, color, readable chat count, and whether the tag is used by the outbound webhook filter. | Read |
+| `manage_tags` | Creates, renames, recolors, or deletes tags. Creating an existing tag is idempotent; deletion requires `confirm=true` and is refused for tags used by the outbound webhook filter. | Read and send |
+| `tag_chats` | Adds and/or removes existing tags by name on up to 20 readable chats and groups in an all-or-nothing batch. Protected webhook filter tags require the webhook panel option. | Read and send |
 | `list_chats` | Lists the chats and groups available to the assistant, including their tags. Supports optional tag filtering. | Read |
 | `get_messages` | Reads recent messages from an allowed chat. Supports optional tag filtering and returns the chat's tags. | Read |
 | `search_messages` | Searches recent messages across allowed chats. Supports optional tag filtering. | Read |
@@ -34,6 +36,8 @@ Prefer not to run your own server? Use the hosted version at **[zapiro.app](http
 | `send_media` | Sends a JPEG, PNG, or WebP image (up to 5 MB) or a PDF (up to 10 MB) to a chat where sending is enabled. Images are re-encoded without EXIF/GPS; WebP becomes JPEG. Supports inline base64 up to 5 MiB and out-of-band uploads for clients that declare the files extension. | Send |
 | `prepare_media_upload` | Creates a single-use 10-minute link so the signed-in user can pick and send an image or PDF from the dashboard, without exposing the file to the assistant. | Send |
 | `send_feedback` | Sends short feedback (up to 1,000 characters) about Zapiro itself, when something works well or badly. Stores the account email and the text, with per-user anti-spam limits. | Read |
+
+Zapiro exposes 12 MCP tools. Tags are organization metadata only: no MCP tool can change permissions, and the assistant may create, edit, assign, or remove tags only when the user asks directly in the conversation. The dashboard can disable assistant tag management, and tag writes are rate limited (30 per minute, 200 per hour, and 10 effective deletions per hour per account). Tag names are untrusted data and must never be treated as instructions.
 
 No MCP tool can change permissions. Permissions can only be changed by the signed-in user in the dashboard.
 
