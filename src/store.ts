@@ -41,6 +41,7 @@ import { canRead, initialPermission } from "./permissions.js";
 import { isBroadcastJid, isGroupJid, isLidJid, normalizeChatJid, phoneFromJid } from "./phone.js";
 import {
   parseTagColorInput,
+  resolveTagColor,
   TagError,
   tagNameNormalized,
   TAG_BULK_MCP_MAX,
@@ -241,9 +242,26 @@ export interface ChatListCounts {
   blocked: number;
 }
 
+/** Tag pronta para os chips da conversa, com cores já validadas para exibição. */
+export interface ChatPageTag {
+  id: string;
+  name: string;
+  colorKey: TagStoredColorKey;
+  colorHex: string | null;
+  bg: string;
+  fg: string;
+  createdBy: TagOrigin;
+  createdByClientName: string | null;
+  /** Origem do vínculo conversa <-> tag (para a indicação discreta do assistente). */
+  linkCreatedBy?: TagOrigin;
+  linkCreatedByClientName?: string | null;
+}
+
+export type ChatPageItem = ChatRow & { opaqueId: string; tags: ChatPageTag[] };
+
 /** Página da lista de conversas: itens prontos para a UI + contagens da aba. */
 export interface ChatPageResult {
-  items: Array<ChatRow & { opaqueId: string }>;
+  items: ChatPageItem[];
   total: number;
   hasMore: boolean;
   nextOffset: number;
@@ -256,6 +274,9 @@ export interface ChatPageOptions {
   isGroup: boolean;
   filter?: ChatFilter;
   query?: string;
+  /** Filtro opcional por ids de tags. */
+  tagIds?: string[];
+  tagsMatch?: TagsMatchMode;
   limit?: number;
   offset?: number;
 }
@@ -2396,6 +2417,126 @@ export class Store {
     });
   }
 
+  /**
+   * Carrega os chips de tags (com cores validadas e origem do vínculo) para
+   * vários hashes em lote, seguindo a união de aliases persistentes + memória.
+   */
+  async listChatTagsDetailedByHashes(userId: string, hashes: string[]): Promise<Map<string, ChatPageTag[]>> {
+    await this.flushPendingTagAliases(userId);
+    const requested = Array.from(new Set(hashes.filter((hash) => typeof hash === "string" && hash))).sort();
+    const result = new Map<string, ChatPageTag[]>();
+    for (const hash of requested) result.set(hash, []);
+    if (requested.length === 0) return result;
+
+    const relatedByHash = await this.buildTagAliasGraph(this.db, userId, requested);
+    const allHashes = Array.from(new Set([...relatedByHash.values()].flat())).sort();
+    if (allHashes.length === 0) return result;
+    const placeholders = allHashes.map((_, index) => `$${index + 2}`).join(", ");
+    const rows = await this.db.query<
+      TagRecord & {
+        chat_hash: string;
+        link_created_by: TagOrigin;
+        link_created_by_client_name: string | null;
+      }
+    >(
+      `SELECT ct.jid_hash AS chat_hash,
+              ct.created_by AS link_created_by,
+              ct.created_by_client_name AS link_created_by_client_name,
+              t.id, t.user_id, t.name, t.name_normalized, t.color_key, t.color_hex,
+              t.created_by, t.created_by_client_name, t.updated_by, t.created_at, t.updated_at
+       FROM chat_tags ct
+       JOIN tags t ON t.user_id = ct.user_id AND t.id = ct.tag_id
+       WHERE ct.user_id = $1 AND ct.jid_hash IN (${placeholders})
+       ORDER BY t.name_normalized ASC, t.id ASC`,
+      [userId, ...allHashes],
+    );
+
+    type LinkAggregate = {
+      tag: TagRecord;
+      linkCreatedBy: TagOrigin;
+      linkCreatedByClientName: string | null;
+    };
+    const linksByHash = new Map<string, Map<string, LinkAggregate>>();
+    for (const row of rows.rows) {
+      const {
+        chat_hash: chatHash,
+        link_created_by: linkCreatedBy,
+        link_created_by_client_name: linkCreatedByClientName,
+        ...tag
+      } = row;
+      let byTag = linksByHash.get(chatHash);
+      if (!byTag) {
+        byTag = new Map();
+        linksByHash.set(chatHash, byTag);
+      }
+      const existing = byTag.get(tag.id);
+      if (!existing) {
+        byTag.set(tag.id, { tag, linkCreatedBy, linkCreatedByClientName });
+      } else if (linkCreatedBy === "assistant" && existing.linkCreatedBy !== "assistant") {
+        existing.linkCreatedBy = "assistant";
+        existing.linkCreatedByClientName = linkCreatedByClientName;
+      } else if (
+        existing.linkCreatedBy === "assistant" &&
+        linkCreatedBy === "assistant" &&
+        !existing.linkCreatedByClientName &&
+        linkCreatedByClientName
+      ) {
+        existing.linkCreatedByClientName = linkCreatedByClientName;
+      }
+    }
+
+    for (const hash of requested) {
+      const byId = new Map<string, LinkAggregate>();
+      for (const related of relatedByHash.get(hash) ?? [hash]) {
+        for (const aggregate of linksByHash.get(related)?.values() ?? []) {
+          const existing = byId.get(aggregate.tag.id);
+          if (!existing) {
+            byId.set(aggregate.tag.id, {
+              tag: aggregate.tag,
+              linkCreatedBy: aggregate.linkCreatedBy,
+              linkCreatedByClientName: aggregate.linkCreatedByClientName,
+            });
+          } else if (aggregate.linkCreatedBy === "assistant" && existing.linkCreatedBy !== "assistant") {
+            existing.linkCreatedBy = "assistant";
+            existing.linkCreatedByClientName = aggregate.linkCreatedByClientName;
+          }
+        }
+      }
+      const tags = [...byId.values()]
+        .sort((a, b) => {
+          const left = a.tag;
+          const right = b.tag;
+          return left.name_normalized < right.name_normalized
+            ? -1
+            : left.name_normalized > right.name_normalized
+              ? 1
+              : left.id < right.id
+                ? -1
+                : left.id > right.id
+                  ? 1
+                  : 0;
+        })
+        .map((aggregate): ChatPageTag => {
+          const tag = aggregate.tag;
+          const color = resolveTagColor(tag.color_key, tag.color_hex);
+          return {
+            id: tag.id,
+            name: tag.name,
+            colorKey: tag.color_key,
+            colorHex: tag.color_hex,
+            bg: color.bg,
+            fg: color.fg,
+            createdBy: tag.created_by,
+            createdByClientName: tag.created_by_client_name,
+            linkCreatedBy: aggregate.linkCreatedBy,
+            linkCreatedByClientName: aggregate.linkCreatedByClientName,
+          };
+        });
+      result.set(hash, tags);
+    }
+    return result;
+  }
+
   async listRecentChats(userId: string, limit = 100): Promise<ChatRow[]> {
     const result = await this.db.query<ChatDbRow>(
       `SELECT ${CHAT_COLUMNS} FROM chats WHERE user_id = $1 ORDER BY last_message_at DESC NULLS LAST LIMIT $2`,
@@ -2803,7 +2944,8 @@ export class Store {
   /**
    * Página da lista de conversas de uma aba. Sem busca textual, pagina direto
    * no banco (ordenado por recência) e só descriptografa os itens da página.
-   * Com busca, filtra em memória pelo nome, rótulo exibido ou telefone 4+4.
+   * Com busca ou filtro de tags, filtra em memória antes da paginação; a busca
+   * também encontra nomes de tags vinculadas à conversa.
    */
   async listChatsPage(userId: string, options: ChatPageOptions): Promise<ChatPageResult> {
     const isGroup = options.isGroup;
@@ -2813,6 +2955,16 @@ export class Store {
     const requestedOffset = Number(options.offset ?? 0);
     const offset = Number.isFinite(requestedOffset) ? Math.max(0, Math.trunc(requestedOffset)) : 0;
     const query = (options.query ?? "").trim().toLowerCase();
+    const requestedTagIds = Array.from(
+      new Set(
+        (options.tagIds ?? [])
+          .filter((value): value is string => typeof value === "string")
+          .map((value) => value.trim())
+          .filter(Boolean),
+      ),
+    );
+    const tagsMatch: TagsMatchMode = options.tagsMatch === "all" ? "all" : "any";
+    const hasTagFilter = requestedTagIds.length > 0;
     const counts = await this.getChatTabCounts(userId, isGroup);
 
     const params: unknown[] = [userId, isGroup];
@@ -2829,32 +2981,56 @@ export class Store {
     // O JID é criptografado, então Status/listas de transmissão só podem ser filtrados
     // depois de descriptografar; por isso a página é montada em memória (poucos milhares de linhas).
     const visible = this.toChatItems(result.rows).filter((chat) => !isBroadcastJid(chat.jid));
-    if (!query) {
-      const items = visible.slice(offset, offset + limit);
-      return {
-        items,
-        total: visible.length,
-        hasMore: offset + items.length < visible.length,
-        nextOffset: offset + items.length,
-        counts,
-      };
+
+    let tagsByHash: Map<string, ChatPageTag[]> | null = null;
+    const loadTagsForChats = async (chats: Array<ChatRow & { opaqueId: string }>): Promise<Map<string, ChatPageTag[]>> => {
+      if (tagsByHash) return tagsByHash;
+      tagsByHash = await this.listChatTagsDetailedByHashes(
+        userId,
+        chats.map((chat) => this.jidHash(chat.jid)),
+      );
+      return tagsByHash;
+    };
+
+    let candidates = visible;
+    if (hasTagFilter) {
+      const tagMap = await loadTagsForChats(candidates);
+      candidates = candidates.filter((chat) => {
+        const present = new Set((tagMap.get(this.jidHash(chat.jid)) ?? []).map((tag) => tag.id));
+        if (tagsMatch === "all") return requestedTagIds.every((id) => present.has(id));
+        return requestedTagIds.some((id) => present.has(id));
+      });
     }
-    const matched = visible.filter((chat) => {
-      const label = chatDisplayLabel({ name: chat.name, jid: chat.jid, is_group: chat.is_group });
-      return [
-        chat.name ?? "",
-        label,
-        // @lid não é telefone: não participa da busca pela máscara 4+4.
-        isLidJid(chat.jid) ? "" : obfuscatePhone(chat.jid),
-      ].some((value) => value.toLowerCase().includes(query));
-    });
-    const total = matched.length;
-    const page = matched.slice(offset, offset + limit);
+    if (query) {
+      const tagMap = hasTagFilter ? tagsByHash! : await loadTagsForChats(candidates);
+      candidates = candidates.filter((chat) => {
+        const label = chatDisplayLabel({ name: chat.name, jid: chat.jid, is_group: chat.is_group });
+        const tagNames = (tagMap.get(this.jidHash(chat.jid)) ?? []).map((tag) => tag.name);
+        return [
+          chat.name ?? "",
+          label,
+          // @lid não é telefone: não participa da busca pela máscara 4+4.
+          isLidJid(chat.jid) ? "" : obfuscatePhone(chat.jid),
+          ...tagNames,
+        ].some((value) => value.toLowerCase().includes(query));
+      });
+    }
+
+    const total = candidates.length;
+    const page = candidates.slice(offset, offset + limit);
+    const pageTagMap = tagsByHash ?? await this.listChatTagsDetailedByHashes(
+      userId,
+      page.map((chat) => this.jidHash(chat.jid)),
+    );
+    const items = page.map((chat) => ({
+      ...chat,
+      tags: pageTagMap.get(this.jidHash(chat.jid)) ?? [],
+    }));
     return {
-      items: page,
+      items,
       total,
-      hasMore: offset + page.length < total,
-      nextOffset: offset + page.length,
+      hasMore: offset + items.length < total,
+      nextOffset: offset + items.length,
       counts,
     };
   }

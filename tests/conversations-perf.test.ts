@@ -457,12 +457,14 @@ describe("Performance e paginação da página de conversas", () => {
 
   it("não usa localStorage nem sessionStorage no JavaScript do painel", () => {
     const appJs = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
-    // localStorage só nos avisos fecháveis do painel; sessionStorage só para o aceite do pareamento.
+    // localStorage só nos avisos fecháveis do painel; sessionStorage só para o aceite do pareamento e o rascunho de tags.
     const dismissibleAt = appJs.indexOf("Avisos fecháveis do painel");
     expect(dismissibleAt).toBeGreaterThan(-1);
     expect(appJs.slice(0, dismissibleAt)).not.toContain("localStorage");
     const storageUses = appJs.match(/(?:window\.)?sessionStorage\.\w+\([^)]*\)/g) ?? [];
-    for (const use of storageUses) expect(use).toMatch(/sessionStorage\.(?:getItem|setItem|removeItem)\(PAIR_ACCEPT_KEY[,)]/);
+    for (const use of storageUses) {
+      expect(use).toMatch(/sessionStorage\.(?:getItem|setItem|removeItem)\((?:PAIR_ACCEPT_KEY|"zapiro\.bulkTagsDraft")[,)]/);
+    }
     expect(appJs.match(/sessionStorage/g)?.length ?? 0).toBe(storageUses.length);
   });
 });

@@ -1,4 +1,4 @@
-import { composePhone, inferCountryCode, isGroupJid, isLidJid, phoneFromJid } from "./phone.js";
+import { composePhone, inferCountryCode, isBroadcastJid, isGroupJid, isLidJid, phoneFromJid } from "./phone.js";
 import { open as openFile, unlink } from "node:fs/promises";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createRequire } from "node:module";
@@ -67,9 +67,14 @@ import { SendBlockedError } from "./send-guard.js";
 import {
   isTagError,
   TagError,
+  TAG_BULK_PANEL_MAX,
+  TAG_ERROR_ADD_REMOVE_OVERLAP,
   TAG_ERROR_INTERNAL,
   TAG_ERROR_INVALID_DATA,
+  TAG_ERROR_NO_CHATS,
+  TAG_ERROR_NO_TAGS,
   TAG_ERROR_RATE_LIMIT,
+  TAG_ERROR_TOO_MANY_PANEL,
 } from "./tags.js";
 import {
   MEDIA_PROCESS_FAILED_MESSAGE,
@@ -376,6 +381,7 @@ function isCsrfProtected(req: Request): boolean {
     path === "/chats/permission" ||
     path === "/api/chats/permission" ||
     path === "/api/chats/bulk-permission" ||
+    path === "/api/chats/tags" ||
     path.startsWith("/settings/") ||
     path === "/agents/revoke" ||
     path === "/wipe" ||
@@ -679,7 +685,17 @@ export function createApp(deps: AppDeps): Express {
       next();
       return;
     }
-    defaultJson(req, res, next);
+    defaultJson(req, res, (error?: unknown) => {
+      if (error) {
+        if (securityPath(req) === "/api/chats/tags") {
+          res.status(400).json({ error: TAG_ERROR_INVALID_DATA });
+          return;
+        }
+        next(error);
+        return;
+      }
+      next();
+    });
   });
   app.use(cookieParser());
   app.use(express.urlencoded({ extended: false }));
@@ -1404,6 +1420,9 @@ export function createApp(deps: AppDeps): Express {
     const filterRaw = String(req.query.filter ?? "all");
     const filter: ChatFilter = filterRaw === "reply" || filterRaw === "read" || filterRaw === "blocked" ? filterRaw : "all";
     const query = String(req.query.q ?? "");
+    const tagsRaw = typeof req.query.tags === "string" ? req.query.tags : "";
+    const tagIds = Array.from(new Set(tagsRaw.split(",").map((value) => value.trim()).filter(Boolean)));
+    const tagsMatch = req.query.tags_match === "all" ? "all" : "any";
     const limitRaw = Number(req.query.limit ?? 40);
     const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.trunc(limitRaw))) : 40;
     const offsetRaw = Number(req.query.offset ?? 0);
@@ -1412,6 +1431,8 @@ export function createApp(deps: AppDeps): Express {
       isGroup: tab === "grupos",
       filter,
       query,
+      tagIds,
+      tagsMatch,
       limit,
       offset,
     });
@@ -1434,6 +1455,7 @@ export function createApp(deps: AppDeps): Express {
         readable: canRead(mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission }),
         iso,
         shortTime: formatShortTime(chat.last_message_at),
+        tags: chat.tags,
       };
     });
     res.json({
@@ -1714,6 +1736,115 @@ export function createApp(deps: AppDeps): Express {
       store.getChatTabCounts(user.id, isGroup),
     ]);
     res.json({ ok: true, updated, permission, summary, counts });
+  });
+
+  app.post("/api/chats/tags", async (req, res) => {
+    const user = await resolveAppUser(store, auth, req);
+    if (!user) {
+      res.status(401).json({ error: "não autenticado" });
+      return;
+    }
+    const limit = consumeTagsPanelLimit(res, user.id);
+    if (!limit.allowed) {
+      res.status(429).json({ error: TAG_ERROR_RATE_LIMIT });
+      return;
+    }
+    try {
+      const body = req.body as unknown;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+      }
+      const input = body as Record<string, unknown>;
+      if (Object.keys(input).some((key) => key !== "chats" && key !== "add" && key !== "remove")) {
+        throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+      }
+      if (input.chats === undefined || input.chats === null) {
+        throw new TagError("no_chats", TAG_ERROR_NO_CHATS, 400);
+      }
+      if (!Array.isArray(input.chats)) {
+        throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+      }
+      const chats: string[] = [];
+      const seenChats = new Set<string>();
+      for (const raw of input.chats) {
+        if (typeof raw !== "string" || !raw.trim()) {
+          throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+        }
+        const value = raw.trim();
+        if (seenChats.has(value)) continue;
+        seenChats.add(value);
+        chats.push(value);
+      }
+      if (chats.length === 0) throw new TagError("no_chats", TAG_ERROR_NO_CHATS, 400);
+      if (chats.length > TAG_BULK_PANEL_MAX) {
+        throw new TagError("too_many_panel", TAG_ERROR_TOO_MANY_PANEL, 400);
+      }
+
+      const parseTagList = (raw: unknown): string[] => {
+        if (raw === undefined) return [];
+        if (!Array.isArray(raw)) throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+        const out: string[] = [];
+        const seen = new Set<string>();
+        for (const item of raw) {
+          if (typeof item !== "string" || !item.trim()) {
+            throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+          }
+          const value = item.trim();
+          if (seen.has(value)) continue;
+          seen.add(value);
+          out.push(value);
+        }
+        return out;
+      };
+      const add = parseTagList(input.add);
+      const remove = parseTagList(input.remove);
+      if (add.length === 0 && remove.length === 0) {
+        throw new TagError("no_tags", TAG_ERROR_NO_TAGS, 400);
+      }
+      if (add.some((id) => remove.includes(id))) {
+        throw new TagError("add_remove_overlap", TAG_ERROR_ADD_REMOVE_OVERLAP, 400);
+      }
+
+      // Uma única resolução para o lote; qualquer token inexistente/outra conta cancela tudo.
+      const resolvedJids = await store.resolveOpaqueChatIds(user.id, chats);
+      const chatJids = Array.from(new Set(resolvedJids.filter((jid) => !isBroadcastJid(jid))));
+      if (chatJids.length !== chats.length) {
+        res.status(404).json({ error: "conversa não encontrada" });
+        return;
+      }
+      const result = await store.assignChatTags(user.id, {
+        chatHashes: chatJids.map((jid) => store.jidHash(jid)),
+        add,
+        remove,
+        origin: "user",
+      });
+      const tagsByHash = await store.listChatTagsDetailedByHashes(
+        user.id,
+        chatJids.map((jid) => store.jidHash(jid)),
+      );
+      res.json({
+        ok: true,
+        updated: result.updated,
+        unchanged: result.unchanged,
+        addedLinks: result.addedLinks,
+        removedLinks: result.removedLinks,
+        message: `Tags atualizadas em ${result.updated} conversa(s).`,
+        chats: chatJids.map((jid) => ({
+          id: store.opaqueChatId(jid),
+          tags: tagsByHash.get(store.jidHash(jid)) ?? [],
+        })),
+      });
+    } catch (error) {
+      if (error instanceof TagError) {
+        if (error.code === "chat_invalid") {
+          res.status(404).json({ error: "conversa não encontrada" });
+          return;
+        }
+        res.status(error.status >= 500 ? 500 : 400).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: TAG_ERROR_INTERNAL });
+    }
   });
 
   app.post("/settings/mode", async (req, res) => {

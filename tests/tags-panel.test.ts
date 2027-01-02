@@ -6,7 +6,7 @@ import type { AppConfig } from "../src/config.js";
 import { encryptText, sha256Hex } from "../src/crypto.js";
 import { migrate, type Db } from "../src/db.js";
 import { Store } from "../src/store.js";
-import { TAG_PALETTE, TAG_PALETTE_KEYS } from "../src/tags.js";
+import { TAG_ERROR_INVALID_DATA, TAG_ERROR_NOT_FOUND, TAG_PALETTE, TAG_PALETTE_KEYS } from "../src/tags.js";
 import { createTranscriber } from "../src/transcribe.js";
 import { FakeWuzapi } from "./fake-wuzapi.js";
 import { createPgliteDb } from "./pglite-db.js";
@@ -113,6 +113,25 @@ describe("Painel de tags: CRUD, cores, origem e opção do assistente", () => {
       method: "POST",
       headers,
       body: params.toString(),
+      redirect: "manual",
+    });
+  }
+
+  function postJson(
+    path: string,
+    cookie: string | null,
+    body: unknown,
+    options: { origin?: string } = {},
+  ) {
+    const headers: Record<string, string> = {
+      origin: options.origin ?? new URL(base).origin,
+      "content-type": "application/json",
+    };
+    if (cookie) headers.cookie = cookie;
+    return fetch(`${base}${path}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
       redirect: "manual",
     });
   }
@@ -619,5 +638,427 @@ describe("Painel de tags: CRUD, cores, origem e opção do assistente", () => {
 
     const web = readFileSync(new URL("../src/web.ts", import.meta.url), "utf8");
     expect(web).not.toMatch(/\bRAM\b/);
+  });
+
+  it("POST /api/chats/tags valida o lote, aplica em conversa bloqueada e devolve chips sem JID", async () => {
+    const user = await seedConnected("lote-tags@example.com");
+    const cookie = login("lote-tags@example.com");
+    const j1 = "5511911110001@s.whatsapp.net";
+    const j2 = "5511911110002@s.whatsapp.net";
+    const j3 = "5511911110003@s.whatsapp.net";
+    for (const [index, jid] of [j1, j2, j3].entries()) {
+      await store.upsertChat(user.id, {
+        jid,
+        name: `Contato ${index + 1}`,
+        isGroup: false,
+        at: new Date(Date.UTC(2026, 11, 20, 12, index)),
+      });
+    }
+    await store.setChatPermission(user.id, j3, "blocked");
+    const tagA = (await store.createTag(user.id, { name: "Família", color: "rose" })).tag;
+    const tagB = (await store.createTag(user.id, { name: "Trabalho", color: "blue" })).tag;
+    const o1 = store.opaqueChatId(j1);
+    const o2 = store.opaqueChatId(j2);
+    const o3 = store.opaqueChatId(j3);
+
+    const csrf = await postJson("/api/chats/tags", cookie, { chats: [o1], add: [tagA.id] }, {
+      origin: "https://evil.example",
+    });
+    expect(csrf.status).toBe(403);
+    expect(await csrf.json()).toEqual({ error: "origem não permitida" });
+
+    const unauthenticated = await postJson("/api/chats/tags", null, { chats: [o1], add: [tagA.id] });
+    expect(unauthenticated.status).toBe(401);
+    expect(await unauthenticated.json()).toEqual({ error: "não autenticado" });
+
+    const emptyChats = await postJson("/api/chats/tags", cookie, { chats: [], add: [tagA.id] });
+    expect(emptyChats.status).toBe(400);
+    expect(await emptyChats.json()).toEqual({ error: "Informe ao menos uma conversa." });
+
+    const missingChats = await postJson("/api/chats/tags", cookie, { add: [tagA.id] });
+    expect(missingChats.status).toBe(400);
+    expect(await missingChats.json()).toEqual({ error: "Informe ao menos uma conversa." });
+
+    const tooMany = await postJson("/api/chats/tags", cookie, {
+      chats: Array.from({ length: 51 }, (_, index) => `token-${index}`),
+      add: [tagA.id],
+    });
+    expect(tooMany.status).toBe(400);
+    expect(await tooMany.json()).toEqual({ error: "Envie no máximo 50 conversas por vez." });
+
+    const resolveSpy = vi.spyOn(store, "resolveOpaqueChatIds");
+    const invalidToken = await postJson("/api/chats/tags", cookie, {
+      chats: [o1, o2, "token-inexistente"],
+      add: [tagA.id],
+    });
+    expect(invalidToken.status).toBe(404);
+    expect(await invalidToken.json()).toEqual({ error: "conversa não encontrada" });
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    resolveSpy.mockRestore();
+    expect(await store.getChatTags(user.id, j1)).toEqual([]);
+    expect(await store.getChatTags(user.id, j2)).toEqual([]);
+
+    const otherUser = await seedConnected("outra-conta-lote@example.com", "5511966665555");
+    const otherJid = "5511966665555@s.whatsapp.net";
+    await store.upsertChat(otherUser.id, { jid: otherJid, name: "Outra conta", isGroup: false });
+    const otherToken = store.opaqueChatId(otherJid);
+    const foreignToken = await postJson("/api/chats/tags", cookie, {
+      chats: [o1, otherToken],
+      add: [tagA.id],
+    });
+    expect(foreignToken.status).toBe(404);
+    expect(await foreignToken.json()).toEqual({ error: "conversa não encontrada" });
+    expect(await store.getChatTags(user.id, j1)).toEqual([]);
+
+    const noTags = await postJson("/api/chats/tags", cookie, { chats: [o1] });
+    expect(noTags.status).toBe(400);
+    expect(await noTags.json()).toEqual({ error: "Informe tags para adicionar ou remover." });
+
+    const overlap = await postJson("/api/chats/tags", cookie, {
+      chats: [o1],
+      add: [tagA.id],
+      remove: [tagA.id],
+    });
+    expect(overlap.status).toBe(400);
+    expect(await overlap.json()).toEqual({ error: "Informe tags diferentes para adicionar ou remover." });
+
+    const added = await postJson("/api/chats/tags", cookie, {
+      chats: [o1, o1, o3],
+      add: [tagA.id, tagB.id],
+    });
+    expect(added.status).toBe(200);
+    const addedText = await added.text();
+    expect(addedText).not.toContain("@s.whatsapp.net");
+    expect(addedText).not.toContain("5511911110001");
+    const addedBody = JSON.parse(addedText) as {
+      ok: boolean;
+      updated: number;
+      unchanged: number;
+      addedLinks: number;
+      removedLinks: number;
+      message: string;
+      chats: Array<{ id: string; tags: Array<Record<string, unknown>> }>;
+    };
+    expect(addedBody).toMatchObject({
+      ok: true,
+      updated: 2,
+      unchanged: 0,
+      addedLinks: 4,
+      removedLinks: 0,
+      message: "Tags atualizadas em 2 conversa(s).",
+    });
+    const blockedTags = await store.getChatTags(user.id, j3);
+    expect(blockedTags.map((tag) => tag.id).sort()).toEqual([tagA.id, tagB.id].sort());
+    const updatedChat = addedBody.chats.find((chat) => chat.id === o1);
+    expect(updatedChat?.tags).toHaveLength(2);
+    for (const tag of updatedChat?.tags ?? []) {
+      expect(tag).toMatchObject({
+        id: expect.any(String),
+        name: expect.any(String),
+        colorKey: expect.any(String),
+        bg: expect.stringMatching(/^#[0-9A-F]{6}$/),
+        fg: expect.stringMatching(/^#[0-9A-F]{6}$/),
+        createdBy: "user",
+        createdByClientName: null,
+      });
+      expect(tag).toHaveProperty("colorHex");
+    }
+    const roseTag = updatedChat?.tags.find((tag) => tag.id === tagA.id);
+    expect(roseTag).toMatchObject({ name: "Família", bg: "#FFE4E6", fg: "#881337" });
+
+    const removed = await postJson("/api/chats/tags", cookie, { chats: [o3], remove: [tagA.id] });
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).toMatchObject({
+      ok: true,
+      updated: 1,
+      unchanged: 0,
+      addedLinks: 0,
+      removedLinks: 1,
+      message: "Tags atualizadas em 1 conversa(s).",
+    });
+    expect((await store.getChatTags(user.id, j3)).map((tag) => tag.id)).toEqual([tagB.id]);
+
+    const unchanged = await postJson("/api/chats/tags", cookie, { chats: [o3], add: [tagB.id] });
+    expect(unchanged.status).toBe(200);
+    expect(await unchanged.json()).toMatchObject({
+      ok: true,
+      updated: 0,
+      unchanged: 1,
+      addedLinks: 0,
+      removedLinks: 0,
+      message: "Tags atualizadas em 0 conversa(s).",
+    });
+  });
+
+  it("POST /api/chats/tags responde 400 JSON para JSON malformado, sem HTML", async () => {
+    await seedConnected("json-malformado-tags@example.com");
+    const cookie = login("json-malformado-tags@example.com");
+    const res = await fetch(`${base}/api/chats/tags`, {
+      method: "POST",
+      headers: {
+        origin: new URL(base).origin,
+        "content-type": "application/json",
+        cookie,
+      },
+      body: '{"chats": [',
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get("content-type") || "").toContain("application/json");
+    const text = await res.text();
+    expect(text).not.toContain("<");
+    expect(JSON.parse(text)).toEqual({ error: TAG_ERROR_INVALID_DATA });
+  });
+
+  it("POST /api/chats/tags responde 400 para tag inexistente, não 404", async () => {
+    const user = await seedConnected("tag-inexistente-api@example.com");
+    const cookie = login("tag-inexistente-api@example.com");
+    const jid = "5511911110777@s.whatsapp.net";
+    await store.upsertChat(user.id, { jid, name: "Contato", isGroup: false });
+    const opaque = store.opaqueChatId(jid);
+    const res = await postJson("/api/chats/tags", cookie, {
+      chats: [opaque],
+      add: ["00000000-0000-4000-8000-000000000000"],
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: TAG_ERROR_NOT_FOUND });
+  });
+
+  it("POST /api/chats/tags aceita conversa com JID com sufixo de dispositivo", async () => {
+    const user = await seedConnected("jid-dispositivo-api@example.com");
+    const cookie = login("jid-dispositivo-api@example.com");
+    const jid = "5511911110888:12@s.whatsapp.net";
+    await store.upsertChat(user.id, { jid, name: "Com dispositivo", isGroup: false });
+    const tag = (await store.createTag(user.id, { name: "Pessoal", color: "teal" })).tag;
+    const opaque = store.opaqueChatId(jid);
+    const res = await postJson("/api/chats/tags", cookie, { chats: [opaque], add: [tag.id] });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      chats: Array<{ id: string; tags: Array<{ id: string }> }>;
+    };
+    expect(body.chats.find((chat) => chat.id === opaque)?.tags.map((item) => item.id)).toContain(tag.id);
+    expect((await store.getChatTags(user.id, jid)).map((item) => item.id)).toContain(tag.id);
+  });
+
+  it("POST /api/chats/tags aplica o limite de 60 escritas por minuto por usuário", async () => {
+    const user = await seedConnected("limite-lote@example.com");
+    await seedConnected("outro-limite-lote@example.com", "5511977776665");
+    const cookie = login("limite-lote@example.com");
+    const jid = "5511911110100@s.whatsapp.net";
+    await store.upsertChat(user.id, { jid, name: "Contato limite", isGroup: false });
+    const opaque = store.opaqueChatId(jid);
+    for (let index = 0; index < 60; index += 1) {
+      const res = await postJson("/api/chats/tags", cookie, { chats: [opaque] });
+      expect(res.status, `requisição ${index + 1}`).toBe(400);
+    }
+    const limited = await postJson("/api/chats/tags", cookie, { chats: [opaque] });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(await limited.json()).toEqual({
+      error: "Limite de alterações de tags atingido. Tente novamente mais tarde.",
+    });
+
+    const otherCookie = login("outro-limite-lote@example.com");
+    const other = await postJson("/api/chats/tags", otherCookie, { chats: [opaque] });
+    expect(other.status).toBe(400);
+  });
+
+  it("GET /api/chats filtra por tags any/all antes da paginação, busca por nome de tag e renderiza chips no SSR", async () => {
+    const user = await seedConnected("filtro-tags@example.com");
+    const cookie = login("filtro-tags@example.com");
+    const tagA = (await store.createTag(user.id, { name: "Família", color: "rose" })).tag;
+    const tagB = (await store.createTag(user.id, { name: "Trabalho", color: "blue" })).tag;
+    const tagC = (await store.createTag(user.id, { name: "Amigos", color: "green" })).tag;
+    const tagD = (await store.createTag(user.id, { name: "Escola", color: "#0ea5e9" })).tag;
+    const emptyTag = (await store.createTag(user.id, { name: "Vazia", color: "slate" })).tag;
+    const baseTime = Date.UTC(2026, 11, 20, 12, 0, 0);
+    const chats = [
+      { jid: "5511911120001@s.whatsapp.net", name: "Ana", minutes: 1 },
+      { jid: "5511911120002@s.whatsapp.net", name: "Bruno", minutes: 2 },
+      { jid: "5511911120003@s.whatsapp.net", name: "Carla", minutes: 3 },
+      { jid: "5511911120004@s.whatsapp.net", name: "Diana", minutes: 4 },
+      { jid: "5511911120005@s.whatsapp.net", name: "Eduardo", minutes: 5 },
+    ];
+    for (const chat of chats) {
+      await store.upsertChat(user.id, {
+        jid: chat.jid,
+        name: chat.name,
+        isGroup: false,
+        at: new Date(baseTime - chat.minutes * 60_000),
+      });
+    }
+    await store.upsertChat(user.id, {
+      jid: "120363000000000123@g.us",
+      name: "Grupo Família",
+      isGroup: true,
+      at: new Date(baseTime - 6 * 60_000),
+    });
+    await store.assignChatTags(user.id, {
+      chatJids: [chats[0]!.jid],
+      add: [tagA.id],
+      origin: "assistant",
+      clientName: "Agente",
+    });
+    await store.assignChatTags(user.id, { chatJids: [chats[0]!.jid], add: [tagB.id, tagC.id, tagD.id] });
+    await store.assignChatTags(user.id, { chatJids: [chats[1]!.jid], add: [tagA.id] });
+    await store.assignChatTags(user.id, { chatJids: [chats[2]!.jid], add: [tagB.id, tagC.id] });
+    await store.assignChatTags(user.id, { chatJids: [chats[4]!.jid], add: [tagB.id] });
+    await store.assignChatTags(user.id, { chatJids: ["120363000000000123@g.us"], add: [tagA.id] });
+
+    const ssr = await getHtml("/?tab=conversas", cookie);
+    expect(ssr).toContain("Filtrar por tags");
+    expect(ssr).toContain('class="tag-filter-chips"');
+    expect(ssr).toContain(`data-tag-filter-id="${tagA.id}"`);
+    expect(ssr).toContain("Qualquer tag");
+    expect(ssr).toContain("Todas as tags");
+    expect(ssr).toContain("Limpar filtro");
+    const filterBar = ssr.slice(ssr.indexOf("data-tag-filter-bar"), ssr.indexOf('id="chat-tags"'));
+    expect(filterBar).not.toContain("data-filter=");
+    expect(ssr).toContain("data-bulk-tags");
+    expect(ssr).not.toContain('data-bulk-action="tags"');
+    expect(ssr).toContain("Tags das conversas selecionadas");
+    expect(ssr).toContain("Manter");
+    expect(ssr).toContain("Adicionar");
+    expect(ssr).toContain("Remover");
+    expect(ssr).toContain("Envie no máximo 50 conversas por vez.");
+    expect(ssr).toContain("Criar tag");
+    const anaItem = ssr.match(/<li[^>]*data-chat-label="Ana"[\s\S]*?<\/li>/)?.[0] ?? "";
+    expect(anaItem).not.toBe("");
+    expect((anaItem.match(/chat-tag-chip/g) ?? []).length).toBe(3);
+    expect(anaItem).toContain("+1");
+    expect(anaItem).toContain("style=\"background:#0EA5E9;");
+    expect(anaItem).toMatch(new RegExp(`data-chat-assistant-tags="[^"]*${tagA.id}`));
+    expect(ssr).not.toContain("@s.whatsapp.net");
+    expect(ssr).not.toContain("5511911120001");
+    expect(ssr).not.toMatch(/\bRAM\b/);
+
+    const all = await fetch(`${base}/api/chats?tab=conversas&limit=100`, { headers: { cookie } });
+    expect(all.status).toBe(200);
+    const allText = await all.text();
+    expect(allText).not.toContain("@s.whatsapp.net");
+    expect(allText).not.toContain("@g.us");
+    expect(allText).not.toContain("5511911120001");
+    const allBody = JSON.parse(allText) as {
+      total: number;
+      counts: { all: number };
+      items: Array<{
+        id: string;
+        label: string;
+        tags: Array<Record<string, unknown> & { id: string; name: string; linkCreatedBy?: string }>;
+      }>;
+    };
+    expect(allBody.total).toBe(5);
+    expect(allBody.counts.all).toBe(5);
+    const ana = allBody.items.find((item) => item.label === "Ana");
+    expect(ana?.tags).toHaveLength(4);
+    expect(ana?.tags.find((tag) => tag.id === tagA.id)).toMatchObject({
+      name: "Família",
+      colorKey: "rose",
+      colorHex: null,
+      bg: "#FFE4E6",
+      fg: "#881337",
+      createdBy: "user",
+      createdByClientName: null,
+      linkCreatedBy: "assistant",
+      linkCreatedByClientName: "Agente",
+    });
+    expect(ana?.tags.find((tag) => tag.id === tagD.id)).toMatchObject({
+      name: "Escola",
+      colorKey: "custom",
+      colorHex: "#0EA5E9",
+      bg: "#0EA5E9",
+    });
+
+    async function fetchFiltered(query: Record<string, string>) {
+      const params = new URLSearchParams({ tab: "conversas", limit: "100", ...query });
+      const res = await fetch(`${base}/api/chats?${params.toString()}`, { headers: { cookie } });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).not.toContain("@s.whatsapp.net");
+      expect(text).not.toContain("5511911120001");
+      return JSON.parse(text) as {
+        total: number;
+        hasMore: boolean;
+        nextOffset: number;
+        counts: { all: number };
+        items: Array<{ label: string; tags: Array<{ id: string }> }>;
+      };
+    }
+
+    const any = await fetchFiltered({ tags: `${tagA.id},${tagB.id}`, tags_match: "any" });
+    expect(any.total).toBe(4);
+    expect(any.counts.all).toBe(5);
+    expect(any.items.map((item) => item.label)).toEqual(["Ana", "Bruno", "Carla", "Eduardo"]);
+
+    const page1 = await fetchFiltered({ tags: `${tagA.id},${tagB.id}`, tags_match: "any", limit: "2", offset: "0" });
+    expect(page1.total).toBe(4);
+    expect(page1.items.map((item) => item.label)).toEqual(["Ana", "Bruno"]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextOffset).toBe(2);
+    const page2 = await fetchFiltered({ tags: `${tagA.id},${tagB.id}`, tags_match: "any", limit: "2", offset: "2" });
+    expect(page2.total).toBe(4);
+    expect(page2.items.map((item) => item.label)).toEqual(["Carla", "Eduardo"]);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.nextOffset).toBe(4);
+
+    const allMatch = await fetchFiltered({ tags: `${tagA.id},${tagB.id}`, tags_match: "all" });
+    expect(allMatch.total).toBe(1);
+    expect(allMatch.items.map((item) => item.label)).toEqual(["Ana"]);
+    expect(allMatch.items[0]?.tags.every((tag) => [tagA.id, tagB.id, tagC.id, tagD.id].includes(tag.id))).toBe(true);
+
+    const byTagName = await fetchFiltered({ q: "amig" });
+    expect(byTagName.total).toBe(2);
+    expect(byTagName.items.map((item) => item.label)).toEqual(["Ana", "Carla"]);
+    const byCustomTagName = await fetchFiltered({ q: "escola" });
+    expect(byCustomTagName.items.map((item) => item.label)).toEqual(["Ana"]);
+    const combined = await fetchFiltered({ q: "escola", tags: tagB.id, tags_match: "any" });
+    expect(combined.items.map((item) => item.label)).toEqual(["Ana"]);
+
+    const noResults = await fetchFiltered({ tags: emptyTag.id });
+    expect(noResults.total).toBe(0);
+    expect(noResults.items).toEqual([]);
+    expect(noResults.counts.all).toBe(5);
+
+    const groups = await fetch(`${base}/api/chats?tab=grupos&tags=${tagA.id}&tags_match=any`, {
+      headers: { cookie },
+    });
+    const groupsBody = (await groups.json()) as { total: number; items: Array<{ label: string }> };
+    expect(groupsBody.total).toBe(1);
+    expect(groupsBody.items.map((item) => item.label)).toEqual(["Grupo Família"]);
+  });
+
+  it("mantém o CSS e o JS do filtro de tags, chips e painel de tags em massa no mobile", () => {
+    const css = readFileSync(new URL("../public/styles.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.chat-tag-row\s*\{[^}]*min-width:\s*0/);
+    expect(css).toMatch(/\.tag-filter-chips\s*\{[^}]*overflow-x:\s*auto/);
+    expect(css).toMatch(/\.tag-filter-bar\s*\{[^}]*max-width:\s*100%/);
+    expect(css).toMatch(/\.bulk-tags-sheet\.is-open\s*\{[^}]*z-index:\s*60;/);
+    expect(css).toMatch(/\.bulk-tags-sheet\.is-open\s*\{[^}]*position:\s*fixed/);
+    expect(css).not.toMatch(/\.bulk-tags-sheet\.is-open\s*\{[^}]*z-index:\s*95;/);
+    const mobile = css.slice(css.lastIndexOf("@media (max-width: 760px)"));
+    expect(mobile).toMatch(/\.tag-filter-chip[\s\S]*?min-height:\s*44px/);
+    expect(mobile).toMatch(/\.bulk-tag-mode[\s\S]*?min-height:\s*44px/);
+    expect(css).toMatch(/\.bulk-bar \.bulk-icon-btn\.bulk-tags-btn\s*\{[^}]*min-height:\s*44px/);
+
+    const js = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+    expect(js).toContain("data-tag-filter-id");
+    expect(js).toContain("data-tag-match");
+    expect(js).toContain("data-tag-filter-clear");
+    expect(js).toContain("Seleção limpa porque o filtro mudou.");
+    expect(js).toContain("Nenhuma conversa encontrada com essas tags.");
+    expect(js).toContain("Envie no máximo 50 conversas por vez.");
+    expect(js).toContain("data-bulk-tags");
+    expect(js).toContain("/api/chats/tags");
+    expect(js).toContain("\"/?tab=conversas&notice=tags_session_renewed#chat-tags\"");
+    expect(js).toContain("\"/?tab=grupos&notice=tags_session_renewed#chat-tags\"");
+    expect(js).toContain("chip.textContent");
+    expect(js).toContain("chip.style.backgroundColor");
+    expect(js).not.toMatch(/\bRAM\b/);
+
+    const web = readFileSync(new URL("../src/web.ts", import.meta.url), "utf8");
+    expect(web).toContain("data-bulk-tags");
+    expect(web).toContain("data-tag-filter-id");
+    expect(web).not.toContain('data-bulk-action="tags"');
+    expect(web).toContain('role="status"');
+    expect(web).toContain('role="alert"');
   });
 });
