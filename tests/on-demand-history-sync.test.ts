@@ -223,6 +223,22 @@ describe("botão Sincronizar histórico agora (Privacidade)", () => {
     const html = await res.text();
     expect(html).toContain('action="/settings/sync-history"');
     expect(html).toContain("Sincronizar histórico agora");
+    const tooltip = /<div class="conn-popover sync-history-tooltip" id="sync-history-tooltip"[^>]*data-sync-history-tooltip-panel hidden>([\s\S]*?)<\/div>/.exec(html);
+    expect(tooltip).not.toBeNull();
+    expect(tooltip![1]).toContain("Pede ao seu celular as mensagens recentes das conversas liberadas");
+    expect(tooltip![1]).toContain("A referência técnica (identificador, direção e horário, sem conteúdo)");
+    expect(tooltip![1]).toContain("memória temporária");
+    expect(tooltip![1]).toContain("Conversas bloqueadas não guardam essa referência.");
+    const trigger = /<button type="button" class="sync-history-info-trigger" data-sync-history-tooltip-trigger aria-label="Entenda como funciona a sincronização de histórico" aria-expanded="false" aria-controls="sync-history-tooltip" aria-describedby="sync-history-tooltip">/.test(html);
+    expect(trigger).toBe(true);
+    const visible = html.replace(/<div[^>]*data-sync-history-tooltip-panel[^>]*>[\s\S]*?<\/div>/g, "");
+    expect(visible).not.toContain("Pede ao celular as mensagens recentes das conversas liberadas.");
+    expect(visible).not.toContain("A referência técnica (identificador, direção e horário, sem conteúdo)");
+    const syncForm = html.indexOf('<form method="post" action="/settings/sync-history">');
+    const triggerIndex = html.indexOf('aria-controls="sync-history-tooltip"');
+    expect(syncForm).toBeGreaterThan(-1);
+    expect(triggerIndex).toBeGreaterThan(syncForm);
+    expect(html.indexOf("</form>", syncForm)).toBeLessThan(triggerIndex);
   });
 
   it("pede histórico só de conversas liberadas com âncora, com os 5 parâmetros", async () => {

@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS outbound_webhooks (
   secret_enc TEXT NOT NULL,
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
   chat_scope TEXT NOT NULL DEFAULT 'allowed',
+  chat_kind TEXT NOT NULL DEFAULT 'all',
   mentions_only BOOLEAN NOT NULL DEFAULT FALSE,
   consecutive_failures INTEGER NOT NULL DEFAULT 0,
   disabled_reason TEXT,
@@ -162,6 +163,7 @@ CREATE TABLE IF NOT EXISTS outbound_webhooks (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT outbound_webhooks_chat_scope_chk CHECK (chat_scope IN ('allowed', 'reply')),
+  CONSTRAINT outbound_webhooks_chat_kind_chk CHECK (chat_kind IN ('all', 'contacts', 'groups')),
   CONSTRAINT outbound_webhooks_disabled_reason_chk CHECK (
     disabled_reason IS NULL OR disabled_reason IN ('consecutive_failures')
   )

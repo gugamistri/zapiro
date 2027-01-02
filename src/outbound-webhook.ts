@@ -40,13 +40,26 @@ export class OutboundWebhookPanelError extends Error {
 }
 
 export type OutboundWebhookChatScope = "allowed" | "reply";
+export type OutboundWebhookChatKind = "all" | "contacts" | "groups";
 export type OutboundWebhookEvent = "message.received" | "webhook.test";
+
+export function normalizeOutboundWebhookChatKind(value: unknown): OutboundWebhookChatKind {
+  return value === "contacts" || value === "groups" ? value : "all";
+}
+
+function chatKindMatches(value: unknown, isGroup: boolean): boolean {
+  const kind = normalizeOutboundWebhookChatKind(value);
+  if (kind === "contacts") return isGroup === false;
+  if (kind === "groups") return isGroup === true;
+  return true;
+}
 
 export interface OutboundWebhookPanelData {
   configured: boolean;
   url: string;
   enabled: boolean;
   chatScope: OutboundWebhookChatScope;
+  chatKind: OutboundWebhookChatKind;
   mentionsOnly: boolean;
   maskedSecret: string | null;
   consecutiveFailures: number;
@@ -62,6 +75,7 @@ export interface OutboundWebhookPanelData {
   error?: string | null;
   draftUrl?: string | null;
   draftChatScope?: OutboundWebhookChatScope;
+  draftChatKind?: OutboundWebhookChatKind;
   draftMentionsOnly?: boolean;
 }
 
@@ -82,6 +96,7 @@ interface WebhookRow {
   secret_enc: string;
   enabled: boolean;
   chat_scope: OutboundWebhookChatScope;
+  chat_kind: OutboundWebhookChatKind | null;
   mentions_only: boolean;
   consecutive_failures: number | string;
   disabled_reason: string | null;
@@ -432,6 +447,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     if (!chat) return;
     if (row.chat_scope === "reply" && chat.permission !== "reply") return;
     if (row.mentions_only && !state.mentionsMe) return;
+    if (!chatKindMatches(row.chat_kind, chat.is_group)) return;
     const deliveryId = randomId();
     const payload = buildMessageReceivedPayload({
       deliveryId,
@@ -452,6 +468,8 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       epoch,
       countFailure: true,
       singleAttempt: false,
+      chatJid: state.chatJid,
+      mentionsMe: state.mentionsMe,
     });
   }
 
@@ -479,6 +497,54 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     return outcome.ok ? { ok: true } : { ok: false, errorSummary: outcome.errorSummary ?? OUTBOUND_WEBHOOK_MESSAGES.connect };
   }
 
+  private async messageStillMatches(input: {
+    userId: string;
+    row: WebhookRow;
+    chatJid: string;
+    mentionsMe: boolean;
+  }): Promise<boolean> {
+    const chat = await this.store.getReadableChatForOutbound(input.userId, input.chatJid);
+    if (!chat) return false;
+    if (input.row.chat_scope === "reply" && chat.permission !== "reply") return false;
+    if (input.row.mentions_only && !input.mentionsMe) return false;
+    if (!chatKindMatches(input.row.chat_kind, chat.is_group)) return false;
+    return true;
+  }
+
+  private async abortDelivery(input: {
+    userId: string;
+    deliveryId: string;
+    event: OutboundWebhookEvent;
+    epoch: number;
+    attempts: number;
+    lastHttpStatus: number | null;
+    lastErrorSummary: string | null;
+    countFailure: boolean;
+  }): Promise<DeliveryOutcome> {
+    // Sem nenhuma tentativa HTTP, o lote fora do filtro novo é descartado em silêncio.
+    if (input.attempts > 0 && !this.isCancelled(input.userId, input.epoch)) {
+      const current = await this.loadWebhook(input.userId);
+      if (current && current.enabled) {
+        await this.recordOutcome({
+          userId: input.userId,
+          deliveryId: input.deliveryId,
+          event: input.event,
+          ok: false,
+          httpStatus: input.lastHttpStatus,
+          errorSummary: input.lastErrorSummary,
+          attemptCount: input.attempts,
+          countFailure: input.countFailure,
+        });
+      }
+    }
+    return {
+      ok: false,
+      httpStatus: input.lastHttpStatus,
+      errorSummary: input.lastErrorSummary,
+      attempts: input.attempts,
+    };
+  }
+
   private async deliver(input: {
     userId: string;
     deliveryId: string;
@@ -487,12 +553,33 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     epoch: number;
     countFailure: boolean;
     singleAttempt: boolean;
+    chatJid?: string;
+    mentionsMe?: boolean;
   }): Promise<DeliveryOutcome> {
     const { userId, deliveryId, event, body, epoch, countFailure, singleAttempt } = input;
     const maxAttempts = singleAttempt ? 1 : this.maxAttempts();
     let attempts = 0;
     let lastHttpStatus: number | null = null;
     let lastErrorSummary: string | null = OUTBOUND_WEBHOOK_MESSAGES.connect;
+    const abort = () => this.abortDelivery({
+      userId,
+      deliveryId,
+      event,
+      epoch,
+      attempts,
+      lastHttpStatus,
+      lastErrorSummary,
+      countFailure,
+    });
+    const messageOutOfFilter = async (row: WebhookRow): Promise<boolean> => {
+      if (event !== OUTBOUND_WEBHOOK_EVENT_MESSAGE_RECEIVED || input.chatJid === undefined) return false;
+      return !(await this.messageStillMatches({
+        userId,
+        row,
+        chatJid: input.chatJid,
+        mentionsMe: Boolean(input.mentionsMe),
+      }));
+    };
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (this.isCancelled(userId, epoch)) {
         return { ok: false, httpStatus: lastHttpStatus, errorSummary: lastErrorSummary, attempts };
@@ -503,6 +590,9 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       }
       if (!(await this.store.getUser(userId))) {
         return { ok: false, httpStatus: lastHttpStatus, errorSummary: lastErrorSummary, attempts };
+      }
+      if (await messageOutOfFilter(row)) {
+        return abort();
       }
 
       // Limite por usuário: adia sem contar falha consecutiva nem consumir tentativa.
@@ -522,6 +612,9 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
         }
         if (!(await this.store.getUser(userId))) {
           return { ok: false, httpStatus: lastHttpStatus, errorSummary: lastErrorSummary, attempts };
+        }
+        if (await messageOutOfFilter(row)) {
+          return abort();
         }
         rate = this.checkAndConsumeRate(userId);
       }
@@ -739,6 +832,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
         url: "",
         enabled: false,
         chatScope: "allowed",
+        chatKind: "all",
         mentionsOnly: false,
         maskedSecret: null,
         consecutiveFailures: 0,
@@ -761,6 +855,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       url: row.url,
       enabled: Boolean(row.enabled),
       chatScope: row.chat_scope === "reply" ? "reply" : "allowed",
+      chatKind: normalizeOutboundWebhookChatKind(row.chat_kind),
       mentionsOnly: Boolean(row.mentions_only),
       maskedSecret,
       consecutiveFailures: Number(row.consecutive_failures ?? 0),
@@ -775,7 +870,13 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
 
   async saveWebhook(
     userId: string,
-    input: { url: string; chatScope: OutboundWebhookChatScope; mentionsOnly: boolean },
+    input: {
+      url: string;
+      chatScope: OutboundWebhookChatScope;
+      mentionsOnly: boolean;
+      /** Ausente em formulário antigo: preserva o valor salvo ou usa 'all' na criação. */
+      chatKind?: OutboundWebhookChatKind;
+    },
   ): Promise<{ created: boolean; secret: string | null }> {
     const trimmed = String(input.url ?? "").trim();
     await resolveOutboundWebhookUrl(trimmed, { resolver: this.resolver });
@@ -783,19 +884,21 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     const mentionsOnly = Boolean(input.mentionsOnly);
     const existing = await this.loadWebhook(userId);
     if (existing) {
+      const chatKind = normalizeOutboundWebhookChatKind(input.chatKind ?? existing.chat_kind);
       await this.store.db.query(
         `UPDATE outbound_webhooks
-         SET url = $2, chat_scope = $3, mentions_only = $4, updated_at = NOW()
+         SET url = $2, chat_scope = $3, mentions_only = $4, chat_kind = $5, updated_at = NOW()
          WHERE user_id = $1`,
-        [userId, trimmed, chatScope, mentionsOnly],
+        [userId, trimmed, chatScope, mentionsOnly, chatKind],
       );
       return { created: false, secret: null };
     }
+    const chatKind = normalizeOutboundWebhookChatKind(input.chatKind ?? "all");
     const secret = generateOutboundWebhookSecret();
     await this.store.db.query(
-      `INSERT INTO outbound_webhooks (user_id, url, secret_enc, enabled, chat_scope, mentions_only)
-       VALUES ($1, $2, $3, TRUE, $4, $5)`,
-      [userId, trimmed, encryptText(this.config.messageEncryptionKey, secret), chatScope, mentionsOnly],
+      `INSERT INTO outbound_webhooks (user_id, url, secret_enc, enabled, chat_scope, chat_kind, mentions_only)
+       VALUES ($1, $2, $3, TRUE, $4, $5, $6)`,
+      [userId, trimmed, encryptText(this.config.messageEncryptionKey, secret), chatScope, chatKind, mentionsOnly],
     );
     return { created: true, secret };
   }

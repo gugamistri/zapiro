@@ -1015,6 +1015,31 @@ function renderAgentsTab(input: {
   </div>`;
 }
 
+function renderInfoTooltip(input: { id: string; label: string; content: string }): string {
+  return `<div class="sync-history-info" data-sync-history-tooltip>
+          <button type="button" class="sync-history-info-trigger" data-sync-history-tooltip-trigger aria-label="${esc(input.label)}" aria-expanded="false" aria-controls="${esc(input.id)}" aria-describedby="${esc(input.id)}">${ICONS.info}</button>
+          <div class="conn-popover sync-history-tooltip" id="${esc(input.id)}" role="tooltip" data-sync-history-tooltip-panel hidden>${input.content}</div>
+        </div>`;
+}
+
+function renderActionTooltip(input: {
+  id: string;
+  label: string;
+  buttonClass: string;
+  icon: string;
+  formAttributes?: string;
+  hiddenInput?: string;
+}): string {
+  const button = `<button class="${input.buttonClass} outbound-webhook-icon-btn" type="submit" data-sync-history-tooltip-action-trigger aria-label="${esc(input.label)}" aria-describedby="${esc(input.id)}">${input.icon}</button>`;
+  const inner = input.formAttributes
+    ? `<form ${input.formAttributes}>${input.hiddenInput ?? ""}${button}</form>`
+    : button;
+  return `<div class="outbound-webhook-action-tooltip" data-sync-history-tooltip>
+          ${inner}
+          <div class="conn-popover sync-history-tooltip" id="${esc(input.id)}" role="tooltip" data-sync-history-tooltip-panel hidden>${esc(input.label)}</div>
+        </div>`;
+}
+
 function renderMediaPrivacyText(config: AppConfig): string {
   const base =
     "Imagens, vídeos, áudios, documentos e figurinhas não ficam guardados. O assistente só baixa quando pede para ver ou transcrever, e apenas de conversas liberadas. O arquivo é processado só em memória temporária e descartado logo depois.";
@@ -1036,10 +1061,28 @@ function renderMediaPrivacyText(config: AppConfig): string {
   return `${base} A transcrição não está ativa neste servidor e nenhum áudio é enviado a terceiros.`;
 }
 
+function renderMediaPrivacySummary(config: AppConfig): string {
+  if (localTranscriptionEnabled(config)) {
+    return "Sem guardar mídias. Transcrição local no Zapiro.";
+  }
+  if (config.transcribeUrl) {
+    return "Sem guardar mídias. Transcrição: serviço externo.";
+  }
+  if (config.transcribeProvider === "deepgram") {
+    return "Sem guardar mídias. Transcrição: Deepgram (externa).";
+  }
+  if (config.transcribeProvider === "openai") {
+    return "Sem guardar mídias. Transcrição: OpenAI (externa).";
+  }
+  return "Sem guardar mídias. Transcrição desativada.";
+}
+
 function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
   const configured = data.configured;
   const draftUrl = data.draftUrl ?? data.url;
   const scope = data.draftChatScope ?? data.chatScope;
+  const rawChatKind = data.draftChatKind ?? data.chatKind ?? "all";
+  const chatKind = rawChatKind === "contacts" || rawChatKind === "groups" ? rawChatKind : "all";
   const mentionsOnly = data.draftMentionsOnly ?? data.mentionsOnly;
   const autoDisabled = data.disabledReason === "consecutive_failures";
   const statusBadge = !configured
@@ -1066,27 +1109,48 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
         <div>
           <strong>O webhook foi desativado automaticamente após 10 falhas seguidas.</strong>
           <p>Reative para voltar a receber avisos. A contagem de falhas consecutivas será zerada.</p>
-          <form method="post" action="/settings/outbound-webhook/reactivate">
-            <button class="btn btn-secondary btn-sm" type="submit">Reativar webhook</button>
-          </form>
+          ${renderActionTooltip({
+            id: "outbound-webhook-reactivate-tooltip",
+            label: "Reativar webhook",
+            buttonClass: "btn btn-secondary btn-sm",
+            icon: ICONS.refresh,
+            formAttributes: 'method="post" action="/settings/outbound-webhook/reactivate"',
+          })}
         </div>
       </div>`
     : "";
+  const enabledLabel = data.enabled ? "Desativar webhook" : "Ativar webhook";
   const actions = configured
     ? `<div class="outbound-webhook-actions">
-        <form method="post" action="/settings/outbound-webhook/enabled">
-          <input type="hidden" name="enabled" value="${data.enabled ? "0" : "1"}">
-          <button class="btn btn-secondary btn-sm" type="submit">${data.enabled ? "Desativar webhook" : "Ativar webhook"}</button>
-        </form>
-        <form method="post" action="/settings/outbound-webhook/test">
-          <button class="btn btn-secondary btn-sm" type="submit">Enviar evento de teste</button>
-        </form>
-        <form method="post" action="/settings/outbound-webhook/rotate" data-confirm-title="Rotacionar segredo do webhook?" data-confirm-body="O segredo anterior deixa de valer imediatamente. O novo segredo será exibido uma única vez." data-confirm-label="Rotacionar segredo">
-          <button class="btn btn-secondary btn-sm" type="submit">Rotacionar segredo</button>
-        </form>
-        <form method="post" action="/settings/outbound-webhook/delete" data-confirm-title="Remover webhook de saída?" data-confirm-body="Remove a URL, o segredo e o histórico de entregas do webhook de saída. Você pode configurar outro depois." data-confirm-label="Remover webhook">
-          <button class="btn btn-danger-outline btn-sm" type="submit">${ICONS.trash} Remover webhook</button>
-        </form>
+        ${renderActionTooltip({
+          id: "outbound-webhook-enabled-tooltip",
+          label: enabledLabel,
+          buttonClass: "btn btn-secondary btn-sm",
+          icon: data.enabled ? ICONS.eyeOff : ICONS.check,
+          formAttributes: 'method="post" action="/settings/outbound-webhook/enabled"',
+          hiddenInput: `<input type="hidden" name="enabled" value="${data.enabled ? "0" : "1"}">`,
+        })}
+        ${renderActionTooltip({
+          id: "outbound-webhook-test-tooltip",
+          label: "Enviar evento de teste",
+          buttonClass: "btn btn-secondary btn-sm",
+          icon: ICONS.send,
+          formAttributes: 'method="post" action="/settings/outbound-webhook/test"',
+        })}
+        ${renderActionTooltip({
+          id: "outbound-webhook-rotate-tooltip",
+          label: "Rotacionar segredo",
+          buttonClass: "btn btn-secondary btn-sm",
+          icon: ICONS.rotate,
+          formAttributes: 'method="post" action="/settings/outbound-webhook/rotate" data-confirm-title="Rotacionar segredo do webhook?" data-confirm-body="O segredo anterior deixa de valer imediatamente. O novo segredo será exibido uma única vez." data-confirm-label="Rotacionar segredo"',
+        })}
+        ${renderActionTooltip({
+          id: "outbound-webhook-delete-tooltip",
+          label: "Remover webhook",
+          buttonClass: "btn btn-danger btn-sm",
+          icon: ICONS.trash,
+          formAttributes: 'method="post" action="/settings/outbound-webhook/delete" data-confirm-title="Remover webhook de saída?" data-confirm-body="Remove a URL, o segredo e o histórico de entregas do webhook de saída. Você pode configurar outro depois." data-confirm-label="Remover webhook"',
+        })}
       </div>`
     : "";
   const secretPreview = configured
@@ -1096,7 +1160,14 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
     <div class="panel-card-head">
       <div>
         <h2 id="outbound-webhook-title">Webhook de saída</h2>
-        <p>Avisa uma URL HTTPS pública quando chega mensagem nova ao vivo em conversa liberada. O aviso não leva texto, mídia, legenda nem telefone do remetente: o receptor recebe o <code>chat_id</code> e chama <code>get_messages</code> para ler a conversa. As mensagens são agrupadas em janela fixa de 60 segundos por conversa, contada da primeira mensagem do lote; mensagens seguintes não reiniciam nem estendem o prazo.</p>
+        <div class="privacy-info-row">
+          <p>Avisa sua URL em contato ou grupo liberado, sem enviar o conteúdo.</p>
+          ${renderInfoTooltip({
+            id: "outbound-webhook-intro-tooltip",
+            label: "Entenda como o webhook de saída funciona",
+            content: "Avisa uma URL HTTPS pública quando chega mensagem nova ao vivo em conversa liberada, isto é, contato individual ou grupo. O aviso não leva texto, mídia, legenda nem telefone do remetente: o receptor recebe o <code>chat_id</code> e chama <code>get_messages</code> para ler a conversa. As mensagens são agrupadas em janela fixa de 60 segundos por conversa, contada da primeira mensagem do lote; mensagens seguintes não reiniciam nem estendem o prazo.",
+          })}
+        </div>
       </div>
       ${statusBadge}
     </div>
@@ -1107,34 +1178,83 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
     <form method="post" action="/settings/outbound-webhook" class="stack-sm outbound-webhook-form">
       <div class="field">
         <label for="outbound-webhook-url">URL do webhook</label>
-        <input id="outbound-webhook-url" name="url" type="url" maxlength="2048" value="${esc(draftUrl)}" placeholder="https://seu-receptor.example/webhook" autocomplete="off" spellcheck="false" aria-describedby="outbound-webhook-url-hint">
-        <span id="outbound-webhook-url-hint" class="small muted">Precisa ser uma URL HTTPS pública. Endereços locais, privados ou reservados são recusados e redirecionamentos não são seguidos.</span>
+        <input id="outbound-webhook-url" name="url" type="url" maxlength="2048" value="${esc(draftUrl)}" placeholder="https://seu-receptor.example/webhook" autocomplete="off" spellcheck="false" aria-describedby="outbound-webhook-url-hint outbound-webhook-url-tooltip">
+        <div class="privacy-info-row">
+          <span id="outbound-webhook-url-hint" class="small muted">Use uma URL HTTPS pública.</span>
+          ${renderInfoTooltip({
+            id: "outbound-webhook-url-tooltip",
+            label: "Entenda os requisitos da URL do webhook",
+            content: "Precisa ser uma URL HTTPS pública. Endereços locais, privados ou reservados são recusados e redirecionamentos não são seguidos.",
+          })}
+        </div>
       </div>
       <fieldset class="outbound-webhook-filters">
         <legend>Filtros</legend>
         <label class="outbound-webhook-filter">
           <input type="radio" name="chat_scope" value="allowed"${scope === "allowed" ? " checked" : ""}>
-          <span><strong>Conversas liberadas</strong> — inclui “Só leitura” e “Ler e enviar”.</span>
+          <span><strong>Conversas liberadas</strong> — contatos individuais e grupos, em “Só leitura” ou “Ler e enviar”.</span>
         </label>
         <label class="outbound-webhook-filter">
           <input type="radio" name="chat_scope" value="reply"${scope === "reply" ? " checked" : ""}>
-          <span><strong>Somente “Ler e enviar”</strong> — avisa apenas conversas com envio liberado.</span>
+          <span><strong>Somente “Ler e enviar”</strong> — contatos individuais e grupos com envio liberado.</span>
         </label>
         <label class="outbound-webhook-filter">
           <input type="checkbox" name="mentions_only" value="1"${mentionsOnly ? " checked" : ""}>
           <span><strong>Somente quando eu for mencionado diretamente</strong></span>
         </label>
-        <p class="small muted">Menção direta é típica de grupos; com este filtro, conversas individuais quase nunca disparam. Menções gerais como @todos ou @all não contam como menção direta.</p>
+        <div class="privacy-info-row">
+          <p class="small muted">Menções gerais não contam.</p>
+          ${renderInfoTooltip({
+            id: "outbound-webhook-mentions-tooltip",
+            label: "Entenda como funciona o filtro de menções diretas",
+            content: "Menção direta é típica de grupos; com este filtro, conversas individuais quase nunca disparam. Menções gerais como @todos ou @all não contam como menção direta.",
+          })}
+        </div>
+      </fieldset>
+      <fieldset class="outbound-webhook-filters">
+        <legend>Tipo de conversa</legend>
+        <label class="outbound-webhook-filter">
+          <input type="radio" name="chat_kind" value="all"${chatKind === "all" ? " checked" : ""}>
+          <span>Contatos e grupos</span>
+        </label>
+        <label class="outbound-webhook-filter">
+          <input type="radio" name="chat_kind" value="contacts"${chatKind === "contacts" ? " checked" : ""}>
+          <span>Só contatos</span>
+        </label>
+        <label class="outbound-webhook-filter">
+          <input type="radio" name="chat_kind" value="groups"${chatKind === "groups" ? " checked" : ""}>
+          <span>Só grupos</span>
+        </label>
+        <div class="privacy-info-row">
+          <p class="small muted">O padrão avisa contatos e grupos.</p>
+          ${renderInfoTooltip({
+            id: "outbound-webhook-chat-kind-tooltip",
+            label: "Entenda o filtro de tipo de conversa do webhook",
+            content: "Contatos e grupos mantém o comportamento atual. Só contatos ignora grupos. Só grupos ignora conversas individuais. A escolha combina com o filtro de conversas liberadas ou só “Ler e enviar” e com menção direta.",
+          })}
+        </div>
       </fieldset>
       <div class="outbound-webhook-actions">
-        <button class="btn btn-primary btn-sm" type="submit">Salvar webhook</button>
+        ${renderActionTooltip({
+          id: "outbound-webhook-save-tooltip",
+          label: "Salvar webhook",
+          buttonClass: "btn btn-primary btn-sm",
+          icon: ICONS.save,
+        })}
       </div>
     </form>
     ${actions}
     <div class="outbound-webhook-status">
       ${lastDelivery}
       <p class="small muted">Falhas consecutivas: <strong>${data.consecutiveFailures}</strong></p>
-      <p class="small muted">O payload é assinado com HMAC-SHA256 e tem janela de replay de 300 segundos. O histórico guarda no máximo 20 entregas e nunca inclui o conteúdo das mensagens.</p>
+      <div class="privacy-info-row">
+        <p class="small muted">Avisos assinados; histórico sem conteúdo.</p>
+        ${renderInfoTooltip({
+          id: "outbound-webhook-signing-tooltip",
+          label: "Entenda a assinatura e o histórico do webhook",
+          content: "O payload é assinado com HMAC-SHA256 e tem janela de replay de 300 segundos. O histórico guarda no máximo 20 entregas e nunca inclui o conteúdo das mensagens.",
+        })}
+      </div>
     </div>
   </section>`;
 }
@@ -1170,7 +1290,14 @@ function renderPrivacyTab(input: {
       <div class="open-source-card-body">
         <span class="open-source-card-kicker">Open source · Licença MIT</span>
         <h2 id="open-source-panel-title">Código aberto para você auditar ou rodar no seu servidor</h2>
-        <p>O Zapiro é um projeto open source sob licença MIT. Você pode auditar todo o código-fonte no GitHub para verificar como o servidor trata suas mensagens ou rodar o Zapiro no próprio servidor (self-hosted).</p>
+        <div class="privacy-info-row">
+          <p>Audite ou hospede no seu servidor.</p>
+          ${renderInfoTooltip({
+            id: "privacy-open-source-tooltip",
+            label: "Entenda a licença e o código aberto do Zapiro",
+            content: "O Zapiro é um projeto open source sob licença MIT. Você pode auditar todo o código-fonte no GitHub para verificar como o servidor trata suas mensagens ou rodar o Zapiro no próprio servidor (self-hosted).",
+          })}
+        </div>
         <div class="open-source-card-actions">
           <a class="btn btn-secondary btn-sm" href="${OPEN_SOURCE_URL}" target="_blank" rel="noopener noreferrer">${ICONS.github} Ver código no GitHub</a>
         </div>
@@ -1187,10 +1314,11 @@ function renderPrivacyTab(input: {
         <form method="post" action="/settings/sync-history">
           <button class="btn btn-secondary" type="submit">Sincronizar histórico agora</button>
         </form>
-        <div class="sync-history-info" data-sync-history-tooltip>
-          <button type="button" class="sync-history-info-trigger" data-sync-history-tooltip-trigger aria-label="Entenda como funciona a sincronização de histórico" aria-expanded="false" aria-controls="sync-history-tooltip" aria-describedby="sync-history-tooltip">${ICONS.info}</button>
-          <div class="conn-popover sync-history-tooltip" id="sync-history-tooltip" role="tooltip" data-sync-history-tooltip-panel hidden>Pede ao seu celular as mensagens recentes das conversas liberadas, por exemplo logo depois de liberar uma conversa ou grupo. A referência técnica (identificador, direção e horário, sem conteúdo) da mensagem mais recente de cada conversa liberada fica guardada criptografada no banco para permitir buscar o histórico mesmo depois que as mensagens saem da memória temporária. Conversas bloqueadas não guardam essa referência. O conteúdo continua só na memória temporária, dentro do seu prazo de retenção.</div>
-        </div>
+        ${renderInfoTooltip({
+          id: "sync-history-tooltip",
+          label: "Entenda como funciona a sincronização de histórico",
+          content: "Pede ao seu celular as mensagens recentes das conversas liberadas, por exemplo logo depois de liberar uma conversa ou grupo. A referência técnica (identificador, direção e horário, sem conteúdo) da mensagem mais recente de cada conversa liberada fica guardada criptografada no banco para permitir buscar o histórico mesmo depois que as mensagens saem da memória temporária. Conversas bloqueadas não guardam essa referência. O conteúdo continua só na memória temporária, dentro do seu prazo de retenção.",
+        })}
       </div>
     </section>
 
@@ -1199,6 +1327,7 @@ function renderPrivacyTab(input: {
       url: "",
       enabled: false,
       chatScope: "allowed",
+      chatKind: "all",
       mentionsOnly: false,
       maskedSecret: null,
       consecutiveFailures: 0,
@@ -1270,7 +1399,14 @@ function renderPrivacyTab(input: {
       <div class="panel-card-head">
         <div>
           <h2>Mídia e transcrição</h2>
-          <p>${renderMediaPrivacyText(input.config)}</p>
+          <div class="privacy-info-row">
+            <p>${renderMediaPrivacySummary(input.config)}</p>
+            ${renderInfoTooltip({
+              id: "privacy-media-tooltip",
+              label: "Entenda como mídias e transcrições são tratadas",
+              content: renderMediaPrivacyText(input.config),
+            })}
+          </div>
         </div>
       </div>
     </section>

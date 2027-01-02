@@ -36,6 +36,7 @@ import {
   OutboundWebhookDispatcher,
   OutboundWebhookPanelError,
   OUTBOUND_WEBHOOK_MESSAGES,
+  type OutboundWebhookChatKind,
   type OutboundWebhookOptions,
   type OutboundWebhookPanelData,
 } from "./outbound-webhook.js";
@@ -1521,11 +1522,38 @@ export function createApp(deps: AppDeps): Express {
     const chatScope = String(req.body?.chat_scope ?? "allowed") === "reply" ? "reply" : "allowed";
     const mentionsRaw = req.body?.mentions_only;
     const mentionsOnly = mentionsRaw === "1" || mentionsRaw === "on" || mentionsRaw === "true";
+    const rawChatKind: unknown = req.body?.chat_kind;
+    let chatKind: OutboundWebhookChatKind | undefined;
+    let chatKindError: string | null = null;
+    if (rawChatKind !== undefined && rawChatKind !== null) {
+      if (typeof rawChatKind !== "string") {
+        chatKindError = "O tipo de conversa do webhook é inválido.";
+      } else if (rawChatKind.trim() === "") {
+        chatKindError = "Escolha o tipo de conversa do webhook.";
+      } else if (rawChatKind === "all" || rawChatKind === "contacts" || rawChatKind === "groups") {
+        chatKind = rawChatKind;
+      } else {
+        chatKindError = "O tipo de conversa do webhook é inválido.";
+      }
+    }
+    if (chatKindError) {
+      await sendPrivacidadePanel(res, user, {
+        status: 400,
+        outbound: {
+          error: chatKindError,
+          draftUrl: rawUrl,
+          draftChatScope: chatScope,
+          draftMentionsOnly: mentionsOnly,
+        },
+      });
+      return;
+    }
     try {
       const result = await outboundWebhook.saveWebhook(user.id, {
         url: rawUrl,
         chatScope,
         mentionsOnly,
+        ...(chatKind ? { chatKind } : {}),
       });
       if (result.created && result.secret) {
         await sendPrivacidadePanel(res, user, {
@@ -1533,6 +1561,7 @@ export function createApp(deps: AppDeps): Express {
             revealedSecret: result.secret,
             draftUrl: rawUrl.trim(),
             draftChatScope: chatScope,
+            ...(chatKind ? { draftChatKind: chatKind } : {}),
             draftMentionsOnly: mentionsOnly,
           },
         });
@@ -1549,6 +1578,7 @@ export function createApp(deps: AppDeps): Express {
           error: message,
           draftUrl: rawUrl,
           draftChatScope: chatScope,
+          ...(chatKind ? { draftChatKind: chatKind } : {}),
           draftMentionsOnly: mentionsOnly,
         },
       });

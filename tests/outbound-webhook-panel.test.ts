@@ -92,7 +92,7 @@ function origin(): string {
 
 function postForm(
   path: string,
-  fields: Record<string, string> = {},
+  fields: Record<string, string | string[]> = {},
   options: { cookie?: string | null; origin?: string | null } = {},
 ): Promise<Response> {
   const headers: Record<string, string> = { "content-type": "application/x-www-form-urlencoded" };
@@ -100,10 +100,18 @@ function postForm(
   if (cookieValue) headers.cookie = cookieValue;
   const originValue = options.origin === undefined ? origin() : options.origin;
   if (originValue) headers.origin = originValue;
+  const body = new URLSearchParams();
+  for (const [key, value] of Object.entries(fields)) {
+    if (Array.isArray(value)) {
+      for (const item of value) body.append(key, item);
+    } else {
+      body.append(key, value);
+    }
+  }
   return fetch(base + path, {
     method: "POST",
     headers,
-    body: new URLSearchParams(fields),
+    body,
     redirect: "manual",
   });
 }
@@ -119,6 +127,20 @@ function extractSecret(html: string): string {
   const match = /<code data-outbound-secret>([^<]+)<\/code>/.exec(html);
   if (!match) throw new Error("segredo não encontrado no HTML");
   return match[1]!;
+}
+
+function extractPanel(html: string, id: string): string {
+  const marker = `id="${id}"`;
+  const markerIndex = html.indexOf(marker);
+  if (markerIndex === -1) throw new Error(`painel ${id} não encontrado no HTML`);
+  const start = html.lastIndexOf("<div", markerIndex);
+  const end = html.indexOf("</div>", markerIndex);
+  if (start === -1 || end === -1) throw new Error(`painel ${id} malformado no HTML`);
+  return html.slice(start, end + "</div>".length);
+}
+
+function visibleWithoutPanels(html: string): string {
+  return html.replace(/<div[^>]*data-sync-history-tooltip-panel[^>]*>[\s\S]*?<\/div>/g, "");
 }
 
 async function createWebhook(fields: Record<string, string> = {}): Promise<{ secret: string; html: string }> {
@@ -145,14 +167,124 @@ describe("painel do webhook de saída", () => {
     expect(html).toContain('action="/settings/outbound-webhook"');
     expect(html).toContain('name="chat_scope" value="allowed"');
     expect(html).toContain('name="chat_scope" value="reply"');
+    expect(html).toContain('name="chat_kind" value="all" checked');
+    expect(html).toContain('name="chat_kind" value="contacts"');
+    expect(html).toContain('name="chat_kind" value="groups"');
     expect(html).toContain('name="mentions_only"');
-    expect(html).toContain("Menção direta é típica de grupos");
-    expect(html).toContain("não leva texto, mídia, legenda nem telefone do remetente");
-    expect(html).toContain("O payload é assinado com HMAC-SHA256");
+    const introPanel = extractPanel(html, "outbound-webhook-intro-tooltip");
+    expect(introPanel).toContain("conversa liberada, isto é, contato individual ou grupo");
+    expect(introPanel).toContain("não leva texto, mídia, legenda nem telefone do remetente");
+    expect(introPanel).toContain("<code>chat_id</code>");
+    expect(introPanel).toContain("<code>get_messages</code>");
+    expect(introPanel).toContain("60 segundos");
+    const mentionsPanel = extractPanel(html, "outbound-webhook-mentions-tooltip");
+    expect(mentionsPanel).toContain("Menção direta é típica de grupos");
+    expect(mentionsPanel).toContain("@todos");
+    expect(mentionsPanel).toContain("@all");
+    const chatKindPanel = extractPanel(html, "outbound-webhook-chat-kind-tooltip");
+    expect(chatKindPanel).toContain("Contatos e grupos mantém o comportamento atual.");
+    expect(chatKindPanel).toContain("Só contatos ignora grupos.");
+    expect(chatKindPanel).toContain("Só grupos ignora conversas individuais.");
+    expect(chatKindPanel).toContain("combina com o filtro de conversas liberadas");
+    const signingPanel = extractPanel(html, "outbound-webhook-signing-tooltip");
+    expect(signingPanel).toContain("O payload é assinado com HMAC-SHA256");
+    expect(signingPanel).toContain("300 segundos");
+    expect(signingPanel).toContain("20 entregas");
+    expect(signingPanel).toContain("nunca inclui o conteúdo");
+    const urlPanel = extractPanel(html, "outbound-webhook-url-tooltip");
+    expect(urlPanel).toContain("HTTPS pública");
+    expect(urlPanel).toContain("locais, privados ou reservados");
+    expect(urlPanel).toContain("redirecionamentos não são seguidos");
+    expect(html).toContain('aria-describedby="outbound-webhook-url-hint outbound-webhook-url-tooltip"');
+    const savePanel = extractPanel(html, "outbound-webhook-save-tooltip");
+    expect(savePanel).toContain('role="tooltip"');
+    expect(savePanel).toMatch(/\bhidden\b/);
+    expect(savePanel).toContain("Salvar webhook");
+    const visible = visibleWithoutPanels(html);
+    expect(visible).toContain("Avisa sua URL em contato ou grupo liberado, sem enviar o conteúdo.");
+    expect(visible).toContain("contatos individuais e grupos, em “Só leitura” ou “Ler e enviar”.");
+    expect(visible).toContain("Somente “Ler e enviar”");
+    expect(visible).toContain("contatos individuais e grupos com envio liberado.");
+    expect(visible).toContain("Tipo de conversa");
+    expect(visible).toContain("Contatos e grupos");
+    expect(visible).toContain("Só contatos");
+    expect(visible).toContain("Só grupos");
+    expect(visible).toContain("O padrão avisa contatos e grupos.");
+    expect(visible).toContain("Use uma URL HTTPS pública.");
+    expect(visible).toContain("Menções gerais não contam.");
+    expect(visible).toContain("Avisos assinados; histórico sem conteúdo.");
+    expect(visible).not.toContain("Menção direta é típica de grupos");
+    expect(visible).not.toContain("não leva texto, mídia, legenda nem telefone do remetente");
+    expect(visible).not.toContain("O payload é assinado com HMAC-SHA256");
+    // Sem webhook: sem segredo mascarado, ações ou aviso de auto-desativação.
+    expect(visible).not.toContain("Segredo do webhook");
+    expect(visible).not.toContain("Segredo atual:");
+    expect(visible).not.toContain("Desativar webhook");
+    expect(visible).not.toContain("Enviar evento de teste");
+    expect(visible).not.toContain("Rotacionar segredo");
+    expect(html).not.toContain('id="outbound-webhook-enabled-tooltip"');
+    expect(html).not.toContain('id="outbound-webhook-reactivate-tooltip"');
+    expect(html).not.toContain('id="outbound-webhook-test-tooltip"');
+    expect(html).not.toContain('id="outbound-webhook-rotate-tooltip"');
+    expect(html).not.toContain('id="outbound-webhook-delete-tooltip"');
+    expect(visible).not.toContain("O webhook foi desativado automaticamente");
+    expect(visible).toContain("Nenhuma entrega registrada ainda.");
+    expect(visible).toContain("Falhas consecutivas:");
     expect(html).not.toMatch(/\bRAM\b/);
     expect(html).toContain("Desconectar e apagar tudo");
     expect(html).toContain("webhook de saída");
     expect(html).not.toContain("webhooks.example.test/outbound");
+  });
+
+  it("mostra as ações só com ícone, aria-label, tooltip acessível e confirmações atuais", async () => {
+    await createWebhook();
+    const html = await getPanel();
+    const expected = [
+      { id: "outbound-webhook-save-tooltip", label: "Salvar webhook" },
+      { id: "outbound-webhook-enabled-tooltip", label: "Desativar webhook" },
+      { id: "outbound-webhook-test-tooltip", label: "Enviar evento de teste" },
+      { id: "outbound-webhook-rotate-tooltip", label: "Rotacionar segredo" },
+      { id: "outbound-webhook-delete-tooltip", label: "Remover webhook" },
+    ];
+    for (const item of expected) {
+      expect(html.match(new RegExp(`id="${item.id}"`, "g")) ?? [], `id duplicado: ${item.id}`).toHaveLength(1);
+      const panel = extractPanel(html, item.id);
+      expect(panel).toContain('role="tooltip"');
+      expect(panel).toMatch(/\bhidden\b/);
+      expect(panel).toContain(item.label);
+
+      const buttonMatch = new RegExp(`<button[^>]*aria-describedby="${item.id}"[^>]*>([\\s\\S]*?)<\\/button>`).exec(html);
+      expect(buttonMatch, `botão de ${item.id} não encontrado`).not.toBeNull();
+      const button = buttonMatch![0];
+      const inner = buttonMatch![1]!;
+      expect(button).toContain('type="submit"');
+      expect(button).toContain(`aria-label="${item.label}"`);
+      expect(button).toContain("data-sync-history-tooltip-action-trigger");
+      expect(button).not.toContain("data-sync-history-tooltip-trigger");
+      expect(button).not.toContain("aria-expanded");
+      expect(button).not.toMatch(/\stitle=/);
+      expect(inner).toContain("<svg");
+      expect(inner).toContain('aria-hidden="true"');
+      expect(inner.replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<[^>]+>/g, "").trim()).toBe("");
+    }
+    expect(html).toContain('aria-label="Salvar webhook"');
+    const deleteButton = /<button[^>]*aria-describedby="outbound-webhook-delete-tooltip"[^>]*>/.exec(html)?.[0] ?? "";
+    expect(deleteButton).toContain("btn-danger");
+    expect(deleteButton).not.toContain("btn-danger-outline");
+    expect(html).toContain('data-confirm-title="Rotacionar segredo do webhook?"');
+    expect(html).toContain('data-confirm-body="O segredo anterior deixa de valer imediatamente. O novo segredo será exibido uma única vez."');
+    expect(html).toContain('data-confirm-label="Rotacionar segredo"');
+    expect(html).toContain('data-confirm-title="Remover webhook de saída?"');
+    expect(html).toContain('data-confirm-body="Remove a URL, o segredo e o histórico de entregas do webhook de saída. Você pode configurar outro depois."');
+    expect(html).toContain('data-confirm-label="Remover webhook"');
+    const visible = visibleWithoutPanels(html);
+    expect(visible).toContain('aria-label="Salvar webhook"');
+    expect(visible).toContain('aria-label="Desativar webhook"');
+    expect(visible).toContain('aria-label="Enviar evento de teste"');
+    expect(visible).toContain('aria-label="Rotacionar segredo"');
+    expect(visible).toContain('aria-label="Remover webhook"');
+    expect(visible).not.toContain(">Salvar webhook<");
+    expect(visible).not.toContain(">Desativar webhook<");
   });
 
   it("valida URLs com mensagens exatas, exige sessão e CSRF, e salva mostrando o segredo uma única vez", async () => {
@@ -171,6 +303,7 @@ describe("painel do webhook de saída", () => {
       expect(res.status).toBe(400);
       const html = await res.text();
       expect(html).toContain(message);
+      expect(visibleWithoutPanels(html)).toContain(message);
       expect(res.headers.get("cache-control")).toBe("no-store");
     }
     expect((await db.query("SELECT 1 FROM outbound_webhooks WHERE user_id = $1", [userId])).rows).toHaveLength(0);
@@ -212,11 +345,16 @@ describe("painel do webhook de saída", () => {
     const secret = extractSecret(createdHtml);
     expect(secret).toMatch(/^whsec_[A-Za-z0-9_-]{43}$/);
     expect(createdHtml).toContain("Copie agora: este segredo aparece só uma vez");
-    const row = await db.query<{ url: string; secret_enc: string; chat_scope: string; mentions_only: boolean; enabled: boolean }>(
-      "SELECT url, secret_enc, chat_scope, mentions_only, enabled FROM outbound_webhooks WHERE user_id = $1",
+    const createdVisible = visibleWithoutPanels(createdHtml);
+    expect(createdVisible).toContain("Segredo do webhook");
+    expect(createdVisible).toContain("Copie agora: este segredo aparece só uma vez");
+    expect(createdVisible).toContain(secret);
+    expect(extractPanel(createdHtml, "outbound-webhook-intro-tooltip")).not.toContain(secret);
+    const row = await db.query<{ url: string; secret_enc: string; chat_scope: string; chat_kind: string; mentions_only: boolean; enabled: boolean }>(
+      "SELECT url, secret_enc, chat_scope, chat_kind, mentions_only, enabled FROM outbound_webhooks WHERE user_id = $1",
       [userId],
     );
-    expect(row.rows[0]).toMatchObject({ url: URL_HOOK, chat_scope: "reply", mentions_only: true, enabled: true });
+    expect(row.rows[0]).toMatchObject({ url: URL_HOOK, chat_scope: "reply", chat_kind: "all", mentions_only: true, enabled: true });
     expect(row.rows[0]!.secret_enc).not.toBe(secret);
     expect(row.rows[0]!.secret_enc).not.toContain(secret);
     expect(decryptText(config.messageEncryptionKey, row.rows[0]!.secret_enc)).toBe(secret);
@@ -225,8 +363,79 @@ describe("painel do webhook de saída", () => {
     const reload = await getPanel();
     expect(reload).not.toContain(secret);
     expect(reload).toContain(`whsec_…${secret.slice(-4)}`);
-    expect(reload).toContain("Ativado");
+    expect(visibleWithoutPanels(reload)).toContain(`whsec_…${secret.slice(-4)}`);
+    expect(visibleWithoutPanels(reload)).toContain("Ativado");
     expect(reload).not.toMatch(/\bRAM\b/);
+  });
+
+  it("valida chat_kind com mensagens exatas, preserva rascunho e salva contacts/groups", async () => {
+    const invalidCases: Array<{ fields: Record<string, string | string[]>; message: string }> = [
+      { fields: { url: URL_HOOK, chat_scope: "allowed", chat_kind: "" }, message: "Escolha o tipo de conversa do webhook." },
+      { fields: { url: URL_HOOK, chat_scope: "allowed", chat_kind: "   " }, message: "Escolha o tipo de conversa do webhook." },
+      { fields: { url: URL_HOOK, chat_scope: "allowed", chat_kind: ["all", "groups"] }, message: "O tipo de conversa do webhook é inválido." },
+      { fields: { url: URL_HOOK, chat_scope: "allowed", chat_kind: "foo" }, message: "O tipo de conversa do webhook é inválido." },
+      { fields: { url: URL_HOOK, chat_scope: "allowed", chat_kind: "ALL" }, message: "O tipo de conversa do webhook é inválido." },
+      { fields: { url: URL_HOOK, chat_scope: "allowed", chat_kind: "contact" }, message: "O tipo de conversa do webhook é inválido." },
+    ];
+    for (const item of invalidCases) {
+      const res = await postForm("/settings/outbound-webhook", item.fields);
+      expect(res.status).toBe(400);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      const html = await res.text();
+      expect(visibleWithoutPanels(html)).toContain(item.message);
+      expect(html).toContain(`value="${URL_HOOK}"`);
+      expect(html).toContain('name="chat_kind" value="all" checked');
+    }
+    expect((await db.query("SELECT 1 FROM outbound_webhooks WHERE user_id = $1", [userId])).rows).toHaveLength(0);
+
+    // Erro de URL com chat_kind válido preserva o rádio escolhido.
+    const badUrl = await postForm("/settings/outbound-webhook", {
+      url: "http://hooks.example.test/outbound",
+      chat_scope: "reply",
+      chat_kind: "groups",
+      mentions_only: "1",
+    });
+    expect(badUrl.status).toBe(400);
+    const badUrlHtml = await badUrl.text();
+    expect(visibleWithoutPanels(badUrlHtml)).toContain("A URL do webhook deve começar com https://.");
+    expect(badUrlHtml).toContain('name="chat_kind" value="groups" checked');
+    expect(badUrlHtml).toContain('name="chat_scope" value="reply" checked');
+    expect(badUrlHtml).toContain('name="mentions_only" value="1" checked');
+    expect(badUrlHtml).toContain("http://hooks.example.test/outbound");
+
+    // Criação com groups; formulário antigo sem chat_kind preserva o valor salvo ao atualizar.
+    const created = await postForm("/settings/outbound-webhook", {
+      url: URL_HOOK,
+      chat_scope: "allowed",
+      chat_kind: "groups",
+    });
+    expect(created.status).toBe(200);
+    expect(await created.text()).toContain('name="chat_kind" value="groups" checked');
+    expect((await db.query<{ chat_kind: string }>("SELECT chat_kind FROM outbound_webhooks WHERE user_id = $1", [userId])).rows[0]?.chat_kind).toBe("groups");
+
+    const preserve = await postForm("/settings/outbound-webhook", {
+      url: "https://hooks2.example.test/outbound",
+      chat_scope: "allowed",
+    });
+    expect(preserve.status).toBe(302);
+    expect((await db.query<{ chat_kind: string }>("SELECT chat_kind FROM outbound_webhooks WHERE user_id = $1", [userId])).rows[0]?.chat_kind).toBe("groups");
+
+    const changed = await postForm("/settings/outbound-webhook", {
+      url: "https://hooks2.example.test/outbound",
+      chat_scope: "allowed",
+      chat_kind: "contacts",
+    });
+    expect(changed.status).toBe(302);
+    const changedPanel = await getPanel();
+    expect(changedPanel).toContain('name="chat_kind" value="contacts" checked');
+    expect((await db.query<{ chat_kind: string }>("SELECT chat_kind FROM outbound_webhooks WHERE user_id = $1", [userId])).rows[0]?.chat_kind).toBe("contacts");
+
+    // Evento de teste ignora o filtro de tipo de conversa.
+    const tested = await postForm("/settings/outbound-webhook/test");
+    expect(tested.status).toBe(302);
+    expect(tested.headers.get("location")).toBe("/?tab=privacidade&notice=outbound_test_sent");
+    expect(calls).toHaveLength(1);
+    expect(Object.keys(JSON.parse(calls[0]!.body)).sort()).toEqual(["account_ref", "delivery_id", "event", "sent_at"]);
   });
 
   it("salvar alterações existentes redireciona com aviso; ativar/desativar e testar seguem os avisos", async () => {
@@ -253,7 +462,9 @@ describe("painel do webhook de saída", () => {
     // Teste com webhook desativado exibe mensagem exata no painel.
     const testDisabled = await postForm("/settings/outbound-webhook/test");
     expect(testDisabled.status).toBe(400);
-    expect(await testDisabled.text()).toContain("O webhook está desativado. Reative-o antes de enviar o teste.");
+    const testDisabledHtml = await testDisabled.text();
+    expect(testDisabledHtml).toContain("O webhook está desativado. Reative-o antes de enviar o teste.");
+    expect(visibleWithoutPanels(testDisabledHtml)).toContain("O webhook está desativado. Reative-o antes de enviar o teste.");
     expect(calls).toHaveLength(0);
 
     const enabled = await postForm("/settings/outbound-webhook/enabled", { enabled: "1" });
@@ -279,6 +490,10 @@ describe("painel do webhook de saída", () => {
     const failedHtml = await failedPage.text();
     expect(failedHtml).toContain("O evento de teste falhou. Veja o status da última entrega.");
     expect(failedHtml).toContain("O receptor respondeu HTTP 503.");
+    const failedVisible = visibleWithoutPanels(failedHtml);
+    expect(failedVisible).toContain("O evento de teste falhou. Veja o status da última entrega.");
+    expect(failedVisible).toContain("O receptor respondeu HTTP 503.");
+    expect(failedVisible).toContain("Última entrega:");
     const status = await dispatcher.getPanelData(userId);
     expect(status).toMatchObject({ enabled: true, consecutiveFailures: 0, lastHttpStatus: 503, lastDeliveryOk: false });
   });
@@ -344,10 +559,24 @@ describe("painel do webhook de saída", () => {
     const html = await getPanel();
     expect(html).toContain("O webhook foi desativado automaticamente após 10 falhas seguidas.");
     expect(html).toContain('action="/settings/outbound-webhook/reactivate"');
-    expect(html).toContain("Reativar webhook");
+    expect(html).toContain('aria-label="Reativar webhook"');
+    expect(html).toContain('aria-describedby="outbound-webhook-reactivate-tooltip"');
+    const reactivatePanel = extractPanel(html, "outbound-webhook-reactivate-tooltip");
+    expect(reactivatePanel).toContain('role="tooltip"');
+    expect(reactivatePanel).toMatch(/\bhidden\b/);
+    expect(reactivatePanel).toContain("Reativar webhook");
+    expect(html).toContain('aria-label="Ativar webhook"');
     expect(html).toContain("Falhas consecutivas: <strong>10</strong>");
     expect(html).toContain("O receptor respondeu HTTP 500.");
     expect(html).toContain("HTTP 500");
+    const visible = visibleWithoutPanels(html);
+    expect(visible).toContain("O webhook foi desativado automaticamente após 10 falhas seguidas.");
+    expect(visible).toContain("Reative para voltar a receber avisos. A contagem de falhas consecutivas será zerada.");
+    expect(visible).toContain('aria-label="Reativar webhook"');
+    expect(visible).toContain('aria-label="Ativar webhook"');
+    expect(visible).toContain("Falhas consecutivas: <strong>10</strong>");
+    expect(visible).toContain("O receptor respondeu HTTP 500.");
+    expect(visible).toContain("HTTP 500");
 
     const reactivated = await postForm("/settings/outbound-webhook/reactivate");
     expect(reactivated.status).toBe(302);
