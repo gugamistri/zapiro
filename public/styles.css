@@ -7106,6 +7106,19 @@ button.conn-pill-btn:focus-visible {
   align-items: center;
 }
 
+.privacy-info-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.privacy-info-row > p,
+.privacy-info-row > span {
+  margin: 0;
+}
+
 .sync-history-info-trigger {
   display: inline-flex;
   align-items: center;

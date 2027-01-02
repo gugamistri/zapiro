@@ -1,0 +1,302 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import type { AppConfig } from "../src/config.js";
+import { panelPage } from "../src/web.js";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+const EXPECTED_IDS = [
+  "sync-history-tooltip",
+  "privacy-open-source-tooltip",
+  "outbound-webhook-intro-tooltip",
+  "outbound-webhook-url-tooltip",
+  "outbound-webhook-mentions-tooltip",
+  "outbound-webhook-signing-tooltip",
+  "privacy-media-tooltip",
+] as const;
+
+function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    nodeEnv: "test",
+    port: 0,
+    publicBaseUrl: "http://127.0.0.1:3000",
+    legacyPublicBaseUrls: [],
+    databaseUrl: "pglite://memory",
+    redisUrl: null,
+    messageEncryptionKey: Buffer.alloc(32, 9),
+    clerkPublishableKey: null,
+    clerkSecretKey: null,
+    wuzapiBaseUrl: "http://wuzapi.test",
+    wuzapiAdminToken: "admin",
+    wuzapiHmacKey: null,
+    webhookPublicUrl: "http://app.test/webhooks/wuzapi",
+    transcribeProvider: "none",
+    deepgramApiKey: null,
+    openaiApiKey: null,
+    openaiTranscribeModel: "whisper-1",
+    transcribeUrl: null,
+    transcribeModel: "Systran/faster-whisper-small",
+    transcribeLanguage: "pt",
+    retentionDefaultHours: 24,
+    messageCachePerChatCap: 200,
+    maxRecipientsPerContent: 5,
+    sendWindowHours: 24,
+    controllerName: "Zapiro (self-hosted)",
+    privacyContactEmail: "privacy@example.com",
+    ...overrides,
+  };
+}
+
+function renderPrivacyHtml(overrides: Partial<AppConfig> = {}): string {
+  return panelPage({
+    config: testConfig(overrides),
+    email: "privacidade@example.com",
+    phone: "5511999999999",
+    mode: "except_blocked",
+    retention: 24,
+    summary: {
+      totalChats: 2,
+      blockedChats: 0,
+      readOnlyChats: 1,
+      replyChats: 1,
+      groupChats: 1,
+      cachedMessages: 3,
+      oldestMessageAt: null,
+      nextExpiryAt: null,
+      storedMediaFiles: 0,
+      activeAgentsCount: 1,
+    },
+    agents: [],
+    activeTab: "privacidade",
+  });
+}
+
+function extractPanel(html: string, id: string): string {
+  const marker = `id="${id}"`;
+  const markerIndex = html.indexOf(marker);
+  if (markerIndex === -1) throw new Error(`painel ${id} não encontrado no HTML`);
+  const start = html.lastIndexOf("<div", markerIndex);
+  const end = html.indexOf("</div>", markerIndex);
+  if (start === -1 || end === -1) throw new Error(`painel ${id} malformado no HTML`);
+  return html.slice(start, end + "</div>".length);
+}
+
+function visibleWithoutPanels(html: string): string {
+  return html.replace(/<div[^>]*data-sync-history-tooltip-panel[^>]*>[\s\S]*?<\/div>/g, "");
+}
+
+function triggerFor(html: string, id: string): string {
+  const match = new RegExp(`<button[^>]*aria-controls="${id}"[^>]*>`).exec(html);
+  if (!match) throw new Error(`gatilho de ${id} não encontrado no HTML`);
+  return match[0];
+}
+
+describe("aba Privacidade com popovers reutilizados", () => {
+  it("usa IDs únicos e cada gatilho aponta para o próprio painel oculto com ARIA", () => {
+    const html = renderPrivacyHtml();
+    for (const id of EXPECTED_IDS) {
+      const occurrences = html.match(new RegExp(`id="${id}"`, "g")) ?? [];
+      expect(occurrences, `id duplicado: ${id}`).toHaveLength(1);
+
+      const panel = extractPanel(html, id);
+      expect(panel).toContain('role="tooltip"');
+      expect(panel).toContain("data-sync-history-tooltip-panel");
+      expect(panel).toMatch(/\bhidden\b/);
+      expect(panel.replace(/<[^>]+>/g, "").trim().length).toBeGreaterThan(0);
+
+      const trigger = triggerFor(html, id);
+      expect(trigger).toContain('type="button"');
+      expect(trigger).toContain('data-sync-history-tooltip-trigger');
+      expect(trigger).toContain('aria-expanded="false"');
+      expect(trigger).toContain(`aria-controls="${id}"`);
+      expect(trigger).toMatch(new RegExp(`aria-describedby="[^"]*\\b${id}\\b[^"]*"`));
+      const label = /aria-label="([^"]+)"/.exec(trigger)?.[1] ?? "";
+      expect(label.trim().length).toBeGreaterThan(0);
+    }
+    expect(html.match(/data-sync-history-tooltip-trigger/g) ?? []).toHaveLength(EXPECTED_IDS.length);
+    expect(html.match(/data-sync-history-tooltip-panel/g) ?? []).toHaveLength(EXPECTED_IDS.length);
+    expect(html.match(/class="sync-history-info"/g) ?? []).toHaveLength(EXPECTED_IDS.length);
+  });
+
+  it("mostra resumos curtos fora dos painéis e detalhes longos apenas dentro deles", () => {
+    const html = renderPrivacyHtml();
+    const visible = visibleWithoutPanels(html);
+
+    const cases: Array<{ id: string; summary: string; details: string[]; hiddenFromVisible: string[] }> = [
+      {
+        id: "sync-history-tooltip",
+        summary: "Pede ao celular as mensagens recentes das conversas liberadas.",
+        details: ["A referência técnica (identificador, direção e horário, sem conteúdo)", "memória temporária"],
+        hiddenFromVisible: ["A referência técnica (identificador, direção e horário, sem conteúdo)"],
+      },
+      {
+        id: "privacy-open-source-tooltip",
+        summary: "Audite o código no GitHub ou rode o Zapiro no seu servidor.",
+        details: ["projeto open source sob licença MIT", "self-hosted"],
+        hiddenFromVisible: ["projeto open source sob licença MIT"],
+      },
+      {
+        id: "outbound-webhook-intro-tooltip",
+        summary: "Avisa sua URL quando chega mensagem nova, sem enviar o conteúdo.",
+        details: ["não leva texto, mídia, legenda nem telefone do remetente", "chat_id", "get_messages", "60 segundos"],
+        hiddenFromVisible: ["não leva texto, mídia, legenda nem telefone do remetente"],
+      },
+      {
+        id: "outbound-webhook-url-tooltip",
+        summary: "Use uma URL HTTPS pública.",
+        details: ["HTTPS pública", "locais, privados ou reservados", "redirecionamentos não são seguidos"],
+        hiddenFromVisible: ["redirecionamentos não são seguidos"],
+      },
+      {
+        id: "outbound-webhook-mentions-tooltip",
+        summary: "Menções gerais como @todos não contam.",
+        details: ["Menção direta é típica de grupos", "@todos", "@all"],
+        hiddenFromVisible: ["Menção direta é típica de grupos"],
+      },
+      {
+        id: "outbound-webhook-signing-tooltip",
+        summary: "Os avisos são assinados e o histórico não guarda o conteúdo.",
+        details: ["HMAC-SHA256", "300 segundos", "20 entregas", "nunca inclui o conteúdo"],
+        hiddenFromVisible: ["HMAC-SHA256"],
+      },
+      {
+        id: "privacy-media-tooltip",
+        summary: "Mídias não ficam guardadas. Transcrição desativada.",
+        details: ["Imagens, vídeos, áudios, documentos e figurinhas não ficam guardados", "nenhum áudio é enviado a terceiros"],
+        hiddenFromVisible: ["Imagens, vídeos, áudios, documentos e figurinhas não ficam guardados"],
+      },
+    ];
+
+    for (const item of cases) {
+      expect(visible).toContain(item.summary);
+      const panel = extractPanel(html, item.id);
+      for (const detail of item.details) {
+        expect(panel, `detalhe ausente em ${item.id}`).toContain(detail);
+      }
+      for (const hidden of item.hiddenFromVisible) {
+        expect(visible, `detalhe vazou para o resumo de ${item.id}`).not.toContain(hidden);
+      }
+    }
+    expect(html).toContain('aria-describedby="outbound-webhook-url-hint outbound-webhook-url-tooltip"');
+    expect(html).toContain('id="outbound-webhook-url-hint"');
+  });
+
+  it("mantém seções curtas visíveis, sem popover extra, e gatilhos fora de botões, labels e option-cards", () => {
+    const html = renderPrivacyHtml();
+    const visible = visibleWithoutPanels(html);
+    const visibleText = visible.replace(/<[^>]+>/g, "");
+    for (const text of [
+      "Apague o cache ou encerre a conexão agora.",
+      "Limpar cache de mensagens",
+      "Desconectar e apagar tudo agora",
+      "Entenda os riscos da API não oficial",
+      "Dados reais da sua conta, sem estimativas.",
+      "AES-256-GCM",
+      "só em memória, criptografado",
+      "descartados após leitura",
+      "via OAuth 2.1 + PKCE",
+      "Conversas e grupos novos começam em só leitura; o envio fica bloqueado até você liberar por conversa.",
+      "Só em memória, criptografado e com expiração automática.",
+      "Quanto maior o prazo, mais conteúdo de mensagens fica retido na memória temporária até expirar.",
+      "Conversas liberadas — inclui “Só leitura” e “Ler e enviar”.",
+      "Somente “Ler e enviar” — avisa apenas conversas com envio liberado.",
+      "Somente quando eu for mencionado diretamente",
+    ]) {
+      expect(visibleText).toContain(text);
+    }
+    expect(html).toContain('href="/privacidade"');
+    expect(html).toContain('href="/termos"');
+    expect(html).toContain('href="/seguranca"');
+    expect(html).toContain("Ver código no GitHub");
+    expect(html).toContain('data-confirm-title="Limpar apenas o cache de mensagens?"');
+    expect(html).toContain('data-confirm-title="Desconectar e apagar tudo agora?"');
+    expect(html).not.toMatch(/\bRAM\b/);
+
+    const triggerPattern = "data-sync-history-tooltip-trigger";
+    const regularButtons = [...html.matchAll(/<button(?![^>]*data-sync-history-tooltip-trigger)[^>]*>[\s\S]*?<\/button>/g)];
+    for (const match of regularButtons) {
+      expect(match[0], "gatilho dentro de outro botão").not.toContain(triggerPattern);
+    }
+    const labels = [...html.matchAll(/<label\b[\s\S]*?<\/label>/g)];
+    expect(labels.length).toBeGreaterThan(0);
+    for (const match of labels) {
+      expect(match[0], "gatilho dentro de label").not.toContain(triggerPattern);
+    }
+    const optionCards = [...html.matchAll(/<button[^>]*class="option-card[\s\S]*?<\/button>/g)];
+    expect(optionCards.length).toBeGreaterThan(0);
+    for (const match of optionCards) {
+      expect(match[0], "gatilho dentro de option-card").not.toContain(triggerPattern);
+    }
+  });
+
+  it("resume cada provedor de transcrição sem esconder o detalhe completo no popover", () => {
+    const cases: Array<{
+      config: Partial<AppConfig>;
+      summary: string;
+      details: string[];
+    }> = [
+      {
+        config: { transcribeUrl: "http://transcribe-tinyasr:8000", transcribeProvider: "none" },
+        summary: "Mídias não ficam guardadas. Transcrição local no Zapiro.",
+        details: ["TinyASR local", "Apache 2.0", "Silero VAD"],
+      },
+      {
+        config: { transcribeUrl: "http://transcribe:8000", transcribeProvider: "none" },
+        summary: "Mídias não ficam guardadas. Transcrição local no Zapiro.",
+        details: ["Whisper local", "sem serviço externo"],
+      },
+      {
+        config: { transcribeUrl: "https://transcribe.example.test", transcribeProvider: "none" },
+        summary: "Mídias não ficam guardadas. Transcrição por serviço externo.",
+        details: ["serviço configurado pelo operador (externo)", "buffer em memória é zerado"],
+      },
+      {
+        config: { transcribeProvider: "deepgram", transcribeUrl: null },
+        summary: "Mídias não ficam guardadas. Transcrição externa pelo Deepgram.",
+        details: ["Deepgram (serviço externo)", "pt-BR", "buffer em memória é zerado"],
+      },
+      {
+        config: { transcribeProvider: "openai", transcribeUrl: null },
+        summary: "Mídias não ficam guardadas. Transcrição externa pela OpenAI.",
+        details: ["OpenAI / Whisper (serviço externo)", "português", "buffer em memória é zerado"],
+      },
+      {
+        config: { transcribeProvider: "none", transcribeUrl: null },
+        summary: "Mídias não ficam guardadas. Transcrição desativada.",
+        details: ["nenhum áudio é enviado a terceiros"],
+      },
+    ];
+
+    for (const item of cases) {
+      const html = renderPrivacyHtml(item.config);
+      const visible = visibleWithoutPanels(html);
+      expect(visible).toContain(item.summary);
+      expect(visible).not.toContain("Imagens, vídeos, áudios, documentos e figurinhas não ficam guardados");
+      const panel = extractPanel(html, "privacy-media-tooltip");
+      for (const detail of item.details) {
+        expect(panel, `detalhe ausente para ${item.summary}`).toContain(detail);
+      }
+    }
+  });
+
+  it("preserva CSS mobile e seletores do JS do tooltip existente", () => {
+    const css = readFileSync(join(ROOT, "public/styles.css"), "utf8");
+    const tooltipBlock = /\.sync-history-tooltip\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(tooltipBlock).toContain("position: fixed");
+    expect(tooltipBlock).toContain("overflow-wrap: anywhere");
+
+    const mobileBlock =
+      /@media \(max-width: 760px\) \{\s*\.sync-history-info-trigger\s*\{[\s\S]*?\}\s*\.sync-history-tooltip\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(mobileBlock).toContain("left: 12px");
+    expect(mobileBlock).toContain("right: 12px");
+
+    const js = readFileSync(join(ROOT, "public/app.js"), "utf8");
+    expect(js).toContain("data-sync-history-tooltip");
+    expect(js).toContain('pointerType === "touch"');
+    expect(js).toContain("aria-expanded");
+    expect(js).toContain("Escape");
+    expect(js).toContain("CLOSE_DELAY_MS");
+  });
+});

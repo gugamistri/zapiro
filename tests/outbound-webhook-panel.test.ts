@@ -121,6 +121,20 @@ function extractSecret(html: string): string {
   return match[1]!;
 }
 
+function extractPanel(html: string, id: string): string {
+  const marker = `id="${id}"`;
+  const markerIndex = html.indexOf(marker);
+  if (markerIndex === -1) throw new Error(`painel ${id} não encontrado no HTML`);
+  const start = html.lastIndexOf("<div", markerIndex);
+  const end = html.indexOf("</div>", markerIndex);
+  if (start === -1 || end === -1) throw new Error(`painel ${id} malformado no HTML`);
+  return html.slice(start, end + "</div>".length);
+}
+
+function visibleWithoutPanels(html: string): string {
+  return html.replace(/<div[^>]*data-sync-history-tooltip-panel[^>]*>[\s\S]*?<\/div>/g, "");
+}
+
 async function createWebhook(fields: Record<string, string> = {}): Promise<{ secret: string; html: string }> {
   const res = await postForm("/settings/outbound-webhook", {
     url: URL_HOOK,
@@ -146,9 +160,42 @@ describe("painel do webhook de saída", () => {
     expect(html).toContain('name="chat_scope" value="allowed"');
     expect(html).toContain('name="chat_scope" value="reply"');
     expect(html).toContain('name="mentions_only"');
-    expect(html).toContain("Menção direta é típica de grupos");
-    expect(html).toContain("não leva texto, mídia, legenda nem telefone do remetente");
-    expect(html).toContain("O payload é assinado com HMAC-SHA256");
+    const introPanel = extractPanel(html, "outbound-webhook-intro-tooltip");
+    expect(introPanel).toContain("não leva texto, mídia, legenda nem telefone do remetente");
+    expect(introPanel).toContain("<code>chat_id</code>");
+    expect(introPanel).toContain("<code>get_messages</code>");
+    expect(introPanel).toContain("60 segundos");
+    const mentionsPanel = extractPanel(html, "outbound-webhook-mentions-tooltip");
+    expect(mentionsPanel).toContain("Menção direta é típica de grupos");
+    expect(mentionsPanel).toContain("@todos");
+    expect(mentionsPanel).toContain("@all");
+    const signingPanel = extractPanel(html, "outbound-webhook-signing-tooltip");
+    expect(signingPanel).toContain("O payload é assinado com HMAC-SHA256");
+    expect(signingPanel).toContain("300 segundos");
+    expect(signingPanel).toContain("20 entregas");
+    expect(signingPanel).toContain("nunca inclui o conteúdo");
+    const urlPanel = extractPanel(html, "outbound-webhook-url-tooltip");
+    expect(urlPanel).toContain("HTTPS pública");
+    expect(urlPanel).toContain("locais, privados ou reservados");
+    expect(urlPanel).toContain("redirecionamentos não são seguidos");
+    expect(html).toContain('aria-describedby="outbound-webhook-url-hint outbound-webhook-url-tooltip"');
+    const visible = visibleWithoutPanels(html);
+    expect(visible).toContain("Avisa sua URL quando chega mensagem nova, sem enviar o conteúdo.");
+    expect(visible).toContain("Use uma URL HTTPS pública.");
+    expect(visible).toContain("Menções gerais como @todos não contam.");
+    expect(visible).toContain("Os avisos são assinados e o histórico não guarda o conteúdo.");
+    expect(visible).not.toContain("Menção direta é típica de grupos");
+    expect(visible).not.toContain("não leva texto, mídia, legenda nem telefone do remetente");
+    expect(visible).not.toContain("O payload é assinado com HMAC-SHA256");
+    // Sem webhook: sem segredo mascarado, ações ou aviso de auto-desativação.
+    expect(visible).not.toContain("Segredo do webhook");
+    expect(visible).not.toContain("Segredo atual:");
+    expect(visible).not.toContain("Desativar webhook");
+    expect(visible).not.toContain("Enviar evento de teste");
+    expect(visible).not.toContain("Rotacionar segredo");
+    expect(visible).not.toContain("O webhook foi desativado automaticamente");
+    expect(visible).toContain("Nenhuma entrega registrada ainda.");
+    expect(visible).toContain("Falhas consecutivas:");
     expect(html).not.toMatch(/\bRAM\b/);
     expect(html).toContain("Desconectar e apagar tudo");
     expect(html).toContain("webhook de saída");
@@ -171,6 +218,7 @@ describe("painel do webhook de saída", () => {
       expect(res.status).toBe(400);
       const html = await res.text();
       expect(html).toContain(message);
+      expect(visibleWithoutPanels(html)).toContain(message);
       expect(res.headers.get("cache-control")).toBe("no-store");
     }
     expect((await db.query("SELECT 1 FROM outbound_webhooks WHERE user_id = $1", [userId])).rows).toHaveLength(0);
@@ -212,6 +260,11 @@ describe("painel do webhook de saída", () => {
     const secret = extractSecret(createdHtml);
     expect(secret).toMatch(/^whsec_[A-Za-z0-9_-]{43}$/);
     expect(createdHtml).toContain("Copie agora: este segredo aparece só uma vez");
+    const createdVisible = visibleWithoutPanels(createdHtml);
+    expect(createdVisible).toContain("Segredo do webhook");
+    expect(createdVisible).toContain("Copie agora: este segredo aparece só uma vez");
+    expect(createdVisible).toContain(secret);
+    expect(extractPanel(createdHtml, "outbound-webhook-intro-tooltip")).not.toContain(secret);
     const row = await db.query<{ url: string; secret_enc: string; chat_scope: string; mentions_only: boolean; enabled: boolean }>(
       "SELECT url, secret_enc, chat_scope, mentions_only, enabled FROM outbound_webhooks WHERE user_id = $1",
       [userId],
@@ -225,7 +278,8 @@ describe("painel do webhook de saída", () => {
     const reload = await getPanel();
     expect(reload).not.toContain(secret);
     expect(reload).toContain(`whsec_…${secret.slice(-4)}`);
-    expect(reload).toContain("Ativado");
+    expect(visibleWithoutPanels(reload)).toContain(`whsec_…${secret.slice(-4)}`);
+    expect(visibleWithoutPanels(reload)).toContain("Ativado");
     expect(reload).not.toMatch(/\bRAM\b/);
   });
 
@@ -253,7 +307,9 @@ describe("painel do webhook de saída", () => {
     // Teste com webhook desativado exibe mensagem exata no painel.
     const testDisabled = await postForm("/settings/outbound-webhook/test");
     expect(testDisabled.status).toBe(400);
-    expect(await testDisabled.text()).toContain("O webhook está desativado. Reative-o antes de enviar o teste.");
+    const testDisabledHtml = await testDisabled.text();
+    expect(testDisabledHtml).toContain("O webhook está desativado. Reative-o antes de enviar o teste.");
+    expect(visibleWithoutPanels(testDisabledHtml)).toContain("O webhook está desativado. Reative-o antes de enviar o teste.");
     expect(calls).toHaveLength(0);
 
     const enabled = await postForm("/settings/outbound-webhook/enabled", { enabled: "1" });
@@ -279,6 +335,10 @@ describe("painel do webhook de saída", () => {
     const failedHtml = await failedPage.text();
     expect(failedHtml).toContain("O evento de teste falhou. Veja o status da última entrega.");
     expect(failedHtml).toContain("O receptor respondeu HTTP 503.");
+    const failedVisible = visibleWithoutPanels(failedHtml);
+    expect(failedVisible).toContain("O evento de teste falhou. Veja o status da última entrega.");
+    expect(failedVisible).toContain("O receptor respondeu HTTP 503.");
+    expect(failedVisible).toContain("Última entrega:");
     const status = await dispatcher.getPanelData(userId);
     expect(status).toMatchObject({ enabled: true, consecutiveFailures: 0, lastHttpStatus: 503, lastDeliveryOk: false });
   });
@@ -348,6 +408,13 @@ describe("painel do webhook de saída", () => {
     expect(html).toContain("Falhas consecutivas: <strong>10</strong>");
     expect(html).toContain("O receptor respondeu HTTP 500.");
     expect(html).toContain("HTTP 500");
+    const visible = visibleWithoutPanels(html);
+    expect(visible).toContain("O webhook foi desativado automaticamente após 10 falhas seguidas.");
+    expect(visible).toContain("Reative para voltar a receber avisos. A contagem de falhas consecutivas será zerada.");
+    expect(visible).toContain("Reativar webhook");
+    expect(visible).toContain("Falhas consecutivas: <strong>10</strong>");
+    expect(visible).toContain("O receptor respondeu HTTP 500.");
+    expect(visible).toContain("HTTP 500");
 
     const reactivated = await postForm("/settings/outbound-webhook/reactivate");
     expect(reactivated.status).toBe(302);
