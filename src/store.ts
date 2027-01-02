@@ -300,6 +300,15 @@ export interface CreateTagResult {
   colorMismatch: boolean;
 }
 
+export interface UpdateTagInput {
+  tagId?: string;
+  tag_id?: string;
+  name?: unknown;
+  color?: unknown;
+  origin?: TagOrigin;
+  clientName?: string | null;
+}
+
 export interface RenameTagInput {
   tagId?: string;
   tag_id?: string;
@@ -1532,11 +1541,11 @@ export class Store {
     const identifier = validateTagIdentifier(input);
     const result = identifier.tagId
       ? await tx.query<TagRecord>(
-          `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 AND id = $2`,
+          `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 AND id = $2 FOR UPDATE`,
           [userId, identifier.tagId],
         )
       : await tx.query<TagRecord>(
-          `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 AND name_normalized = $2`,
+          `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 AND name_normalized = $2 FOR UPDATE`,
           [userId, tagNameNormalized(identifier.name!)],
         );
     const tag = result.rows[0];
@@ -1649,6 +1658,77 @@ export class Store {
             await this.recordAssistantTagActivity(tx, userId, "create", 1, clientName);
           }
           return { tag, created: true, colorMismatch: false };
+        });
+      } catch (error) {
+        if (error instanceof TagError) throw error;
+        throw new TagError("internal", TAG_ERROR_INTERNAL, 500);
+      }
+    });
+  }
+
+  async updateTag(
+    userId: string,
+    input: UpdateTagInput,
+  ): Promise<{ tag: TagRecord; changed: boolean }> {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+    }
+    const validatedName = validateTagName(input.name);
+    const validatedColor = validateTagColor(input.color);
+    const origin = normalizeTagOrigin(input.origin);
+    const clientName = origin === "assistant" ? sanitizeTagClientName(input.clientName) : null;
+    const rawTagId = input.tagId ?? input.tag_id;
+    const tagId = typeof rawTagId === "string" ? rawTagId.trim() : "";
+    if (!tagId) throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+    await this.flushPendingTagAliases(userId);
+    return this.runTagWrite(userId, async () => {
+      try {
+        return await this.db.transaction(async (tx) => {
+          await this.lockUserAndAccount(tx, userId, origin);
+          const existingResult = await tx.query<TagRecord>(
+            `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 AND id = $2 FOR UPDATE`,
+            [userId, tagId],
+          );
+          const existing = existingResult.rows[0];
+          if (!existing) throw new TagError("not_found", TAG_ERROR_NOT_FOUND, 404);
+          const conflict = await tx.query<{ id: string }>(
+            "SELECT id FROM tags WHERE user_id = $1 AND name_normalized = $2 AND id <> $3",
+            [userId, validatedName.name_normalized, existing.id],
+          );
+          if (conflict.rows[0]) throw new TagError("duplicate", TAG_ERROR_DUPLICATE, 400);
+          const nameChanged =
+            existing.name !== validatedName.name ||
+            existing.name_normalized !== validatedName.name_normalized;
+          const colorChanged =
+            existing.color_key !== validatedColor.color_key ||
+            (existing.color_hex ?? null) !== (validatedColor.color_hex ?? null);
+          const changed = nameChanged || colorChanged;
+          const updated = await tx.query<TagRecord>(
+            `UPDATE tags
+             SET name = $3, name_normalized = $4, color_key = $5, color_hex = $6,
+                 updated_by = $7, updated_at = NOW()
+             WHERE user_id = $1 AND id = $2
+             RETURNING ${TAG_COLUMNS}`,
+            [
+              userId,
+              existing.id,
+              validatedName.name,
+              validatedName.name_normalized,
+              validatedColor.color_key,
+              validatedColor.color_hex,
+              origin,
+            ],
+          );
+          if (origin === "assistant" && changed) {
+            await this.recordAssistantTagActivity(
+              tx,
+              userId,
+              nameChanged ? "rename" : "recolor",
+              1,
+              clientName,
+            );
+          }
+          return { tag: updated.rows[0]!, changed };
         });
       } catch (error) {
         if (error instanceof TagError) throw error;

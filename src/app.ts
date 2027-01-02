@@ -57,12 +57,20 @@ import {
   permissionFromForm,
   sendMediaPage,
   signupPage,
+  type ChatTagsPanelData,
   type PanelTab,
 } from "./web.js";
 import { disconnectAndWipe } from "./wipe.js";
 import { findAccountByWebhookId, validSignatureFormat, validWebhookId, verifyWebhookSignature, webhookHmacKey } from "./webhook-auth.js";
 import { WuzapiError } from "./wuzapi.js";
 import { SendBlockedError } from "./send-guard.js";
+import {
+  isTagError,
+  TagError,
+  TAG_ERROR_INTERNAL,
+  TAG_ERROR_INVALID_DATA,
+  TAG_ERROR_RATE_LIMIT,
+} from "./tags.js";
 import {
   MEDIA_PROCESS_FAILED_MESSAGE,
   MEDIA_SEND_LIMITS,
@@ -407,6 +415,14 @@ function privacyPostNextPath(req: Request): string | null {
         return "/?tab=privacidade&notice=feedback_session_renewed#privacy-feedback";
       }
       return null;
+    case "/settings/tags":
+    case "/settings/tags/update":
+    case "/settings/tags/delete":
+    case "/settings/tags/assistant":
+      if (req.body?.tab === "grupos") {
+        return "/?tab=grupos&notice=tags_session_renewed#chat-tags";
+      }
+      return "/?tab=conversas&notice=tags_session_renewed#chat-tags";
     default:
       return null;
   }
@@ -425,6 +441,27 @@ function parseTab(raw: unknown): PanelTab {
   const value = String(raw ?? "conversas");
   if (value === "grupos" || value === "agentes" || value === "privacidade") return value;
   return "conversas";
+}
+
+function tagTabFromBody(body: unknown): "conversas" | "grupos" {
+  const raw = body && typeof body === "object" && !Array.isArray(body)
+    ? (body as Record<string, unknown>).tab
+    : undefined;
+  return raw === "grupos" ? "grupos" : "conversas";
+}
+
+function parseTagIdField(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+  }
+  return raw.trim();
+}
+
+function hasInvalidTagTab(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const raw = (body as Record<string, unknown>).tab;
+  if (raw === undefined || raw === null || raw === "") return false;
+  return raw !== "conversas" && raw !== "grupos";
 }
 
 /** Aceita apenas um único parâmetro de aviso em texto; arrays/objetos são ignorados. */
@@ -491,6 +528,8 @@ export function createApp(deps: AppDeps): Express {
   // confiáveis nunca ocupam/comparam entradas dos buckets autenticados (OAuth,
   // pareamento, MCP).
   const webhookFailureLimiter = new RateLimiter({ disabled: deps.rateLimit?.disabled }, 1_024);
+  // Limite separado das escritas de tags do painel: 60 por minuto por usuário.
+  const tagsPanelLimiter = new RateLimiter(deps.rateLimit, 1_024);
   const routeRateLimit = (
     req: Request,
   ): { bucket: RateLimitBucket; identity: string; fallback?: RateLimitRule } | null => {
@@ -899,6 +938,153 @@ export function createApp(deps: AppDeps): Express {
     }));
   }
 
+  interface ChatTagPanelOptions {
+    noticeCode?: string;
+    error?: string | null;
+    errorLinkHref?: string | null;
+    errorLinkLabel?: string | null;
+    form?: NonNullable<ChatTagsPanelData["form"]> | null;
+  }
+
+  async function buildChatTagsPanel(
+    userId: string,
+    options: ChatTagPanelOptions = {},
+  ): Promise<ChatTagsPanelData> {
+    const base: ChatTagsPanelData = {
+      tags: [],
+      assistantEnabled: true,
+      activity: null,
+      ...options,
+    };
+    try {
+      const [tags, assistantEnabled, activity] = await Promise.all([
+        store.listTags(userId),
+        store.getAssistantTagsEnabled(userId),
+        store.getAssistantTagActivity(userId),
+      ]);
+      const [counts, webhookTags] = await Promise.all([
+        store.db.query<{ tag_id: string; n: string | number }>(
+          "SELECT tag_id, COUNT(*) AS n FROM chat_tags WHERE user_id = $1 GROUP BY tag_id",
+          [userId],
+        ),
+        store.db.query<{ tag_id: string }>(
+          "SELECT tag_id FROM outbound_webhook_tags WHERE user_id = $1",
+          [userId],
+        ),
+      ]);
+      const countByTag = new Map(counts.rows.map((row) => [row.tag_id, Number(row.n ?? 0)]));
+      const webhookTagIds = new Set(webhookTags.rows.map((row) => row.tag_id));
+      return {
+        ...base,
+        tags: tags.map((tag) => ({
+          id: tag.id,
+          name: tag.name,
+          color_key: tag.color_key,
+          color_hex: tag.color_hex,
+          created_by: tag.created_by,
+          created_by_client_name: tag.created_by_client_name,
+          updated_by: tag.updated_by,
+          chat_count: countByTag.get(tag.id) ?? 0,
+          used_in_webhook: webhookTagIds.has(tag.id),
+        })),
+        assistantEnabled,
+        activity,
+      };
+    } catch {
+      return {
+        ...base,
+        tags: [],
+        assistantEnabled: false,
+        activity: null,
+        noticeCode: undefined,
+        error: options.error ?? TAG_ERROR_INTERNAL,
+        loadError: true,
+      };
+    }
+  }
+
+  async function sendChatsPanel(
+    res: Response,
+    user: { id: string; email: string },
+    tab: "conversas" | "grupos",
+    options: { status?: number; tagOptions?: ChatTagPanelOptions } = {},
+  ): Promise<void> {
+    res.setHeader("Cache-Control", "no-store");
+    const [account, full, chatPage, summary, mcpUsage] = await Promise.all([
+      store.getAccount(user.id),
+      store.getUser(user.id),
+      store.listChatsPage(user.id, { isGroup: tab === "grupos", limit: 40, offset: 0 }),
+      store.getPrivacySummary(user.id, { includeMessageCache: false, activeAgentsCount: 0 }),
+      store.getMcpUsageSummary(user.id, 7),
+    ]);
+    const chatTags = await buildChatTagsPanel(user.id, options.tagOptions);
+    res.status(options.status ?? 200).type("html").send(panelPage({
+      config,
+      email: user.email,
+      phone: store.accountPhone(account),
+      mode: full?.permission_mode ?? "except_blocked",
+      retention: normalizeRetentionHours(full?.retention_hours ?? 24),
+      chats: [],
+      chatPage,
+      summary,
+      agents: [],
+      activeTab: tab,
+      selectedJid: null,
+      noticeCode: options.tagOptions?.noticeCode,
+      mcpUsage,
+      chatTags,
+    }));
+  }
+
+  async function sendTagsPanelError(
+    res: Response,
+    user: { id: string; email: string },
+    tab: "conversas" | "grupos",
+    input: {
+      status: number;
+      error: string;
+      form?: NonNullable<ChatTagsPanelData["form"]> | null;
+      webhookLink?: boolean;
+    },
+  ): Promise<void> {
+    await sendChatsPanel(res, user, tab, {
+      status: input.status,
+      tagOptions: {
+        error: input.error,
+        form: input.form ?? null,
+        errorLinkHref: input.webhookLink ? "/?tab=privacidade#outbound-webhook" : null,
+        errorLinkLabel: input.webhookLink ? "Abrir filtro do webhook" : null,
+      },
+    });
+  }
+
+  async function sendTagActionError(
+    res: Response,
+    user: { id: string; email: string },
+    tab: "conversas" | "grupos",
+    error: unknown,
+    options: {
+      form?: NonNullable<ChatTagsPanelData["form"]> | null;
+      webhookLink?: boolean;
+    } = {},
+  ): Promise<void> {
+    const message = isTagError(error) ? error.message : TAG_ERROR_INTERNAL;
+    const status = isTagError(error) && error.status >= 500 ? 500 : 400;
+    await sendTagsPanelError(res, user, tab, {
+      status,
+      error: message,
+      form: options.form ?? null,
+      webhookLink: options.webhookLink,
+    });
+  }
+
+  function consumeTagsPanelLimit(res: Response, userId: string): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+    const decision = tagsPanelLimiter.consume("tags_panel", userId);
+    if (decision.allowed) return { allowed: true };
+    res.setHeader("Retry-After", String(decision.retryAfterSeconds));
+    return { allowed: false, retryAfterSeconds: decision.retryAfterSeconds };
+  }
+
   app.get("/", async (req, res) => {
     const user = await resolveAppUser(store, auth, req);
     if (!user) {
@@ -970,6 +1156,7 @@ export function createApp(deps: AppDeps): Express {
     }
     const full = await store.getUser(user.id);
     const activeTab = parseTab(req.query.tab);
+    const noticeCode = readNoticeCode(req.query.notice);
     const selectedJid = req.query.chat
       ? await store.resolveOpaqueChatId(user.id, String(req.query.chat))
       : null;
@@ -999,6 +1186,9 @@ export function createApp(deps: AppDeps): Express {
     const outboundWebhookData = activeTab === "privacidade"
       ? await outboundWebhook.getPanelData(user.id)
       : undefined;
+    const chatTags = activeTab === "conversas" || activeTab === "grupos"
+      ? await buildChatTagsPanel(user.id, { noticeCode })
+      : undefined;
     res.type("html").send(panelPage({
       config,
       email: user.email,
@@ -1011,10 +1201,11 @@ export function createApp(deps: AppDeps): Express {
       agents,
       activeTab,
       selectedJid,
-      noticeCode: readNoticeCode(req.query.notice),
+      noticeCode,
       justConnected: req.query.just_connected === "1",
       mcpUsage,
       outboundWebhook: outboundWebhookData,
+      chatTags,
     }));
   });
 
@@ -1554,6 +1745,117 @@ export function createApp(deps: AppDeps): Express {
       notice = "sync_history_failed";
     }
     res.redirect(`/?tab=privacidade&notice=${notice}#sync-history`);
+  });
+
+  app.post("/settings/tags", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const tab = tagTabFromBody(req.body);
+    const limit = consumeTagsPanelLimit(res, user.id);
+    if (!limit.allowed) {
+      await sendTagsPanelError(res, user, tab, { status: 429, error: TAG_ERROR_RATE_LIMIT });
+      return;
+    }
+    if (hasInvalidTagTab(req.body)) {
+      await sendTagsPanelError(res, user, tab, { status: 400, error: TAG_ERROR_INVALID_DATA });
+      return;
+    }
+    const rawName: unknown = req.body?.name;
+    const rawColor: unknown = req.body?.color;
+    try {
+      await store.createTag(user.id, { name: rawName, color: rawColor, origin: "user" });
+      res.redirect(`/?tab=${tab}&notice=tag_created#chat-tags`);
+    } catch (error) {
+      await sendTagActionError(res, user, tab, error, {
+        form: {
+          mode: "create",
+          tagId: null,
+          name: typeof rawName === "string" ? rawName : "",
+          color: typeof rawColor === "string" ? rawColor : "",
+        },
+      });
+    }
+  });
+
+  app.post("/settings/tags/update", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const tab = tagTabFromBody(req.body);
+    const limit = consumeTagsPanelLimit(res, user.id);
+    if (!limit.allowed) {
+      await sendTagsPanelError(res, user, tab, { status: 429, error: TAG_ERROR_RATE_LIMIT });
+      return;
+    }
+    if (hasInvalidTagTab(req.body)) {
+      await sendTagsPanelError(res, user, tab, { status: 400, error: TAG_ERROR_INVALID_DATA });
+      return;
+    }
+    const rawTagId: unknown = req.body?.tag_id;
+    const rawName: unknown = req.body?.name;
+    const rawColor: unknown = req.body?.color;
+    const form = {
+      mode: "edit" as const,
+      tagId: typeof rawTagId === "string" ? rawTagId.trim() : "",
+      name: typeof rawName === "string" ? rawName : "",
+      color: typeof rawColor === "string" ? rawColor : "",
+    };
+    try {
+      const tagId = parseTagIdField(rawTagId);
+      await store.updateTag(user.id, { tagId, name: rawName, color: rawColor, origin: "user" });
+      res.redirect(`/?tab=${tab}&notice=tag_updated#chat-tags`);
+    } catch (error) {
+      await sendTagActionError(res, user, tab, error, { form });
+    }
+  });
+
+  app.post("/settings/tags/delete", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const tab = tagTabFromBody(req.body);
+    const limit = consumeTagsPanelLimit(res, user.id);
+    if (!limit.allowed) {
+      await sendTagsPanelError(res, user, tab, { status: 429, error: TAG_ERROR_RATE_LIMIT });
+      return;
+    }
+    if (hasInvalidTagTab(req.body)) {
+      await sendTagsPanelError(res, user, tab, { status: 400, error: TAG_ERROR_INVALID_DATA });
+      return;
+    }
+    const rawTagId: unknown = req.body?.tag_id;
+    try {
+      const tagId = parseTagIdField(rawTagId);
+      await store.deleteTag(user.id, { tagId });
+      res.redirect(`/?tab=${tab}&notice=tag_deleted#chat-tags`);
+    } catch (error) {
+      await sendTagActionError(res, user, tab, error, {
+        webhookLink: isTagError(error) && error.code === "webhook_filter_delete",
+      });
+    }
+  });
+
+  app.post("/settings/tags/assistant", async (req, res) => {
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const tab = tagTabFromBody(req.body);
+    const limit = consumeTagsPanelLimit(res, user.id);
+    if (!limit.allowed) {
+      await sendTagsPanelError(res, user, tab, { status: 429, error: TAG_ERROR_RATE_LIMIT });
+      return;
+    }
+    if (hasInvalidTagTab(req.body)) {
+      await sendTagsPanelError(res, user, tab, { status: 400, error: TAG_ERROR_INVALID_DATA });
+      return;
+    }
+    const rawEnabled: unknown = req.body?.assistant_tags_enabled;
+    try {
+      if (rawEnabled !== "enabled" && rawEnabled !== "disabled") {
+        throw new TagError("invalid_data", TAG_ERROR_INVALID_DATA, 400);
+      }
+      await store.setAssistantTagsEnabled(user.id, rawEnabled === "enabled");
+      res.redirect(`/?tab=${tab}&notice=tags_assistant_updated#chat-tags`);
+    } catch (error) {
+      await sendTagActionError(res, user, tab, error);
+    }
   });
 
   app.post("/settings/outbound-webhook", async (req, res) => {

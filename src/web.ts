@@ -4,7 +4,17 @@ import { isTinyAsrTranscriptionUrl, localTranscriptionEnabled, mcpResourceUrl } 
 import { canRead } from "./permissions.js";
 import { COUNTRY_OPTIONS, findCountry, inferCountryCode, isLidJid, nationalPhonePart } from "./phone.js";
 import type { OutboundWebhookPanelData } from "./outbound-webhook.js";
-import type { ActiveAgentRow, ChatListCounts, ChatPageResult, ChatRow, McpUsageSummary, PrivacySummary } from "./store.js";
+import type { ActiveAgentRow, AssistantTagActivityRecord, ChatListCounts, ChatPageResult, ChatRow, McpUsageSummary, PrivacySummary, TagOrigin } from "./store.js";
+import {
+  isTagColorKey,
+  resolveTagColor,
+  TAG_ERROR_INTERNAL,
+  TAG_HEX_INPUT_RE,
+  TAG_PALETTE,
+  TAG_PALETTE_LIST,
+  type TagColorKey,
+  type TagStoredColorKey,
+} from "./tags.js";
 import {
   avatarColorIndex,
   baseDocument,
@@ -31,6 +41,37 @@ export {
 } from "./views/layout.js";
 
 export type PanelTab = "conversas" | "grupos" | "agentes" | "privacidade";
+
+export interface ChatTagPanelItem {
+  id: string;
+  name: string;
+  color_key: TagStoredColorKey;
+  color_hex: string | null;
+  created_by: TagOrigin;
+  created_by_client_name: string | null;
+  updated_by: TagOrigin;
+  chat_count: number;
+  used_in_webhook: boolean;
+}
+
+export interface ChatTagsPanelForm {
+  mode: "create" | "edit";
+  tagId: string | null;
+  name: string;
+  color: string;
+}
+
+export interface ChatTagsPanelData {
+  tags: ChatTagPanelItem[];
+  assistantEnabled: boolean;
+  activity: AssistantTagActivityRecord | null;
+  noticeCode?: string;
+  error?: string | null;
+  errorLinkHref?: string | null;
+  errorLinkLabel?: string | null;
+  form?: ChatTagsPanelForm | null;
+  loadError?: boolean;
+}
 
 function appHeader(input: {
   email: string;
@@ -487,6 +528,14 @@ function noticeMessage(code?: string): { kind: "ok" | "warn" | "info"; text: str
       return { kind: "ok", text: "Evento de teste enviado." };
     case "outbound_test_failed":
       return { kind: "warn", text: "O evento de teste falhou. Veja o status da última entrega." };
+    case "tag_created":
+      return { kind: "ok", text: "Tag criada." };
+    case "tag_updated":
+      return { kind: "ok", text: "Tag atualizada." };
+    case "tag_deleted":
+      return { kind: "ok", text: "Tag excluída." };
+    case "tags_assistant_updated":
+      return { kind: "ok", text: "Opção de tags do assistente atualizada." };
     case "feedback_sent":
       return { kind: "ok", text: "Feedback enviado. Obrigado por ajudar a melhorar o Zapiro!" };
     case "feedback_empty":
@@ -508,6 +557,7 @@ function noticeMessage(code?: string): { kind: "ok" | "warn" | "info"; text: str
     case "mode_session_renewed":
     case "retention_session_renewed":
     case "feedback_session_renewed":
+    case "tags_session_renewed":
       return { kind: "warn", text: "A ação não foi realizada porque a sessão precisou ser renovada. Tente novamente." };
     default:
       return null;
@@ -518,6 +568,14 @@ function inlineNoticeHtml(notice: { kind: "ok" | "warn" | "info"; text: string }
   const tone = notice.kind === "ok" ? "ok" : notice.kind === "warn" ? "warn" : "info";
   const role = notice.kind === "ok" || notice.kind === "info" ? "status" : "alert";
   return `<div class="callout callout-${tone} inline-notice${extraClass ? ` ${extraClass}` : ""}" role="${role}" data-inline-notice>${notice.kind === "ok" ? ICONS.check : notice.kind === "warn" ? ICONS.alert : ICONS.info}<div>${esc(notice.text)}</div></div>`;
+}
+
+function isChatTagNotice(code?: string): boolean {
+  return code === "tag_created"
+    || code === "tag_updated"
+    || code === "tag_deleted"
+    || code === "tags_assistant_updated"
+    || code === "tags_session_renewed";
 }
 
 function isPrivacySectionNotice(code?: string): boolean {
@@ -868,6 +926,254 @@ function chatSkeletonRows(count = 6): string {
         </div>`).join("");
 }
 
+
+const TAG_PANEL_TOOLTIP_TEXT =
+  "Use tags para organizar contatos e grupos. Elas servem para filtrar conversas, buscar mensagens e escolher quais avisos enviar pelo webhook. Tags não mudam as permissões de acesso.";
+
+const TAG_PLUS_ICON = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+const TAG_EDIT_ICON = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+
+function tagConversationsLabel(count: number): string {
+  return `${count} ${count === 1 ? "conversa" : "conversas"}`;
+}
+
+function tagAssistantActivityText(activity: AssistantTagActivityRecord): string {
+  const count = Math.max(0, Math.trunc(Number(activity.changed_count) || 0));
+  const chats = tagConversationsLabel(count);
+  switch (activity.action) {
+    case "create":
+      return "O assistente criou uma tag.";
+    case "rename":
+      return "O assistente renomeou uma tag.";
+    case "recolor":
+      return "O assistente alterou a cor de uma tag.";
+    case "delete":
+      return "O assistente excluiu uma tag.";
+    case "assign":
+      return `O assistente adicionou tags a ${chats}.`;
+    case "remove":
+      return `O assistente removeu tags de ${chats}.`;
+    case "update_links":
+      return `O assistente atualizou tags de ${chats}.`;
+    default:
+      return "O assistente alterou tags.";
+  }
+}
+
+function renderTagChip(input: {
+  name: string;
+  color_key: TagStoredColorKey;
+  color_hex: string | null;
+  preview?: boolean;
+}): string {
+  const color = resolveTagColor(input.color_key, input.color_hex);
+  const previewClass = input.preview ? " tag-chip-preview" : "";
+  const previewAttr = input.preview ? " data-tag-preview-chip" : "";
+  if (color.key === "custom") {
+    return `<span class="tag-chip tag-chip-custom${previewClass}"${previewAttr} style="background:${esc(color.bg)};color:${esc(color.fg)}">${esc(input.name)}</span>`;
+  }
+  return `<span class="tag-chip tag-chip-${color.key}${previewClass}"${previewAttr}>${esc(input.name)}</span>`;
+}
+
+function tagFormColorState(raw: string | undefined): {
+  paletteKey: TagColorKey | null;
+  pickerHex: string;
+  hexText: string;
+  hiddenValue: string;
+} {
+  if (raw && isTagColorKey(raw)) {
+    const entry = TAG_PALETTE[raw];
+    return { paletteKey: raw, pickerHex: entry.bg, hexText: entry.bg, hiddenValue: raw };
+  }
+  if (raw && TAG_HEX_INPUT_RE.test(raw)) {
+    const hex = raw.toUpperCase();
+    return { paletteKey: null, pickerHex: hex, hexText: hex, hiddenValue: hex };
+  }
+  const entry = TAG_PALETTE.slate;
+  return { paletteKey: "slate", pickerHex: entry.bg, hexText: entry.bg, hiddenValue: "slate" };
+}
+
+function renderTagColorPalette(scope: string, selected: TagColorKey | null): string {
+  const options = TAG_PALETTE_LIST.map((entry) => `
+    <label class="tag-color-option">
+      <input type="radio" name="tag_palette_${scope}" value="${entry.key}"${selected === entry.key ? " checked" : ""} data-tag-palette>
+      <span class="tag-color-swatch" style="background:${entry.bg};color:${entry.fg};" aria-hidden="true"></span>
+      <span class="tag-color-name">${esc(entry.label)}</span>
+    </label>`).join("");
+  return `<fieldset class="tag-color-fieldset">
+    <legend>Cor</legend>
+    <div class="tag-color-grid" role="radiogroup" aria-label="Paleta de cores">${options}
+    </div>
+  </fieldset>`;
+}
+
+function renderTagForm(input: {
+  mode: "create" | "edit";
+  tab: "conversas" | "grupos";
+  draft: ChatTagsPanelForm | null;
+  visible: boolean;
+}): string {
+  const scope = input.mode;
+  const draft = input.draft && input.draft.mode === input.mode ? input.draft : null;
+  const name = draft?.name ?? "";
+  const colorState = tagFormColorState(draft?.color);
+  const title = input.mode === "create" ? "Nova tag" : "Editar tag";
+  const action = input.mode === "create" ? "/settings/tags" : "/settings/tags/update";
+  const tagId = input.mode === "edit" ? draft?.tagId ?? "" : "";
+  const previewName = name.trim() || "Prévia da tag";
+  const previewChip = colorState.paletteKey
+    ? renderTagChip({ name: previewName, color_key: colorState.paletteKey, color_hex: null, preview: true })
+    : renderTagChip({ name: previewName, color_key: "custom", color_hex: colorState.hiddenValue, preview: true });
+  return `<div class="tag-form-sheet${input.visible ? " is-open" : ""}" id="tag-${scope}-form-panel" data-tag-form-panel="${scope}"${input.visible ? "" : " hidden"}>
+    <form class="tag-form" method="post" action="${action}" data-tag-form="${scope}" novalidate>
+      <input type="hidden" name="tab" value="${input.tab}">
+      ${input.mode === "edit" ? `<input type="hidden" name="tag_id" value="${esc(tagId)}" data-tag-form-tag-id>` : ""}
+      <div class="tag-form-head">
+        <h3>${title}</h3>
+        <button type="button" class="tag-form-close" data-tag-form-close aria-label="Fechar formulário" title="Fechar">${ICONS.x}</button>
+      </div>
+      <div class="field">
+        <label for="tag-${scope}-name">Nome da tag</label>
+        <input id="tag-${scope}-name" name="name" type="text" maxlength="32" required autocomplete="off" value="${esc(name)}" data-tag-name-input>
+      </div>
+      ${renderTagColorPalette(scope, colorState.paletteKey)}
+      <div class="tag-custom-color">
+        <span class="tag-custom-color-title">Outra cor</span>
+        <div class="tag-custom-color-row">
+          <input id="tag-${scope}-custom-picker" type="color" value="${esc(colorState.pickerHex)}" aria-label="Outra cor" data-tag-color-picker>
+          <label class="sr-only" for="tag-${scope}-custom-hex">Outra cor em hexadecimal</label>
+          <input id="tag-${scope}-custom-hex" type="text" value="${esc(colorState.hexText)}" maxlength="7" placeholder="#RRGGBB" pattern="^#[0-9a-fA-F]{6}$" autocomplete="off" spellcheck="false" data-tag-color-hex>
+        </div>
+      </div>
+      <input type="hidden" name="color" value="${esc(colorState.hiddenValue)}" data-tag-color-value>
+      <div class="tag-preview-row">
+        <span class="small muted">Prévia</span>
+        <span class="tag-preview-chip-wrap">${previewChip}</span>
+      </div>
+      <div class="tag-form-actions">
+        <button class="btn btn-primary" type="submit">Salvar tag</button>
+        <button class="btn btn-secondary" type="button" data-tag-form-close>Cancelar</button>
+      </div>
+    </form>
+  </div>`;
+}
+
+function renderChatTagsSection(input: {
+  tab: "conversas" | "grupos";
+  data?: ChatTagsPanelData;
+}): string {
+  const data: ChatTagsPanelData = input.data ?? { tags: [], assistantEnabled: true, activity: null };
+  const notice = noticeMessage(data.noticeCode);
+  const loadError = data.loadError === true;
+  const hasError = Boolean(data.error) || loadError;
+  const form = data.form ?? null;
+  const detailsOpen = Boolean(hasError || notice || form);
+  const noticeHtml = hasError && !loadError
+    ? `<div class="callout callout-danger inline-notice" role="alert" data-inline-notice>${ICONS.alert}<div>${esc(data.error ?? "")}${data.errorLinkHref ? ` <a href="${esc(data.errorLinkHref)}">${esc(data.errorLinkLabel ?? "Abrir seção")}</a>` : ""}</div></div>`
+    : !loadError && notice ? inlineNoticeHtml(notice) : "";
+
+  const tagsHtml = loadError
+    ? `<div class="callout callout-danger inline-notice" role="alert" data-tag-load-error>${ICONS.alert}<div>${esc(data.error ?? TAG_ERROR_INTERNAL)}</div></div>`
+    : data.tags.length > 0
+    ? `<ul class="tag-list" aria-label="Tags da conta">${data.tags.map((tag) => {
+        const clientName = tag.created_by_client_name?.trim() ?? "";
+        const origin = tag.created_by === "assistant"
+          ? `<span class="tag-origin">Criada pelo assistente ${renderInfoTooltip({
+              id: `tag-origin-${tag.id}`,
+              label: "Origem da tag",
+              content: clientName
+                ? `Criada pelo assistente no cliente OAuth <strong>${esc(clientName)}</strong>.`
+                : "Criada pelo assistente.",
+            })}</span>`
+          : tag.updated_by === "assistant"
+            ? `<span class="tag-origin">Última alteração pelo assistente</span>`
+            : "";
+        const editColor = tag.color_key === "custom" ? tag.color_hex ?? "" : tag.color_key;
+        const editButton = renderActionTooltip({
+          id: `tag-edit-tooltip-${tag.id}`,
+          label: "Editar tag",
+          buttonClass: "btn btn-secondary btn-sm",
+          icon: TAG_EDIT_ICON,
+          buttonType: "button",
+          buttonAttributes: `data-tag-edit data-tag-id="${esc(tag.id)}" data-tag-name="${esc(tag.name)}" data-tag-color="${esc(editColor)}"`,
+        });
+        const confirmBody = `A tag e seus vínculos com ${tag.chat_count} conversa(s) serão removidos. As conversas e mensagens não serão apagadas.`;
+        const deleteButton = renderActionTooltip({
+          id: `tag-delete-tooltip-${tag.id}`,
+          label: "Excluir tag",
+          buttonClass: "btn btn-danger btn-sm",
+          icon: ICONS.trash,
+          formAttributes: `method="post" action="/settings/tags/delete" data-confirm-title="Excluir esta tag?" data-confirm-body="${esc(confirmBody)}" data-confirm-label="Excluir tag"`,
+          hiddenInput: `<input type="hidden" name="tag_id" value="${esc(tag.id)}"><input type="hidden" name="tab" value="${input.tab}">`,
+        });
+        return `<li class="tag-item" data-tag-id="${esc(tag.id)}" data-tag-webhook="${tag.used_in_webhook ? "1" : "0"}">
+          <div class="tag-item-main">
+            ${renderTagChip({ name: tag.name, color_key: tag.color_key, color_hex: tag.color_hex })}
+            <span class="tag-item-meta">
+              <span class="tag-count">${esc(tagConversationsLabel(tag.chat_count))}</span>
+              ${origin}
+            </span>
+          </div>
+          <div class="tag-item-actions">
+            ${editButton}
+            ${deleteButton}
+          </div>
+        </li>`;
+      }).join("")}</ul>`
+    : `<p class="tag-empty-state">Você ainda não tem tags. Crie uma para organizar suas conversas.</p>`;
+
+  const newButton = renderActionTooltip({
+    id: "tag-new-tooltip",
+    label: "Nova tag",
+    buttonClass: "btn btn-secondary btn-sm",
+    icon: TAG_PLUS_ICON,
+    buttonType: "button",
+    buttonAttributes: "data-tag-new",
+  });
+  const activityHtml = data.activity
+    ? `<p class="tag-assistant-activity small muted" data-tag-assistant-activity>${esc(tagAssistantActivityText(data.activity))}</p>`
+    : "";
+
+  return `<section class="panel-card tag-panel" id="chat-tags" aria-labelledby="chat-tags-title">
+    <details class="tag-panel-details"${detailsOpen ? " open" : ""}>
+      <summary class="tag-panel-summary">
+        <span class="tag-panel-title" id="chat-tags-title">Gerenciar tags</span>
+        <span class="tag-panel-summary-hint">Criar, editar e excluir</span>
+      </summary>
+      <div class="tag-panel-body">
+        ${noticeHtml}
+        <div class="tag-panel-toolbar">
+          <p class="small muted">As mesmas tags valem para Contatos e Grupos.</p>
+          ${newButton}
+        </div>
+        ${renderTagForm({ mode: "create", tab: input.tab, draft: form?.mode === "create" ? form : null, visible: form?.mode === "create" })}
+        ${renderTagForm({ mode: "edit", tab: input.tab, draft: form?.mode === "edit" ? form : null, visible: form?.mode === "edit" })}
+        ${tagsHtml}
+        <form class="tag-assistant-form" method="post" action="/settings/tags/assistant">
+          <input type="hidden" name="tab" value="${input.tab}">
+          <label for="tag-assistant-enabled">Permitir que assistentes gerenciem tags</label>
+          <div class="tag-assistant-controls">
+            <select id="tag-assistant-enabled" name="assistant_tags_enabled"${loadError ? " disabled" : ""}>
+              <option value="enabled"${!loadError && data.assistantEnabled ? " selected" : ""}>Ativado</option>
+              <option value="disabled"${!loadError && !data.assistantEnabled ? " selected" : ""}>Desativado</option>
+            </select>
+            <button class="btn btn-secondary btn-sm" type="submit"${loadError ? " disabled" : ""}>Salvar opção</button>
+          </div>
+          <p class="small muted">Quando desativado, o assistente continua lendo as tags, mas não pode criar, editar, remover ou atribuir tags.</p>
+          ${activityHtml}
+        </form>
+      </div>
+    </details>
+    <div class="tag-panel-info">
+      ${renderInfoTooltip({
+        id: "chat-tags-info-tooltip",
+        label: "Entenda para que servem as tags",
+        content: esc(TAG_PANEL_TOOLTIP_TEXT),
+      })}
+    </div>
+  </section>`;
+}
+
 function renderChatsTab(input: {
   scope: "conversas" | "grupos";
   mode: PermissionMode;
@@ -877,6 +1183,7 @@ function renderChatsTab(input: {
   summary: PrivacySummary;
   selectedJid: string | null;
   justConnected?: boolean;
+  chatTags?: ChatTagsPanelData;
 }): string {
   const isGroups = input.scope === "grupos";
   const listNoun = isGroups ? "grupos" : "contatos";
@@ -950,6 +1257,7 @@ function renderChatsTab(input: {
         <span class="chat-sync-indicator" id="chat-sync-indicator" role="status" aria-live="polite" hidden>Sincronizando ${listNoun}…</span>
         <p class="sr-only" id="chat-results-status" role="status" aria-live="polite"></p>
       </div>
+      ${renderChatTagsSection({ tab: input.scope, data: input.chatTags })}
       <div class="chat-skeleton-list" id="chat-skeleton" hidden aria-hidden="true">${chatSkeletonRows()}
       </div>
       <ul class="chat-list" id="chat-list" aria-label="${isGroups ? "Grupos" : "Contatos"}">
@@ -1077,11 +1385,15 @@ function renderActionTooltip(input: {
   formId?: string;
   formAction?: string;
   hiddenInput?: string;
+  buttonType?: "submit" | "button";
+  buttonAttributes?: string;
 }): string {
   const formAttrs = input.formId
     ? ` form="${esc(input.formId)}" formaction="${esc(input.formAction ?? "")}" formmethod="post"`
     : "";
-  const button = `<button class="${input.buttonClass} outbound-webhook-icon-btn" type="submit"${formAttrs} data-sync-history-tooltip-action-trigger aria-label="${esc(input.label)}" aria-describedby="${esc(input.id)}">${input.icon}</button>`;
+  const buttonType = input.buttonType ?? "submit";
+  const buttonAttributes = input.buttonAttributes ? ` ${input.buttonAttributes}` : "";
+  const button = `<button class="${input.buttonClass} outbound-webhook-icon-btn" type="${buttonType}"${formAttrs}${buttonAttributes} data-sync-history-tooltip-action-trigger aria-label="${esc(input.label)}" aria-describedby="${esc(input.id)}">${input.icon}</button>`;
   const inner = input.formAttributes
     ? `<form ${input.formAttributes}>${input.hiddenInput ?? ""}${button}</form>`
     : button;
@@ -1559,11 +1871,15 @@ export function panelPage(input: {
   mcpUsage?: McpUsageSummary;
   /** Configuração e status do webhook de saída exibidos na aba Privacidade. */
   outboundWebhook?: OutboundWebhookPanelData;
+  /** Dados do painel de tags exibido nas abas Contatos e Grupos. */
+  chatTags?: ChatTagsPanelData;
 }): string {
   const activeTab: PanelTab = input.activeTab ?? "conversas";
   const notice = noticeMessage(input.noticeCode);
   const noticeIsInlineOnPrivacyTab = activeTab === "privacidade" && isPrivacySectionNotice(input.noticeCode);
-  const noticeHtml = notice && !noticeIsInlineOnPrivacyTab
+  const noticeIsInlineOnChatsTab = (activeTab === "conversas" || activeTab === "grupos") && isChatTagNotice(input.noticeCode);
+  const noticeIsInline = noticeIsInlineOnPrivacyTab || noticeIsInlineOnChatsTab;
+  const noticeHtml = notice && !noticeIsInline
     ? `<div class="callout callout-${notice.kind === "ok" ? "ok" : notice.kind === "warn" ? "warn" : "info"} notice-banner" role="status">${notice.kind === "ok" ? ICONS.check : ICONS.info}<div>${esc(notice.text)}</div></div>`
     : "";
 
@@ -1594,6 +1910,7 @@ export function panelPage(input: {
           summary: input.summary,
           selectedJid: input.selectedJid ?? null,
           justConnected: input.justConnected,
+          chatTags: input.chatTags,
         });
 
   const body = `
