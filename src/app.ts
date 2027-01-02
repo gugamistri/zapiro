@@ -75,6 +75,8 @@ import {
   TAG_ERROR_NO_TAGS,
   TAG_ERROR_RATE_LIMIT,
   TAG_ERROR_TOO_MANY_PANEL,
+  TAG_ERROR_WEBHOOK_FILTER_INVALID,
+  TAG_WEBHOOK_FILTER_MAX,
 } from "./tags.js";
 import {
   MEDIA_PROCESS_FAILED_MESSAGE,
@@ -480,6 +482,47 @@ function isMobileRequest(req: Request): boolean {
   const userAgent = String(req.header("user-agent") ?? "");
   if (/Android|iPhone|iPad|iPod|Mobile|IEMobile|Opera Mini/i.test(userAgent)) return true;
   return String(req.header("sec-ch-ua-mobile") ?? "") === "?1";
+}
+
+function parseOutboundWebhookTagIds(raw: unknown, submitted: boolean): string[] | undefined {
+  if (!submitted && raw === undefined) return undefined;
+  if (raw === undefined) return [];
+  if (typeof raw === "string") {
+    const value = raw.trim();
+    if (!value) throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    return [value];
+  }
+  if (!Array.isArray(raw)) throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    const value = item.trim();
+    if (!value) throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    if (seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  if (out.length > TAG_WEBHOOK_FILTER_MAX) {
+    throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+  }
+  return out;
+}
+
+const OUTBOUND_WEBHOOK_CHECKBOX_TRUE = new Set(["1", "on", "true"]);
+const OUTBOUND_WEBHOOK_CHECKBOX_FALSE = new Set(["0", "off", "false"]);
+
+function parseOutboundWebhookCheckbox(raw: unknown, submitted: boolean): boolean | undefined {
+  if (!submitted) return undefined;
+  if (raw === undefined) return false;
+  if (typeof raw !== "string") throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+  if (OUTBOUND_WEBHOOK_CHECKBOX_TRUE.has(raw)) return true;
+  if (OUTBOUND_WEBHOOK_CHECKBOX_FALSE.has(raw)) return false;
+  throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+}
+
+function draftOutboundWebhookCheckbox(raw: unknown): boolean {
+  return typeof raw === "string" && OUTBOUND_WEBHOOK_CHECKBOX_TRUE.has(raw);
 }
 
 export function createApp(deps: AppDeps): Express {
@@ -2013,16 +2056,100 @@ export function createApp(deps: AppDeps): Express {
         chatKindError = "O tipo de conversa do webhook é inválido.";
       }
     }
-    if (chatKindError) {
+
+    const rawTagIds: unknown = req.body?.tag_ids;
+    const tagFilterSubmitted = req.body?.tag_filter_submitted === "1";
+    let tagIds: string[] | undefined;
+    let tagIdsError: string | null = null;
+    try {
+      tagIds = parseOutboundWebhookTagIds(rawTagIds, tagFilterSubmitted);
+    } catch (error) {
+      tagIdsError = error instanceof OutboundWebhookPanelError ? error.message : TAG_ERROR_WEBHOOK_FILTER_INVALID;
+    }
+
+    const rawIncludeTagNames: unknown = req.body?.include_tag_names;
+    const rawAllowAssistantTagChanges: unknown = req.body?.allow_assistant_tag_changes;
+    const tagOptionsMarker = req.body?.tag_options_submitted === "1";
+    const includeTagNamesSubmitted = tagOptionsMarker || rawIncludeTagNames !== undefined;
+    const allowAssistantTagChangesSubmitted = tagOptionsMarker || rawAllowAssistantTagChanges !== undefined;
+    let includeTagNames: boolean | undefined;
+    let allowAssistantTagChanges: boolean | undefined;
+    let tagOptionsError: string | null = null;
+    try {
+      includeTagNames = parseOutboundWebhookCheckbox(rawIncludeTagNames, includeTagNamesSubmitted);
+      allowAssistantTagChanges = parseOutboundWebhookCheckbox(
+        rawAllowAssistantTagChanges,
+        allowAssistantTagChangesSubmitted,
+      );
+    } catch (error) {
+      tagOptionsError = error instanceof OutboundWebhookPanelError ? error.message : TAG_ERROR_WEBHOOK_FILTER_INVALID;
+    }
+
+    const safeDraftTagIds = async (): Promise<string[] | null> => {
+      const candidates: string[] = [];
+      const seen = new Set<string>();
+      const add = (value: string): void => {
+        const trimmed = value.trim();
+        if (!trimmed || seen.has(trimmed)) return;
+        seen.add(trimmed);
+        candidates.push(trimmed);
+      };
+      if (typeof rawTagIds === "string") add(rawTagIds);
+      else if (Array.isArray(rawTagIds)) {
+        for (const item of rawTagIds) {
+          if (typeof item === "string") add(item);
+        }
+      }
+      try {
+        const tags = await store.listTags(user.id);
+        const allowed = new Set(tags.map((tag) => tag.id));
+        return candidates.filter((id) => allowed.has(id));
+      } catch {
+        return null;
+      }
+    };
+
+    const sendSaveError = async (
+      message: string,
+      options: { chatKindDraft?: OutboundWebhookChatKind } = {},
+    ): Promise<void> => {
+      const outbound: Partial<OutboundWebhookPanelData> = {
+        error: message,
+        draftUrl: rawUrl,
+        draftChatScope: chatScope,
+        ...(options.chatKindDraft ? { draftChatKind: options.chatKindDraft } : {}),
+        draftMentionsOnly: mentionsOnly,
+      };
+      if (tagIds !== undefined || tagFilterSubmitted || rawTagIds !== undefined) {
+        const draftTagIds = await safeDraftTagIds();
+        if (draftTagIds === null) {
+          outbound.tagOptionsError = OUTBOUND_WEBHOOK_MESSAGES.tagsLoadError;
+        } else {
+          outbound.draftTagIds = draftTagIds;
+        }
+      }
+      if (includeTagNamesSubmitted) {
+        outbound.draftIncludeTagNames = draftOutboundWebhookCheckbox(rawIncludeTagNames);
+      }
+      if (allowAssistantTagChangesSubmitted) {
+        outbound.draftAllowAssistantTagChanges = draftOutboundWebhookCheckbox(rawAllowAssistantTagChanges);
+      }
       await sendPrivacidadePanel(res, user, {
         status: 400,
-        outbound: {
-          error: chatKindError,
-          draftUrl: rawUrl,
-          draftChatScope: chatScope,
-          draftMentionsOnly: mentionsOnly,
-        },
+        outbound,
       });
+    };
+
+    if (chatKindError) {
+      await sendSaveError(chatKindError, { chatKindDraft: chatKind });
+      return;
+    }
+    if (tagIdsError) {
+      await sendSaveError(tagIdsError, { chatKindDraft: chatKind });
+      return;
+    }
+    if (tagOptionsError) {
+      await sendSaveError(tagOptionsError, { chatKindDraft: chatKind });
       return;
     }
     try {
@@ -2031,6 +2158,9 @@ export function createApp(deps: AppDeps): Express {
         chatScope,
         mentionsOnly,
         ...(chatKind ? { chatKind } : {}),
+        ...(tagIds !== undefined ? { tagIds } : {}),
+        ...(includeTagNames !== undefined ? { includeTagNames } : {}),
+        ...(allowAssistantTagChanges !== undefined ? { allowAssistantTagChanges } : {}),
       });
       if (result.created && result.secret) {
         await sendPrivacidadePanel(res, user, {
@@ -2041,6 +2171,9 @@ export function createApp(deps: AppDeps): Express {
             draftChatScope: chatScope,
             ...(chatKind ? { draftChatKind: chatKind } : {}),
             draftMentionsOnly: mentionsOnly,
+            ...(tagIds !== undefined ? { draftTagIds: tagIds } : {}),
+            ...(includeTagNames !== undefined ? { draftIncludeTagNames: includeTagNames } : {}),
+            ...(allowAssistantTagChanges !== undefined ? { draftAllowAssistantTagChanges: allowAssistantTagChanges } : {}),
           },
         });
       } else {
@@ -2050,16 +2183,7 @@ export function createApp(deps: AppDeps): Express {
       const message = error instanceof OutboundWebhookUrlError || error instanceof OutboundWebhookPanelError
         ? error.message
         : "Não foi possível salvar o webhook de saída agora. Tente novamente em instantes.";
-      await sendPrivacidadePanel(res, user, {
-        status: 400,
-        outbound: {
-          error: message,
-          draftUrl: rawUrl,
-          draftChatScope: chatScope,
-          ...(chatKind ? { draftChatKind: chatKind } : {}),
-          draftMentionsOnly: mentionsOnly,
-        },
-      });
+      await sendSaveError(message, { chatKindDraft: chatKind });
     }
   });
 

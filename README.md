@@ -53,7 +53,9 @@ Fluxo recomendado: Cursor/Claude → receptor HTTPS (n8n/Zapier/Cloudflare Worke
 - `chat_id` e `chat_name` são dados pessoais enviados somente ao receptor HTTPS que o próprio usuário cadastrou. Eles não são gravados em texto claro no Postgres nem no histórico de entregas. `chat_name` pode ser `null` (nome só de telefone é descartado).
 - `account_ref` é um identificador opaco, sem e-mail ou telefone.
 - O receptor precisa ser uma URL `https://` pública. Endereços locais, privados ou reservados (incluindo loopback, link-local, multicast, IPv4-mapped e IPv6 com zona) são recusados ao salvar e revalidados a cada envio; o DNS é resolvido de novo a cada tentativa (proteção contra DNS rebinding) e redirecionamentos não são seguidos (3xx conta como falha).
-- Filtros: `chat_scope=allowed` (conversas liberadas, padrão) ou `reply` (somente “Ler e enviar”); `chat_kind=all` (contatos individuais e grupos, padrão), `contacts` (só contatos) ou `groups` (só grupos); e `mentions_only` (menção direta; `@all`/`@todos`/`@everyone` não conta e em conversa individual quase nunca dispara). O evento de teste (`webhook.test`) ignora esses filtros.
+- Filtros: `chat_scope=allowed` (conversas liberadas, padrão) ou `reply` (somente “Ler e enviar”); `chat_kind=all` (contatos individuais e grupos, padrão), `contacts` (só contatos) ou `groups` (só grupos); `mentions_only` (menção direta; `@all`/`@todos`/`@everyone` não conta e em conversa individual quase nunca dispara); e filtro por tags, quando configurado no painel. A entrega combina todos os filtros com **E**. O evento de teste (`webhook.test`) ignora esses filtros.
+- Filtro por tags do webhook: no painel (aba Privacidade) você escolhe até 40 tags; com seleção, o aviso só sai quando a conversa — incluindo aliases LID/telefone conhecidos — tiver pelo menos uma das tags selecionadas. Sem seleção, valem apenas os outros filtros. O filtro é reavaliado ao fechar a janela de 60 s e antes de cada tentativa; se a conversa perder a tag durante a janela ou antes de uma retentativa, o lote é descartado. Excluir uma tag usada no filtro é recusado no painel e no MCP até você tirá-la do filtro; remover o webhook apaga o filtro por cascata sem apagar as tags.
+- Opções das tags no webhook: “Enviar nomes das tags no aviso” é opt-in e vem desligado (padrão). Ligado, `message.received` ganha `tags` com os nomes ordenados (por exemplo `["família", "trabalho"]`), sem ids nem cores; desligado, o payload não tem a chave `tags` e fica idêntico ao formato anterior. `webhook.test` nunca inclui `tags`. “Permitir que o assistente altere quais conversas geram avisos” também vem desligado; ligado, o assistente pode adicionar ou remover via MCP tags usadas neste filtro, mas excluir uma tag do filtro continua bloqueado. Se, antes de uma nova tentativa, o envio de nomes for desligado ou os nomes presentes no corpo não corresponderem mais às tags atuais da conversa (remoção, exclusão ou renomeação), a tentativa é cancelada no fluxo de descarte, mantendo o mesmo `delivery_id` e sem enviar nome antigo nem alterar o corpo já assinado.
 - Janela fixa de 60 s por conversa (`OUTBOUND_WEBHOOK_DEBOUNCE_MS`, padrão 60 s; testes podem usar valores menores): o aviso é enviado 60 s após a primeira mensagem do lote e inclui todas as mensagens recebidas nessa janela; mensagens seguintes não reiniciam nem estendem o prazo. Retentativas com backoff 1 s, 2 s e 4 s, auto-desativação após 10 falhas consecutivas de `message.received` e limites de 30 envios/minuto e 300/hora por usuário. O teste (`webhook.test`) não soma falha consecutiva nem desativa o webhook.
 - Mensagens `fromMe`, edições, revogações, votos de enquete, HistorySync, backfill sob demanda, broadcast/status, newsletter e conversas bloqueadas não disparam eventos. A fila fica em memória temporária do processo: reiniciar perde lotes ainda na janela fixa de 60 s.
 
@@ -82,6 +84,8 @@ Headers enviados no `POST` (`Content-Type: application/json; charset=utf-8` e `U
   "mentions_me": false
 }
 ```
+
+Com “Enviar nomes das tags no aviso” desligado (padrão), o payload acima é enviado sem a chave `tags`. Com a opção ligada, `message.received` inclui `"tags": ["família", "trabalho"]` (nomes ordenados, ou `[]` quando a conversa não tiver tags), sem ids nem cores. `webhook.test` nunca inclui `tags`.
 
 `webhook.test` não leva conversa nem contagem:
 
@@ -120,7 +124,9 @@ export function verifyZapiroWebhook(rawBody, headers, secret) {
 }
 ```
 
-O payload não é gravado no banco e o histórico mantém no máximo 20 entregas por conta, apenas com evento, sucesso ou falha, status HTTP, resumo de erro fechado, número de tentativas e data. “Desconectar e apagar tudo” cancela entregas pendentes e apaga a configuração e o histórico do webhook.
+O payload não é gravado no banco e o histórico mantém no máximo 20 entregas por conta, apenas com evento, sucesso ou falha, status HTTP, resumo de erro fechado, número de tentativas e data. Nomes de tags nunca são gravados no histórico de entregas, em logs ou em telemetria. Os nomes das tags são metadados persistentes no Postgres (não no cache temporário de mensagens): podem revelar informações pessoais ou sensíveis, por isso o envio no payload é opcional e desligado por padrão, com aviso no painel. “Desconectar e apagar tudo” cancela entregas pendentes e apaga a configuração, o histórico, as tags e o filtro de tags do webhook.
+
+**Dependência aberta do `chat_id`:** em conversas individuais o `chat_id` do webhook ainda costuma ser `<telefone>@s.whatsapp.net` (ou um `@lid`), o que expõe o telefone ao receptor enquanto o identificador opaco fixo por conversa e conta não for implementado. O filtro por tags reduz quais conversas geram avisos, mas não resolve essa exposição; o armazenamento interno das tags usa hash HMAC-SHA256, então a futura troca do id externo não exige migrar as tabelas de tags.
 
 ## Architecture
 
@@ -141,7 +147,7 @@ Browser ─────── HTTPS dashboard ─────┴──> Zapiro a
 ```
 
 - **App:** serves the dashboard, the OAuth authorization server, and the MCP endpoint. Database migrations run automatically on startup.
-- **PostgreSQL (app):** stores accounts, chat permissions, protected WhatsApp identifiers, encrypted technical sync references (message ID, direction, timestamp, and sender identifier only, never content) for allowed chats, and OAuth data. It does not store message content.
+- **PostgreSQL (app):** stores accounts, chat permissions, protected WhatsApp identifiers, encrypted technical sync references (message ID, direction, timestamp, and sender identifier only, never content) for allowed chats, tag metadata (names, colors, chat links by HMAC hash, persistent LID/phone aliases, and the outbound webhook tag filter), outbound webhook configuration/delivery history, and OAuth data. It does not store message content.
 - **Redis:** stores encrypted messages with expiration. The included Compose configuration disables RDB snapshots and AOF persistence and caps Redis memory at 512 MB with `allkeys-lru` eviction. If retentions above 24h (3, 5, or 7 days) are common, raise the Redis memory limit to 1 GB before around 50 active users.
 - **WuzAPI:** maintains the linked WhatsApp session and delivers events to the app through the internal `/webhooks/wuzapi` endpoint. Its own PostgreSQL database persists the WhatsApp session.
 - **Clerk:** handles user sign-in for the dashboard and the OAuth consent flow.

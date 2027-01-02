@@ -2038,6 +2038,64 @@ body:not(.login-body) textarea {
   margin-top: 0.2rem;
 }
 
+.outbound-webhook-tag-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.outbound-webhook-tag-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.outbound-webhook-tag-option input {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+
+.outbound-webhook-tag-option .tag-chip {
+  max-width: 100%;
+}
+
+.outbound-webhook-tag-option:has(input:checked) {
+  border-color: #13345d;
+  background: #f8fafc;
+  box-shadow: inset 0 0 0 1px #13345d;
+}
+
+.outbound-webhook-tag-option:focus-within {
+  outline: 2px solid #13345d;
+  outline-offset: 2px;
+}
+
+.outbound-webhook-tag-empty {
+  margin: 0;
+}
+
+.outbound-webhook-option-help {
+  display: block;
+  margin-top: 0.15rem;
+}
+
+.outbound-webhook-tag-options-group .outbound-webhook-filter > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .outbound-webhook-actions {
   display: flex;
   flex-wrap: wrap;
