@@ -37,6 +37,7 @@ export const OUTBOUND_WEBHOOK_MESSAGES = {
   http: (status: number) => `O receptor respondeu HTTP ${status}.`,
   blocked: "O endereço do webhook deixou de ser permitido.",
   rateLimited: "Limite de envios do webhook atingido; a entrega foi adiada.",
+  tagsLoadError: "Não foi possível carregar as tags agora. Tente novamente em instantes.",
 } as const;
 
 export class OutboundWebhookPanelError extends Error {
@@ -89,6 +90,8 @@ export interface OutboundWebhookPanelData {
   includeTagNames?: boolean;
   allowAssistantTagChanges?: boolean;
   tagOptions?: Array<{ id: string; name: string; colorKey: string; colorHex: string | null; bg: string; fg: string }>;
+  /** Presente quando não foi possível carregar as tags para o filtro do painel. */
+  tagOptionsError?: string | null;
   draftTagIds?: string[];
   draftIncludeTagNames?: boolean;
   draftAllowAssistantTagChanges?: boolean;
@@ -423,7 +426,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
   }
 
   private async loadConversationTags(userId: string, chatJid: string): Promise<TagRecord[] | null> {
-    if (typeof this.store.getChatTags !== "function") return [];
+    if (typeof this.store.getChatTags !== "function") return null;
     try {
       return await this.store.getChatTags(userId, chatJid);
     } catch {
@@ -965,6 +968,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
   async getPanelData(userId: string): Promise<OutboundWebhookPanelData> {
     const row = await this.loadWebhook(userId);
     let tagOptions: OutboundWebhookPanelData["tagOptions"] = [];
+    let tagOptionsError: string | null = null;
     if (typeof this.store.listTags === "function") {
       try {
         const tags = await this.store.listTags(userId);
@@ -981,7 +985,10 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
         });
       } catch {
         tagOptions = [];
+        tagOptionsError = OUTBOUND_WEBHOOK_MESSAGES.tagsLoadError;
       }
+    } else {
+      tagOptionsError = OUTBOUND_WEBHOOK_MESSAGES.tagsLoadError;
     }
     if (!row) {
       return {
@@ -1003,6 +1010,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
         includeTagNames: false,
         allowAssistantTagChanges: false,
         tagOptions,
+        tagOptionsError,
       };
     }
     let maskedSecret: string | null = null;
@@ -1030,6 +1038,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       includeTagNames: row.include_tag_names === true,
       allowAssistantTagChanges: row.allow_assistant_tag_changes === true,
       tagOptions,
+      tagOptionsError,
     };
   }
 
@@ -1051,6 +1060,12 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     await resolveOutboundWebhookUrl(trimmed, { resolver: this.resolver });
     const chatScope: OutboundWebhookChatScope = input.chatScope === "reply" ? "reply" : "allowed";
     const mentionsOnly = Boolean(input.mentionsOnly);
+    if (input.includeTagNames !== undefined && typeof input.includeTagNames !== "boolean") {
+      throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    }
+    if (input.allowAssistantTagChanges !== undefined && typeof input.allowAssistantTagChanges !== "boolean") {
+      throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    }
     return this.store.db.transaction(async (tx) => {
       await tx.query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", [userId]);
       const existingResult = await tx.query<WebhookRow>(WEBHOOK_LOAD_SQL, [userId]);
@@ -1072,10 +1087,10 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       }
       const includeTagNames = input.includeTagNames === undefined
         ? Boolean(existing?.include_tag_names)
-        : Boolean(input.includeTagNames);
+        : input.includeTagNames;
       const allowAssistantTagChanges = input.allowAssistantTagChanges === undefined
         ? Boolean(existing?.allow_assistant_tag_changes)
-        : Boolean(input.allowAssistantTagChanges);
+        : input.allowAssistantTagChanges;
       const replaceTags = async (tagIds: string[]): Promise<void> => {
         await tx.query("DELETE FROM outbound_webhook_tags WHERE user_id = $1", [userId]);
         for (const tagId of tagIds) {

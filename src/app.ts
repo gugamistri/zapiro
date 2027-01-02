@@ -509,15 +509,20 @@ function parseOutboundWebhookTagIds(raw: unknown, submitted: boolean): string[] 
   return out;
 }
 
+const OUTBOUND_WEBHOOK_CHECKBOX_TRUE = new Set(["1", "on", "true"]);
+const OUTBOUND_WEBHOOK_CHECKBOX_FALSE = new Set(["0", "off", "false"]);
+
 function parseOutboundWebhookCheckbox(raw: unknown, submitted: boolean): boolean | undefined {
   if (!submitted) return undefined;
   if (raw === undefined) return false;
   if (typeof raw !== "string") throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
-  return raw === "1" || raw === "on" || raw === "true";
+  if (OUTBOUND_WEBHOOK_CHECKBOX_TRUE.has(raw)) return true;
+  if (OUTBOUND_WEBHOOK_CHECKBOX_FALSE.has(raw)) return false;
+  throw new OutboundWebhookPanelError(TAG_ERROR_WEBHOOK_FILTER_INVALID);
 }
 
 function draftOutboundWebhookCheckbox(raw: unknown): boolean {
-  return typeof raw === "string" && (raw === "1" || raw === "on" || raw === "true");
+  return typeof raw === "string" && OUTBOUND_WEBHOOK_CHECKBOX_TRUE.has(raw);
 }
 
 export function createApp(deps: AppDeps): Express {
@@ -2064,22 +2069,23 @@ export function createApp(deps: AppDeps): Express {
 
     const rawIncludeTagNames: unknown = req.body?.include_tag_names;
     const rawAllowAssistantTagChanges: unknown = req.body?.allow_assistant_tag_changes;
-    const tagOptionsSubmitted =
-      req.body?.tag_options_submitted === "1"
-      || tagFilterSubmitted
-      || rawIncludeTagNames !== undefined
-      || rawAllowAssistantTagChanges !== undefined;
+    const tagOptionsMarker = req.body?.tag_options_submitted === "1";
+    const includeTagNamesSubmitted = tagOptionsMarker || rawIncludeTagNames !== undefined;
+    const allowAssistantTagChangesSubmitted = tagOptionsMarker || rawAllowAssistantTagChanges !== undefined;
     let includeTagNames: boolean | undefined;
     let allowAssistantTagChanges: boolean | undefined;
     let tagOptionsError: string | null = null;
     try {
-      includeTagNames = parseOutboundWebhookCheckbox(rawIncludeTagNames, tagOptionsSubmitted);
-      allowAssistantTagChanges = parseOutboundWebhookCheckbox(rawAllowAssistantTagChanges, tagOptionsSubmitted);
+      includeTagNames = parseOutboundWebhookCheckbox(rawIncludeTagNames, includeTagNamesSubmitted);
+      allowAssistantTagChanges = parseOutboundWebhookCheckbox(
+        rawAllowAssistantTagChanges,
+        allowAssistantTagChangesSubmitted,
+      );
     } catch (error) {
       tagOptionsError = error instanceof OutboundWebhookPanelError ? error.message : TAG_ERROR_WEBHOOK_FILTER_INVALID;
     }
 
-    const safeDraftTagIds = async (): Promise<string[]> => {
+    const safeDraftTagIds = async (): Promise<string[] | null> => {
       const candidates: string[] = [];
       const seen = new Set<string>();
       const add = (value: string): void => {
@@ -2099,7 +2105,7 @@ export function createApp(deps: AppDeps): Express {
         const allowed = new Set(tags.map((tag) => tag.id));
         return candidates.filter((id) => allowed.has(id));
       } catch {
-        return [];
+        return null;
       }
     };
 
@@ -2115,10 +2121,17 @@ export function createApp(deps: AppDeps): Express {
         draftMentionsOnly: mentionsOnly,
       };
       if (tagIds !== undefined || tagFilterSubmitted || rawTagIds !== undefined) {
-        outbound.draftTagIds = await safeDraftTagIds();
+        const draftTagIds = await safeDraftTagIds();
+        if (draftTagIds === null) {
+          outbound.tagOptionsError = OUTBOUND_WEBHOOK_MESSAGES.tagsLoadError;
+        } else {
+          outbound.draftTagIds = draftTagIds;
+        }
       }
-      if (tagOptionsSubmitted) {
+      if (includeTagNamesSubmitted) {
         outbound.draftIncludeTagNames = draftOutboundWebhookCheckbox(rawIncludeTagNames);
+      }
+      if (allowAssistantTagChangesSubmitted) {
         outbound.draftAllowAssistantTagChanges = draftOutboundWebhookCheckbox(rawAllowAssistantTagChanges);
       }
       await sendPrivacidadePanel(res, user, {

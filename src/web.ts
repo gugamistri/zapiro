@@ -1547,6 +1547,7 @@ function renderOutboundWebhookSection(
   const includeTagNames = data.draftIncludeTagNames ?? data.includeTagNames ?? false;
   const allowAssistantTagChanges = data.draftAllowAssistantTagChanges ?? data.allowAssistantTagChanges ?? false;
   const tagOptions = data.tagOptions ?? [];
+  const tagOptionsError = data.tagOptionsError ?? null;
   const autoDisabled = data.disabledReason === "consecutive_failures";
   const statusBadge = !configured
     ? ""
@@ -1723,7 +1724,7 @@ function renderOutboundWebhookSection(
       </fieldset>
       <fieldset class="outbound-webhook-filters outbound-webhook-tag-filter">
         <legend>Filtrar por tags</legend>
-        <input type="hidden" name="tag_filter_submitted" value="1">
+        ${tagOptionsError ? "" : `<input type="hidden" name="tag_filter_submitted" value="1">`}
         <div class="privacy-info-row">
           <p class="small muted">Avisar quando a conversa tiver qualquer uma das tags selecionadas.</p>
           ${renderInfoTooltip({
@@ -1732,7 +1733,9 @@ function renderOutboundWebhookSection(
             content: "Selecione as tags para receber avisos somente dessas conversas e grupos. Sem seleção, valem apenas os outros filtros.",
           })}
         </div>
-        ${tagOptions.length > 0
+        ${tagOptionsError
+          ? `<p class="small outbound-webhook-tag-error" role="alert">${esc(tagOptionsError)}</p>`
+          : tagOptions.length > 0
           ? `<div class="outbound-webhook-tag-options" role="group" aria-label="Filtrar por tags">${tagOptions.map((tag) => {
               const checked = selectedTagIds.has(tag.id);
               const chipClass = tag.colorKey === "custom"

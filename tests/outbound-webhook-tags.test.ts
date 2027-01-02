@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
@@ -5,7 +6,11 @@ import { createTestAuth, testAuthCookie } from "../src/auth.js";
 import { loadConfig } from "../src/config.js";
 import { encryptText, sha256Hex } from "../src/crypto.js";
 import { migrate, type Db } from "../src/db.js";
-import { OutboundWebhookDispatcher, type OutboundWebhookOptions } from "../src/outbound-webhook.js";
+import {
+  OutboundWebhookDispatcher,
+  OUTBOUND_WEBHOOK_MESSAGES,
+  type OutboundWebhookOptions,
+} from "../src/outbound-webhook.js";
 import type { OutboundWebhookHttpRequest } from "../src/outbound-webhook-url.js";
 import { Store } from "../src/store.js";
 import {
@@ -354,10 +359,13 @@ describe("filtro de tags do webhook de saída", () => {
     await seedChat(ctx, GROUP_A, { isGroup: true });
     await ctx.store.assignChatTags(ctx.user.id, { chatJids: [GROUP_A], add: [familia.id] });
 
+    const tagRead = vi.spyOn(ctx.store, "getChatTags");
     await ingest(ctx, "remove-window", GROUP_A);
     await ctx.store.assignChatTags(ctx.user.id, { chatJids: [GROUP_A], remove: [familia.id] });
-    await sleep(150);
+    await waitFor(() => tagRead.mock.calls.length >= 1);
+    await ctx.dispatcher.waitForIdle(ctx.user.id);
     expect(ctx.calls).toHaveLength(0);
+    tagRead.mockRestore();
     const deliveries = await ctx.db.query<{ n: number }>(
       "SELECT COUNT(*) AS n FROM outbound_webhook_deliveries WHERE user_id = $1",
       [ctx.user.id],
@@ -370,8 +378,8 @@ describe("filtro de tags do webhook de saída", () => {
     expect(JSON.parse(ctx.calls[0]!.body)).toMatchObject({ chat_id: GROUP_A });
   });
 
-  it("não envia se o flush de aliases falhar com filtro de tags ou envio de nomes ativo", async () => {
-    const ctx = await setup({ OUTBOUND_WEBHOOK_DEBOUNCE_MS: "40" });
+  it("não envia se o flush de aliases ou a leitura das tags falhar com filtro de tags ou envio de nomes ativo", async () => {
+    const ctx = await setup({ OUTBOUND_WEBHOOK_DEBOUNCE_MS: "20" });
     const familia = await createTag(ctx, "Família", "rose");
     await configureWebhook(ctx, { tagIds: [familia.id], includeTagNames: false });
     await seedChat(ctx, GROUP_A, { isGroup: true });
@@ -379,7 +387,8 @@ describe("filtro de tags do webhook de saída", () => {
 
     await ingest(ctx, "flush-fail-filter", GROUP_A);
     const spy = vi.spyOn(ctx.store, "flushPendingTagAliases").mockRejectedValue(new Error("falha de alias"));
-    await sleep(100);
+    await waitFor(() => spy.mock.calls.length >= 1);
+    await ctx.dispatcher.waitForIdle(ctx.user.id);
     expect(ctx.calls).toHaveLength(0);
     spy.mockRestore();
 
@@ -387,9 +396,24 @@ describe("filtro de tags do webhook de saída", () => {
     await configureWebhook(ctx, { tagIds: [], includeTagNames: true });
     await ingest(ctx, "flush-fail-names", GROUP_A);
     const spyNames = vi.spyOn(ctx.store, "flushPendingTagAliases").mockRejectedValue(new Error("falha de alias"));
-    await sleep(100);
+    await waitFor(() => spyNames.mock.calls.length >= 1);
+    await ctx.dispatcher.waitForIdle(ctx.user.id);
     expect(ctx.calls).toHaveLength(0);
     spyNames.mockRestore();
+
+    // Falha ao ler as tags (flush ok) também bloqueia filtro e nomes.
+    for (const config of [
+      { tagIds: [familia.id], includeTagNames: false, id: "tags-fail-filter" },
+      { tagIds: [], includeTagNames: true, id: "tags-fail-names" },
+    ]) {
+      await configureWebhook(ctx, { tagIds: config.tagIds, includeTagNames: config.includeTagNames });
+      const readSpy = vi.spyOn(ctx.store, "getChatTags").mockRejectedValue(new Error("falha de leitura"));
+      await ingest(ctx, config.id, GROUP_A);
+      await waitFor(() => readSpy.mock.calls.length >= 1);
+      await ctx.dispatcher.waitForIdle(ctx.user.id);
+      expect(ctx.calls).toHaveLength(0);
+      readSpy.mockRestore();
+    }
 
     // Sem filtro nem nomes, a falha do flush não bloqueia o aviso.
     await configureWebhook(ctx, { tagIds: [], includeTagNames: false });
@@ -534,6 +558,121 @@ describe("filtro de tags do webhook de saída", () => {
     expect(disableCtx.calls).toHaveLength(1);
     expect((JSON.parse(disableCtx.calls[0]!.body) as Record<string, unknown>).tags).toEqual(["Família"]);
   });
+
+  it("reenvia a retentativa permitida com o mesmo delivery_id, corpo e assinatura válida", async () => {
+    const ctx = await setup({
+      OUTBOUND_WEBHOOK_DEBOUNCE_MS: "5",
+      OUTBOUND_WEBHOOK_MAX_ATTEMPTS: "4",
+      OUTBOUND_WEBHOOK_RETRY_BASE_MS: "5",
+    });
+    const familia = await createTag(ctx, "Família", "rose");
+    const configured = await configureWebhook(ctx, { tagIds: [familia.id], includeTagNames: true });
+    const secret = configured.secret!;
+    await seedChat(ctx, GROUP_A, { isGroup: true });
+    await ctx.store.assignChatTags(ctx.user.id, { chatJids: [GROUP_A], add: [familia.id] });
+    ctx.setResponder((_req, callNumber) => ({ status: callNumber === 1 ? 500 : 200 }));
+    await ingest(ctx, "retry-ok", GROUP_A);
+    await waitFor(() => ctx.calls.length === 2);
+    await ctx.dispatcher.waitForIdle(ctx.user.id);
+
+    expect(ctx.calls[0]!.body).toBe(ctx.calls[1]!.body);
+    expect(ctx.calls[0]!.headers["X-Zapiro-Delivery"]).toBe(ctx.calls[1]!.headers["X-Zapiro-Delivery"]);
+    const payload = JSON.parse(ctx.calls[0]!.body) as Record<string, unknown>;
+    expect(payload.delivery_id).toBe(ctx.calls[0]!.headers["X-Zapiro-Delivery"]);
+    expect(payload.tags).toEqual(["Família"]);
+    for (const call of ctx.calls) {
+      const timestamp = call.headers["X-Zapiro-Timestamp"]!;
+      const expected = `t=${timestamp},v1=${createHmac("sha256", secret)
+        .update(`${timestamp}.${call.body}`, "utf8")
+        .digest("hex")}`;
+      expect(call.headers["X-Zapiro-Signature"]).toBe(expected);
+    }
+    const deliveries = await ctx.db.query<{ attempt_count: number; ok: boolean }>(
+      "SELECT attempt_count, ok FROM outbound_webhook_deliveries WHERE user_id = $1",
+      [ctx.user.id],
+    );
+    expect(deliveries.rows[0]).toMatchObject({ attempt_count: 2, ok: true });
+  });
+
+  it("descarta a retentativa sem nova tentativa se a tag filtrada sumir ou o flush/leitura falhar no retry", async () => {
+    const makeRetryCtx = async () => {
+      const ctx = await setup({
+        OUTBOUND_WEBHOOK_DEBOUNCE_MS: "5",
+        OUTBOUND_WEBHOOK_MAX_ATTEMPTS: "4",
+        OUTBOUND_WEBHOOK_RETRY_BASE_MS: "20",
+      });
+      const tag = await createTag(ctx, "Filtro", "amber");
+      await configureWebhook(ctx, { tagIds: [tag.id], includeTagNames: false });
+      await seedChat(ctx, GROUP_A, { isGroup: true });
+      await ctx.store.assignChatTags(ctx.user.id, { chatJids: [GROUP_A], add: [tag.id] });
+      ctx.setResponder(() => ({ status: 500 }));
+      return { ctx, tag };
+    };
+
+    // Perde a tag do filtro no backoff, sem include_tag_names.
+    const removed = await makeRetryCtx();
+    const readSpy = vi.spyOn(removed.ctx.store, "getChatTags");
+    await ingest(removed.ctx, "retry-filter-removed", GROUP_A);
+    await waitFor(() => removed.ctx.calls.length === 1);
+    await waitFor(() => readSpy.mock.calls.length >= 2);
+    await removed.ctx.store.assignChatTags(removed.ctx.user.id, { chatJids: [GROUP_A], remove: [removed.tag.id] });
+    await waitFor(() => readSpy.mock.calls.length >= 3);
+    await removed.ctx.dispatcher.waitForIdle(removed.ctx.user.id);
+    expect(removed.ctx.calls).toHaveLength(1);
+    readSpy.mockRestore();
+
+    // Falha do flush durante a reavaliação da retentativa.
+    const flushFail = await makeRetryCtx();
+    await ingest(flushFail.ctx, "retry-flush-fail", GROUP_A);
+    await waitFor(() => flushFail.ctx.calls.length === 1);
+    const flushSpy = vi.spyOn(flushFail.ctx.store, "flushPendingTagAliases").mockRejectedValue(new Error("falha de alias"));
+    await waitFor(() => flushSpy.mock.calls.length >= 1);
+    await flushFail.ctx.dispatcher.waitForIdle(flushFail.ctx.user.id);
+    expect(flushFail.ctx.calls).toHaveLength(1);
+    flushSpy.mockRestore();
+
+    // Falha da leitura de tags durante a reavaliação da retentativa.
+    const readFail = await makeRetryCtx();
+    await ingest(readFail.ctx, "retry-read-fail", GROUP_A);
+    await waitFor(() => readFail.ctx.calls.length === 1);
+    const readFailSpy = vi.spyOn(readFail.ctx.store, "getChatTags").mockRejectedValue(new Error("falha de leitura"));
+    await waitFor(() => readFailSpy.mock.calls.length >= 1);
+    await readFail.ctx.dispatcher.waitForIdle(readFail.ctx.user.id);
+    expect(readFail.ctx.calls).toHaveLength(1);
+    readFailSpy.mockRestore();
+  });
+
+  it("reavalia o filtro após a espera de limite de envio e não envia se a tag sumir", async () => {
+    const ctx = await setup(
+      {
+        OUTBOUND_WEBHOOK_DEBOUNCE_MS: "5",
+        OUTBOUND_WEBHOOK_MAX_ATTEMPTS: "4",
+        OUTBOUND_WEBHOOK_RETRY_BASE_MS: "5",
+        OUTBOUND_WEBHOOK_RATE_PER_MINUTE: "1",
+      },
+      { minuteWindowMs: 80 },
+    );
+    const familia = await createTag(ctx, "Família", "rose");
+    await configureWebhook(ctx, { tagIds: [familia.id], includeTagNames: false });
+    await seedChat(ctx, GROUP_A, { isGroup: true });
+    await seedChat(ctx, GROUP_B, { isGroup: true });
+    await ctx.store.assignChatTags(ctx.user.id, { chatJids: [GROUP_A, GROUP_B], add: [familia.id] });
+
+    await ingest(ctx, "rate-first", GROUP_A);
+    await waitFor(() => ctx.calls.length === 1);
+
+    await ingest(ctx, "rate-second", GROUP_B);
+    await waitFor(async () => {
+      const rows = await ctx.db.query<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM outbound_webhook_deliveries WHERE user_id = $1 AND error_summary = $2",
+        [ctx.user.id, OUTBOUND_WEBHOOK_MESSAGES.rateLimited],
+      );
+      return Number(rows.rows[0]!.n) >= 1;
+    });
+    await ctx.store.assignChatTags(ctx.user.id, { chatJids: [GROUP_B], remove: [familia.id] });
+    await ctx.dispatcher.waitForIdle(ctx.user.id);
+    expect(ctx.calls).toHaveLength(1);
+  });
 });
 
 describe("painel, rotas e proteções do filtro de tags do webhook", () => {
@@ -601,11 +740,26 @@ describe("painel, rotas e proteções do filtro de tags do webhook", () => {
       allowAssistantTagChanges: true,
     });
 
-    // Desmarcar todas limpa filtro e opções.
+    // Salvar só o filtro sem o marcador de opções preserva as opções salvas.
+    const filterCleared = await postForm(ctx, "/settings/outbound-webhook", {
+      url: "https://hooks2.example.test/outbound",
+      chat_scope: "allowed",
+      tag_filter_submitted: "1",
+    });
+    expect(filterCleared.status).toBe(302);
+    const afterFilterClear = await ctx.dispatcher.getPanelData(ctx.user.id);
+    expect(afterFilterClear).toMatchObject({
+      tagIds: [],
+      includeTagNames: true,
+      allowAssistantTagChanges: true,
+    });
+
+    // Com o marcador de opções, checkboxes ausentes desmarcam as duas.
     const cleared = await postForm(ctx, "/settings/outbound-webhook", {
       url: "https://hooks2.example.test/outbound",
       chat_scope: "allowed",
       tag_filter_submitted: "1",
+      tag_options_submitted: "1",
     });
     expect(cleared.status).toBe(302);
     const afterClear = await ctx.dispatcher.getPanelData(ctx.user.id);
@@ -697,6 +851,16 @@ describe("painel, rotas e proteções do filtro de tags do webhook", () => {
     expect(managedDelete.isError).toBe(true);
     expect(managedDelete.content[0]?.text).toBe(TAG_ERROR_WEBHOOK_FILTER_DELETE);
 
+    await configureWebhook(ctx, { tagIds: [familia.id], allowAssistantTagChanges: true });
+    const managedDeleteAllowed = await callTool(ctx, token, "manage_tags", {
+      action: "delete",
+      tag_id: familia.id,
+      confirm: true,
+    });
+    expect(managedDeleteAllowed.isError).toBe(true);
+    expect(managedDeleteAllowed.content[0]?.text).toBe(TAG_ERROR_WEBHOOK_FILTER_DELETE);
+    expect(await ctx.store.listTags(ctx.user.id)).toHaveLength(1);
+
     expect(await ctx.dispatcher.deleteWebhook(ctx.user.id)).toBe(true);
     const filterRows = await ctx.db.query<{ n: number }>(
       "SELECT COUNT(*) AS n FROM outbound_webhook_tags WHERE user_id = $1",
@@ -775,6 +939,257 @@ describe("painel, rotas e proteções do filtro de tags do webhook", () => {
     expect(Number(rows.rows[0]!.aliases)).toBe(0);
     expect(Number(rows.rows[0]!.webhooks)).toBe(0);
     expect(Number(rows.rows[0]!.webhook_tags)).toBe(0);
+  });
+
+  it("trata cada opção de tag independentemente, preserva rascunhos por opção e rejeita valores inválidos", async () => {
+    const ctx = await setup();
+    const familia = await createTag(ctx, "Família", "rose");
+    const created = await postForm(ctx, "/settings/outbound-webhook", {
+      url: URL_HOOK,
+      chat_scope: "allowed",
+      tag_filter_submitted: "1",
+      tag_options_submitted: "1",
+      tag_ids: [familia.id],
+      include_tag_names: "1",
+      allow_assistant_tag_changes: "1",
+    });
+    expect(created.status).toBe(200);
+    await created.text();
+
+    // Sem marcador de opções, cada opção presente altera só ela; ausente preserva.
+    const onlyAllowChanged = await postForm(ctx, "/settings/outbound-webhook", {
+      url: URL_HOOK,
+      chat_scope: "allowed",
+      allow_assistant_tag_changes: "0",
+    });
+    expect(onlyAllowChanged.status).toBe(302);
+    expect(await ctx.dispatcher.getPanelData(ctx.user.id)).toMatchObject({
+      url: URL_HOOK,
+      tagIds: [familia.id],
+      includeTagNames: true,
+      allowAssistantTagChanges: false,
+    });
+
+    const onlyIncludeChanged = await postForm(ctx, "/settings/outbound-webhook", {
+      url: URL_HOOK,
+      chat_scope: "allowed",
+      include_tag_names: "1",
+    });
+    expect(onlyIncludeChanged.status).toBe(302);
+    expect(await ctx.dispatcher.getPanelData(ctx.user.id)).toMatchObject({
+      tagIds: [familia.id],
+      includeTagNames: true,
+      allowAssistantTagChanges: false,
+    });
+
+    // Rascunho de erro sem marcador mantém a opção ausente salva.
+    await postForm(ctx, "/settings/outbound-webhook", {
+      url: URL_HOOK,
+      chat_scope: "allowed",
+      tag_options_submitted: "1",
+      include_tag_names: "1",
+      allow_assistant_tag_changes: "1",
+    });
+    const draftWithoutMarker = await postForm(ctx, "/settings/outbound-webhook", {
+      url: URL_HOOK,
+      chat_scope: "allowed",
+      tag_filter_submitted: "1",
+      tag_ids: ["tag-inexistente"],
+      include_tag_names: "1",
+    });
+    expect(draftWithoutMarker.status).toBe(400);
+    const draftWithoutMarkerHtml = await draftWithoutMarker.text();
+    expect(draftWithoutMarkerHtml).toContain(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    expect(draftWithoutMarkerHtml).toContain('name="include_tag_names" value="1" checked');
+    expect(draftWithoutMarkerHtml).toContain('name="allow_assistant_tag_changes" value="1" checked');
+
+    // Rascunho de erro com marcador desmarca no rascunho a opção omitida.
+    const draftWithMarker = await postForm(ctx, "/settings/outbound-webhook", {
+      url: URL_HOOK,
+      chat_scope: "allowed",
+      tag_filter_submitted: "1",
+      tag_ids: ["tag-inexistente"],
+      tag_options_submitted: "1",
+      include_tag_names: "1",
+    });
+    expect(draftWithMarker.status).toBe(400);
+    const draftWithMarkerHtml = await draftWithMarker.text();
+    expect(draftWithMarkerHtml).toContain(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    expect(draftWithMarkerHtml).toContain('name="include_tag_names" value="1" checked');
+    expect(draftWithMarkerHtml).not.toMatch(/name="allow_assistant_tag_changes"[^>]*checked/);
+
+    const beforeInvalid = await ctx.dispatcher.getPanelData(ctx.user.id);
+    const invalidFields: Array<Record<string, string | string[]>> = [
+      {
+        url: "https://hooks-invalid.example.test/outbound",
+        chat_scope: "reply",
+        tag_filter_submitted: "1",
+        tag_ids: [familia.id],
+        tag_options_submitted: "1",
+        include_tag_names: "banana",
+      },
+      {
+        url: "https://hooks-invalid.example.test/outbound",
+        chat_scope: "reply",
+        tag_options_submitted: "1",
+        allow_assistant_tag_changes: ["1", "1"],
+      },
+    ];
+    for (const fields of invalidFields) {
+      const res = await postForm(ctx, "/settings/outbound-webhook", fields);
+      expect(res.status).toBe(400);
+      expect(await res.text()).toContain(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    }
+    await expect(
+      ctx.dispatcher.saveWebhook(ctx.user.id, {
+        url: URL_HOOK,
+        chatScope: "allowed",
+        mentionsOnly: false,
+        includeTagNames: "false" as unknown as boolean,
+      }),
+    ).rejects.toThrow(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    await expect(
+      ctx.dispatcher.saveWebhook(ctx.user.id, {
+        url: URL_HOOK,
+        chatScope: "allowed",
+        mentionsOnly: false,
+        allowAssistantTagChanges: 1 as unknown as boolean,
+      }),
+    ).rejects.toThrow(TAG_ERROR_WEBHOOK_FILTER_INVALID);
+    const afterInvalid = await ctx.dispatcher.getPanelData(ctx.user.id);
+    expect(afterInvalid).toMatchObject({
+      url: beforeInvalid.url,
+      chatScope: beforeInvalid.chatScope,
+      tagIds: beforeInvalid.tagIds,
+      includeTagNames: beforeInvalid.includeTagNames,
+      allowAssistantTagChanges: beforeInvalid.allowAssistantTagChanges,
+    });
+  });
+
+  it("mostra erro ao carregar tags, preserva o filtro salvo e mantém o erro de validação seguro", async () => {
+    const ctx = await setup();
+    const familia = await createTag(ctx, "Família", "rose");
+    await configureWebhook(ctx, { tagIds: [familia.id], includeTagNames: true });
+
+    const listSpy = vi.spyOn(ctx.store, "listTags").mockRejectedValue(new Error("falha de leitura"));
+    const res = await getPanel(ctx);
+    expect(res).toContain(OUTBOUND_WEBHOOK_MESSAGES.tagsLoadError);
+    expect(res).not.toContain("Você ainda não tem tags.");
+    expect(res).not.toContain('name="tag_filter_submitted"');
+    expect(res).not.toContain('name="tag_ids"');
+    listSpy.mockRestore();
+
+    // Formulário sem o marcador preserva o filtro salvo ao salvar só a URL.
+    const saved = await postForm(ctx, "/settings/outbound-webhook", {
+      url: "https://hooks2.example.test/outbound",
+      chat_scope: "allowed",
+      tag_options_submitted: "1",
+      include_tag_names: "1",
+    });
+    expect(saved.status).toBe(302);
+    expect(await ctx.dispatcher.getPanelData(ctx.user.id)).toMatchObject({
+      url: "https://hooks2.example.test/outbound",
+      tagIds: [familia.id],
+      includeTagNames: true,
+    });
+
+    // Erro de validação com listTags falhando continua sem marcador e preserva a seleção.
+    const failSpy = vi.spyOn(ctx.store, "listTags").mockRejectedValue(new Error("falha de leitura"));
+    const invalid = await postForm(ctx, "/settings/outbound-webhook", {
+      url: "http://hooks.example.test/outbound",
+      chat_scope: "allowed",
+      tag_filter_submitted: "1",
+      tag_ids: [familia.id],
+      tag_options_submitted: "1",
+      include_tag_names: "1",
+    });
+    expect(invalid.status).toBe(400);
+    const invalidHtml = await invalid.text();
+    expect(invalidHtml).toContain(OUTBOUND_WEBHOOK_MESSAGES.tagsLoadError);
+    expect(invalidHtml).toContain("A URL do webhook deve começar com https://.");
+    expect(invalidHtml).not.toContain('name="tag_filter_submitted"');
+    failSpy.mockRestore();
+    expect(await ctx.dispatcher.getPanelData(ctx.user.id)).toMatchObject({
+      tagIds: [familia.id],
+      includeTagNames: true,
+    });
+  });
+
+  it("faz leitura única do webhook, trava users na transação e desfaz o salvamento em falha no meio da escrita", async () => {
+    const ctx = await setup();
+    const familia = await createTag(ctx, "Família", "rose");
+    const trabalho = await createTag(ctx, "Trabalho", "blue");
+    await configureWebhook(ctx, { url: URL_HOOK, chatKind: "groups", tagIds: [familia.id] });
+
+    const querySpy = vi.spyOn(ctx.db, "query");
+    await ctx.dispatcher.getPanelData(ctx.user.id);
+    const webhookQueries = querySpy.mock.calls
+      .map(([sql]) => String(sql))
+      .filter((sql) => sql.includes("FROM outbound_webhooks"));
+    expect(webhookQueries).toHaveLength(1);
+    expect(webhookQueries[0]).toContain("outbound_webhook_tags");
+    querySpy.mockRestore();
+
+    const txQueries: string[] = [];
+    let failOnDelete = false;
+    const originalTransaction = ctx.db.transaction.bind(ctx.db);
+    ctx.db.transaction = async <T,>(fn: (tx: { query: Db["query"]; exec: Db["exec"] }) => Promise<T>): Promise<T> =>
+      originalTransaction(async (tx) =>
+        fn({
+          query: async <R = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+            txQueries.push(sql);
+            if (failOnDelete && sql.startsWith("DELETE FROM outbound_webhook_tags")) {
+              throw new Error("falha simulada");
+            }
+            return tx.query<R>(sql, params);
+          },
+          exec: (sql: string) => tx.exec(sql),
+        }),
+      );
+
+    await ctx.dispatcher.saveWebhook(ctx.user.id, {
+      url: "https://hooks3.example.test/outbound",
+      chatScope: "reply",
+      mentionsOnly: true,
+      chatKind: "contacts",
+      tagIds: [trabalho.id],
+      includeTagNames: false,
+      allowAssistantTagChanges: true,
+    });
+    expect(txQueries[0]).toContain("SELECT 1 FROM users WHERE id = $1 FOR UPDATE");
+    expect(txQueries.some((sql) => sql.includes("UPDATE outbound_webhooks"))).toBe(true);
+    expect(txQueries.some((sql) => sql.startsWith("DELETE FROM outbound_webhook_tags"))).toBe(true);
+    expect(txQueries.some((sql) => sql.startsWith("INSERT INTO outbound_webhook_tags"))).toBe(true);
+
+    const before = await ctx.dispatcher.getPanelData(ctx.user.id);
+    expect(before).toMatchObject({
+      url: "https://hooks3.example.test/outbound",
+      chatKind: "contacts",
+      tagIds: [trabalho.id],
+      includeTagNames: false,
+      allowAssistantTagChanges: true,
+    });
+
+    failOnDelete = true;
+    await expect(
+      ctx.dispatcher.saveWebhook(ctx.user.id, {
+        url: "https://hooks4.example.test/outbound",
+        chatScope: "allowed",
+        mentionsOnly: false,
+        chatKind: "groups",
+        tagIds: [familia.id],
+        includeTagNames: true,
+        allowAssistantTagChanges: false,
+      }),
+    ).rejects.toThrow("falha simulada");
+    const after = await ctx.dispatcher.getPanelData(ctx.user.id);
+    expect(after).toMatchObject({
+      url: before.url,
+      chatKind: before.chatKind,
+      tagIds: before.tagIds,
+      includeTagNames: before.includeTagNames,
+      allowAssistantTagChanges: before.allowAssistantTagChanges,
+    });
   });
 
   it("mostra orientação quando a conta ainda não tem tags e preserva opções desmarcadas por padrão", async () => {

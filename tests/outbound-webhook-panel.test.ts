@@ -933,6 +933,13 @@ describe("painel do webhook de saída", () => {
     const copyButtonBlock = /\.btn\.outbound-webhook-copy-btn\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
     expect(copyButtonBlock).toContain("min-width: 40px");
     expect(copyButtonBlock).toContain("min-height: 40px");
+    const tagOptionsBlock = /\.outbound-webhook-tag-options\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(tagOptionsBlock).toContain("flex-wrap: wrap");
+    const tagOptionBlock = /\.outbound-webhook-tag-option\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(tagOptionBlock).toContain("max-width: 100%");
+    expect(tagOptionBlock).toContain("min-height: 44px");
+    const tagOptionTextBlock = /\.outbound-webhook-tag-options-group \.outbound-webhook-filter > span\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(tagOptionTextBlock).toContain("overflow-wrap: anywhere");
     expect(css).toMatch(/@media \(max-width: 640px\) \{[\s\S]*#outbound-webhook[\s\S]*scroll-margin-top:\s*7rem/);
   });
 
