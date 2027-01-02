@@ -325,6 +325,29 @@ describe("feedback pelo painel", () => {
     expect(feedbackSection).toMatch(/role="status"[^>]*>[\s\S]*?Feedback enviado\. Obrigado/);
   });
 
+  it("aviso de sessão renovada do feedback fica no topo da aba Privacidade e não duplica no formulário", async () => {
+    await seedConnected("privacidade-renovada@example.com");
+    const cookie = await testAuthCookie("privacidade-renovada@example.com");
+    const page = await fetch(ctx.base + "/?tab=privacidade&notice=feedback_session_renewed", { headers: { cookie } });
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    const message = "A ação não foi realizada porque a sessão precisou ser renovada. Tente novamente.";
+    expect(html).toContain('<a href="/?tab=privacidade" class="is-active" aria-current="page">');
+    expect(html).toContain('id="privacy-feedback"');
+    expect(html).not.toMatch(/\bRAM\b/);
+
+    const modalStart = html.indexOf('id="settings-modal"');
+    const bannerIndex = html.indexOf(message);
+    expect(bannerIndex).toBeGreaterThan(-1);
+    expect(bannerIndex).toBeLessThan(modalStart);
+    expect(html).toMatch(/class="callout callout-warn notice-banner" role="status"[^>]*>[\s\S]*?A ação não foi realizada porque a sessão precisou ser renovada\. Tente novamente\./);
+
+    const feedbackStart = html.indexOf('id="privacy-feedback"');
+    const feedbackSection = html.slice(feedbackStart, html.indexOf("</section>", feedbackStart));
+    expect(feedbackSection).not.toContain(message);
+    expect(html.match(new RegExp(message.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) ?? []).toHaveLength(1);
+  });
+
   it("feedback enviado de outra aba preserva a aba informada no campo oculto", async () => {
     await seedConnected("grupos-feedback@example.com");
     const res = await panelPost(
@@ -355,7 +378,18 @@ describe("feedback pelo painel", () => {
   it("sem login não grava", async () => {
     const res = await panelPost(null, { text: "anônimo", from: "panel" }, new URL(ctx.base).origin);
     expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toContain("/login");
+    expect(res.headers.get("location")).toBe("/login?next=%2F");
+    expect(await rows()).toHaveLength(0);
+
+    const privacy = await panelPost(
+      null,
+      { text: "anônimo", from: "panel", tab: "privacidade" },
+      new URL(ctx.base).origin,
+    );
+    expect(privacy.status).toBe(302);
+    expect(privacy.headers.get("location")).toBe(
+      `/login?next=${encodeURIComponent("/?tab=privacidade&notice=feedback_session_renewed#privacy-feedback")}`,
+    );
     expect(await rows()).toHaveLength(0);
   });
 

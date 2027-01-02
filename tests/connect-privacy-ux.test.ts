@@ -432,6 +432,104 @@ describe("Conexão simplificada e privacidade compacta", () => {
     expect(cacheHtml).not.toContain("notice-banner");
   });
 
+  it("POST anônimo das ações da Privacidade volta à seção certa sem alterar dados", async () => {
+    const user = await seedConnected("renovacao@example.com", "5511988887777");
+    const jid = "5511922222222@s.whatsapp.net";
+    await store.upsertChat(user.id, { jid, name: "Bob", isGroup: false });
+    await store.ingestWebhookEvent(user.id, {
+      Info: {
+        ID: "renovacao-live",
+        Chat: jid,
+        Sender: jid,
+        PushName: "Bob",
+        Timestamp: new Date().toISOString(),
+        IsGroup: false,
+      },
+      Message: { conversation: "mensagem em cache" },
+    });
+    await store.setPermissionMode(user.id, "allowlist");
+    await store.setRetention(user.id, 72);
+    const summaryBefore = await store.getPrivacySummary(user.id, { includeMessageCache: true });
+    expect(summaryBefore.cachedMessages).toBeGreaterThan(0);
+
+    const renewalText = "A ação não foi realizada porque a sessão precisou ser renovada. Tente novamente.";
+    const cases: Array<{
+      path: string;
+      fields: Record<string, string>;
+      notice: string;
+      section: string;
+      next: string;
+    }> = [
+      {
+        path: "/settings/mode",
+        fields: { mode: "except_blocked" },
+        notice: "mode_session_renewed",
+        section: "privacy-mode",
+        next: "/?tab=privacidade&notice=mode_session_renewed#privacy-mode",
+      },
+      {
+        path: "/settings/retention",
+        fields: { hours: "1" },
+        notice: "retention_session_renewed",
+        section: "privacy-retention",
+        next: "/?tab=privacidade&notice=retention_session_renewed#privacy-retention",
+      },
+      {
+        path: "/settings/sync-history",
+        fields: {},
+        notice: "sync_history_session_renewed",
+        section: "sync-history",
+        next: "/?tab=privacidade&notice=sync_history_session_renewed#sync-history",
+      },
+      {
+        path: "/settings/cache/clear",
+        fields: {},
+        notice: "cache_session_renewed",
+        section: "privacy-control",
+        next: "/?tab=privacidade&notice=cache_session_renewed#privacy-control",
+      },
+      {
+        path: "/wipe",
+        fields: {},
+        notice: "wipe_session_renewed",
+        section: "privacy-control",
+        next: "/?tab=privacidade&notice=wipe_session_renewed#privacy-control",
+      },
+    ];
+
+    for (const item of cases) {
+      const res = await fetch(`${base}${item.path}`, {
+        method: "POST",
+        headers: { origin: new URL(base).origin, "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(item.fields),
+        redirect: "manual",
+      });
+      expect(res.status, item.path).toBe(302);
+      expect(res.headers.get("location"), item.path).toBe(`/login?next=${encodeURIComponent(item.next)}`);
+    }
+
+    expect((await store.getUser(user.id))?.permission_mode).toBe("allowlist");
+    expect((await store.getUser(user.id))?.retention_hours).toBe(72);
+    expect((await store.getAccount(user.id))?.status).toBe("connected");
+    expect((await store.getPrivacySummary(user.id, { includeMessageCache: true })).cachedMessages).toBeGreaterThan(0);
+
+    const cookie = login("renovacao@example.com");
+    for (const item of cases) {
+      const res = await fetch(`${base}/?tab=privacidade&notice=${item.notice}`, { headers: { cookie } });
+      expect(res.status, item.notice).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('<a href="/?tab=privacidade" class="is-active" aria-current="page">');
+      expect(html).not.toContain("notice-banner");
+      expect(html).not.toMatch(/\bRAM\b/);
+      const sectionStart = html.indexOf(`id="${item.section}"`);
+      const sectionEnd = html.indexOf("</section>", sectionStart);
+      const section = html.slice(sectionStart, sectionEnd);
+      expect(sectionStart, item.notice).toBeGreaterThan(-1);
+      expect(section).toContain(renewalText);
+      expect(section).toMatch(new RegExp(`role="alert"[^>]*>[\\s\\S]*?${renewalText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    }
+  });
+
   it("troca erros internos do pareamento por mensagem genérica", async () => {
     await seedPairing("erro-upstream@example.com");
     const cookie = login("erro-upstream@example.com");

@@ -616,7 +616,9 @@ describe("webhook, rate limit e CSRF", () => {
       redirect: "manual",
     });
     expect(sameOriginUnauth.status).toBe(302);
-    expect(sameOriginUnauth.headers.get("location") ?? "").toContain("/login");
+    expect(sameOriginUnauth.headers.get("location")).toBe(
+      `/login?next=${encodeURIComponent("/?tab=privacidade&notice=wipe_session_renewed#privacy-control")}`,
+    );
   });
 
   it("não usa X-Forwarded-Host para passar pelo allowlist de Host", async () => {
@@ -719,7 +721,14 @@ describe("MCP scopes, headers e limites", () => {
 describe("revisão: variações de rota e redirecionamento pós-login", () => {
   it("aplica CSRF em rotas com barra final ou maiúsculas", async () => {
     const cookie = testAuthCookie("variantes@example.com");
-    for (const path of ["/wipe/", "/WIPE", "/Logout/", "/OAUTH/AUTHORIZE/"]) {
+    for (const path of [
+      "/wipe/",
+      "/WIPE",
+      "/Logout/",
+      "/OAUTH/AUTHORIZE/",
+      "/settings/outbound-webhook/test/",
+      "/SETTINGS/OUTBOUND-WEBHOOK/TEST",
+    ]) {
       const res = await fetch(ctx.base + path, {
         method: "POST",
         headers: { cookie, origin: "https://evil.example" },
@@ -752,5 +761,37 @@ describe("revisão: variações de rota e redirecionamento pós-login", () => {
     expect(safeNext("/oauth/authorize?redirect_uri=https%3A%2F%2Fexample.com")).toBe(
       "/oauth/authorize?redirect_uri=https%3A%2F%2Fexample.com",
     );
+  });
+
+  it("aceita os next gerados pelo servidor com query e hash e não ecoa next hostil no login", async () => {
+    const generated = [
+      "/?tab=privacidade&notice=outbound_session_renewed#outbound-webhook",
+      "/?tab=privacidade&notice=sync_history_session_renewed#sync-history",
+      "/?tab=privacidade&notice=cache_session_renewed#privacy-control",
+      "/?tab=privacidade&notice=wipe_session_renewed#privacy-control",
+      "/?tab=privacidade&notice=mode_session_renewed#privacy-mode",
+      "/?tab=privacidade&notice=retention_session_renewed#privacy-retention",
+      "/?tab=privacidade&notice=feedback_session_renewed#privacy-feedback",
+    ];
+    for (const value of generated) {
+      expect(safeNext(value)).toBe(value);
+    }
+
+    const hostile: Array<[string, string]> = [
+      ["https://evil.example/x", "evil.example"],
+      ["//evil.example/x", "evil.example"],
+      ["/\\evil.example", "evil.example"],
+      ["/\t/control.example", "control.example"],
+      ["/\n/control.example", "control.example"],
+      ["/\r/control.example", "control.example"],
+      ["/\u0000/control.example", "control.example"],
+    ];
+    for (const [value, marker] of hostile) {
+      expect(safeNext(value)).toBe("/");
+      const res = await fetch(`${ctx.base}/login?next=${encodeURIComponent(value)}`);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html, value).not.toContain(marker);
+    }
   });
 });
