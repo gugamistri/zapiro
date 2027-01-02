@@ -515,15 +515,16 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
     userId: string;
     deliveryId: string;
     event: OutboundWebhookEvent;
+    epoch: number;
     attempts: number;
     lastHttpStatus: number | null;
     lastErrorSummary: string | null;
     countFailure: boolean;
   }): Promise<DeliveryOutcome> {
     // Sem nenhuma tentativa HTTP, o lote fora do filtro novo é descartado em silêncio.
-    if (input.attempts > 0) {
+    if (input.attempts > 0 && !this.isCancelled(input.userId, input.epoch)) {
       const current = await this.loadWebhook(input.userId);
-      if (current) {
+      if (current && current.enabled) {
         await this.recordOutcome({
           userId: input.userId,
           deliveryId: input.deliveryId,
@@ -564,6 +565,7 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       userId,
       deliveryId,
       event,
+      epoch,
       attempts,
       lastHttpStatus,
       lastErrorSummary,
@@ -584,10 +586,10 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
       }
       let row = await this.loadWebhook(userId);
       if (!row || !row.enabled) {
-        return abort();
+        return { ok: false, httpStatus: lastHttpStatus, errorSummary: lastErrorSummary, attempts };
       }
       if (!(await this.store.getUser(userId))) {
-        return abort();
+        return { ok: false, httpStatus: lastHttpStatus, errorSummary: lastErrorSummary, attempts };
       }
       if (await messageOutOfFilter(row)) {
         return abort();
@@ -606,10 +608,10 @@ export class OutboundWebhookDispatcher implements OutboundWebhookSink {
         }
         row = await this.loadWebhook(userId);
         if (!row || !row.enabled) {
-          return abort();
+          return { ok: false, httpStatus: lastHttpStatus, errorSummary: lastErrorSummary, attempts };
         }
         if (!(await this.store.getUser(userId))) {
-          return abort();
+          return { ok: false, httpStatus: lastHttpStatus, errorSummary: lastErrorSummary, attempts };
         }
         if (await messageOutOfFilter(row)) {
           return abort();

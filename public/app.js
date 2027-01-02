@@ -1364,7 +1364,9 @@
     if (!trigger) return;
     const root = rootFromNode(trigger);
     if (!root) return;
-    clearLongPressTimer(stateFor(root));
+    const state = stateFor(root);
+    clearLongPressTimer(state);
+    if (event.type === "pointercancel") state.suppressClick = false;
   };
 
   document.addEventListener("pointerdown", (event) => {
@@ -1395,11 +1397,22 @@
     const root = rootFromNode(trigger);
     if (!root) return;
     const state = stateFor(root);
+    if (event.detail === 0) {
+      state.suppressClick = false;
+      return;
+    }
     if (!state.suppressClick) return;
     state.suppressClick = false;
     event.preventDefault();
     event.stopPropagation();
   }, true);
+
+  // Evita o menu de contexto nativo no toque longo apenas nos botões de ação do webhook.
+  document.addEventListener("contextmenu", (event) => {
+    const target = event.target;
+    if (!isElement(target) || !target.closest(".outbound-webhook-icon-btn")) return;
+    event.preventDefault();
+  });
 
   const handlePointerOver = (event) => {
     if (event.pointerType === "touch") return;

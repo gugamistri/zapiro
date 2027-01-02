@@ -472,6 +472,53 @@ describe("entrega do webhook de saída", () => {
     expect(panel).toMatchObject({ consecutiveFailures: 1, lastHttpStatus: 500, lastError: "O receptor respondeu HTTP 500." });
   });
 
+  it("desativar o webhook entre uma tentativa 500 e o retry não registra falha nem altera o histórico", async () => {
+    const ctx = await setup({
+      OUTBOUND_WEBHOOK_DEBOUNCE_MS: "5",
+      OUTBOUND_WEBHOOK_MAX_ATTEMPTS: "4",
+      OUTBOUND_WEBHOOK_RETRY_BASE_MS: "80",
+    });
+    await configureWebhook(ctx);
+    await ctx.store.upsertChat(ctx.user.id, { jid: GROUP, name: "Grupo", isGroup: true });
+    ctx.setResponder(() => ({ status: 500 }));
+    await ctx.store.ingestWebhookEvent(ctx.user.id, liveEvent("disable-retry", GROUP, { sender: BOB }));
+    await waitFor(() => ctx.calls.length === 1);
+
+    const before = await ctx.dispatcher.getPanelData(ctx.user.id);
+    expect(before).toMatchObject({
+      enabled: true,
+      consecutiveFailures: 0,
+      lastDeliveryAt: null,
+      lastDeliveryOk: null,
+      lastHttpStatus: null,
+      lastError: null,
+    });
+    const deliveriesBefore = await ctx.db.query<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM outbound_webhook_deliveries WHERE user_id = $1",
+      [ctx.user.id],
+    );
+    expect(Number(deliveriesBefore.rows[0]!.n)).toBe(0);
+
+    expect(await ctx.dispatcher.setEnabled(ctx.user.id, false)).toBe(true);
+    await sleep(160);
+
+    expect(ctx.calls).toHaveLength(1);
+    const after = await ctx.dispatcher.getPanelData(ctx.user.id);
+    expect(after).toMatchObject({
+      enabled: false,
+      consecutiveFailures: before.consecutiveFailures,
+      lastDeliveryAt: before.lastDeliveryAt,
+      lastDeliveryOk: before.lastDeliveryOk,
+      lastHttpStatus: before.lastHttpStatus,
+      lastError: before.lastError,
+    });
+    const deliveriesAfter = await ctx.db.query<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM outbound_webhook_deliveries WHERE user_id = $1",
+      [ctx.user.id],
+    );
+    expect(Number(deliveriesAfter.rows[0]!.n)).toBe(0);
+  });
+
   it("não dispara para HistorySync, fromMe, broadcast/status, duplicada, edição, revogação ou voto", async () => {
     const ctx = await setup({ OUTBOUND_WEBHOOK_DEBOUNCE_MS: "15" });
     await configureWebhook(ctx);
