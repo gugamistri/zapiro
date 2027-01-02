@@ -98,6 +98,9 @@ describe("consentimento OAuth", () => {
     expect(html).toContain('name="decision" value="deny"');
     expect(html).toContain("Confirmar acesso");
     expect(html).toContain("Recusar");
+    expect(html).toContain("O assistente também pode organizar tags das conversas e grupos");
+    expect(html).toContain("tags nunca mudam permissões de acesso");
+    expect(html).not.toMatch(/\bRAM\b/);
 
     // Texto verboso, cards e jargão removidos.
     for (const removed of [

@@ -19,7 +19,7 @@ import type { AppConfig } from "./config.js";
 import { allPublicBaseUrls, mcpResourceUrl, publicBaseUrlForHost } from "./config.js";
 import { safeEqual, sha256Hex } from "./crypto.js";
 import { unwrapWebhook } from "./events.js";
-import { RateLimiter, WEBHOOK_IP_RULE, type RateLimitBucket, type RateLimitOptions, type RateLimitRule } from "./rate-limit.js";
+import { RateLimiter, TagWriteRateLimiter, WEBHOOK_IP_RULE, type RateLimitBucket, type RateLimitOptions, type RateLimitRule } from "./rate-limit.js";
 import { createWhatsAppMcpServer } from "./mcp.js";
 import {
   authorizationServerMetadata,
@@ -536,6 +536,8 @@ export function createApp(deps: AppDeps): Express {
   const webhookFailureLimiter = new RateLimiter({ disabled: deps.rateLimit?.disabled }, 1_024);
   // Limite separado das escritas de tags do painel: 60 por minuto por usuário.
   const tagsPanelLimiter = new RateLimiter(deps.rateLimit, 1_024);
+  // Escritas de tags via MCP (30/min e 200/h, mais 10 exclusões/h), separadas do painel.
+  const tagsMcpLimiter = new TagWriteRateLimiter(deps.rateLimit);
   const routeRateLimit = (
     req: Request,
   ): { bucket: RateLimitBucket; identity: string; fallback?: RateLimitRule } | null => {
@@ -767,6 +769,7 @@ export function createApp(deps: AppDeps): Express {
       clientId,
       scopes,
       era: ctx.era,
+      tagWriteLimiter: tagsMcpLimiter,
     });
   }, { maxRequestBodySize: 8 * 1024 * 1024 });
   const nodeMcp = toNodeHandler(mcpHandler, { maxRequestBodySize: 8 * 1024 * 1024 });

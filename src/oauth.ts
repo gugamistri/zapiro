@@ -141,7 +141,7 @@ export function authorizePage(params: {
           <button name="decision" value="deny" type="submit" class="btn btn-secondary">Recusar</button>
         </form>
 
-        <p class="oauth-note">As permissões por contato continuam valendo e você pode revogar o acesso quando quiser. <a href="/privacidade">Privacidade</a></p>
+        <p class="oauth-note">As permissões por contato continuam valendo e você pode revogar o acesso quando quiser. O assistente também pode organizar tags das conversas e grupos, se essa opção estiver ativa no painel; tags nunca mudam permissões de acesso. <a href="/privacidade">Privacidade</a></p>
       </article>
     </main>
     ${publicFooter()}`;
