@@ -1456,7 +1456,7 @@ function renderAgentsTab(input: {
       ${ICONS.lock}
       <div>
         <strong>O assistente não consegue mudar suas permissões</strong>
-        O Zapiro oferece ao assistente exatamente 9 ações: listar conversas, ler, buscar, sincronizar histórico, ver ou transcrever mídia, enviar mensagens, enviar imagens ou PDF, preparar link para enviar arquivo e enviar feedback. Permissões só podem ser alteradas aqui neste painel autenticado.
+        O Zapiro oferece ao assistente exatamente 10 ações: listar tags, listar conversas, ler, buscar, sincronizar histórico, ver ou transcrever mídia, enviar mensagens, enviar imagens ou PDF, preparar link para enviar arquivo e enviar feedback. Permissões só podem ser alteradas aqui neste painel autenticado.
       </div>
     </div>
   </div>`;

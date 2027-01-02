@@ -1236,7 +1236,7 @@ describe("privacidade e landing para transcrição local", () => {
     expect(security).toContain("Mídia e áudios");
     expect(security).toContain("tool <code>get_media</code>");
     expect(security).toContain("Whisper local deste servidor");
-    expect(security).toContain("São 9 tools");
+    expect(security).toContain("São 10 tools");
     expect(security).toContain("<code>send_feedback</code>");
     expect(security).not.toMatch(/\bRAM\b/);
 

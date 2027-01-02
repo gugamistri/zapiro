@@ -50,6 +50,7 @@ import {
   TAG_ERROR_ASSISTANT_DISABLED,
   TAG_ERROR_CHAT_INVALID,
   TAG_ERROR_CHAT_LIMIT,
+  TAG_ERROR_CHAT_TAGS_MISMATCH,
   TAG_ERROR_DISCONNECTED,
   TAG_ERROR_DUPLICATE,
   TAG_ERROR_INTERNAL,
@@ -68,6 +69,7 @@ import {
   TAG_CLIENT_NAME_MAX,
   normalizeTagName,
   validateTagColor,
+  validateTagFilter,
   validateTagIdentifier,
   validateTagName,
   type TagsMatchMode,
@@ -384,6 +386,57 @@ export interface DeleteTagResult {
   tag: TagRecord;
   deleted: true;
   affectedChats: number;
+}
+
+/** Tag exposta ao MCP (somente metadados da conta e contagem de conversas legíveis). */
+export interface McpReadableTag {
+  tag_id: string;
+  name: string;
+  color: string;
+  chat_count: number;
+  used_in_webhook: boolean;
+}
+
+export type McpReadableChat = ChatRow & { tags: string[] };
+
+export interface McpChatListOptions {
+  tags?: unknown;
+  tagsMatch?: unknown;
+  limit?: number;
+}
+
+export interface McpChatListResult {
+  chats: McpReadableChat[];
+  unknownTags: string[];
+}
+
+export interface McpSearchMessagesOptions {
+  tags?: unknown;
+  tagsMatch?: unknown;
+}
+
+export interface McpSearchMessagesResult {
+  hits: Array<Record<string, unknown>>;
+  unknownTags: string[];
+}
+
+export interface McpMessagesResult {
+  messages: Array<Record<string, unknown>>;
+  tags: string[];
+}
+
+interface McpChatRowRef {
+  hash: string;
+  chat: ChatRow;
+}
+
+interface McpConversationGroup {
+  /** Todos os hashes conhecidos da conversa (inclusive aliases sem linha em chats). */
+  hashes: string[];
+  /** Linhas existentes em chats (sem broadcasts). */
+  rows: McpChatRowRef[];
+  readable: boolean;
+  representative: McpChatRowRef | null;
 }
 
 interface TagGraphChatRow {
@@ -2535,6 +2588,349 @@ export class Store {
       result.set(hash, tags);
     }
     return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Leitura MCP com tags
+  // -------------------------------------------------------------------------
+
+  private async loadAllUserChatTags(userId: string): Promise<{
+    tags: TagRecord[];
+    tagsById: Map<string, TagRecord>;
+    tagsByHash: Map<string, TagRecord[]>;
+  }> {
+    const tagRows = await this.db.query<TagRecord>(
+      `SELECT ${TAG_COLUMNS} FROM tags WHERE user_id = $1 ORDER BY name_normalized ASC, id ASC`,
+      [userId],
+    );
+    const tags = tagRows.rows;
+    const tagsById = new Map(tags.map((tag) => [tag.id, tag]));
+    const links = await this.db.query<{ jid_hash: string; tag_id: string }>(
+      "SELECT jid_hash, tag_id FROM chat_tags WHERE user_id = $1 ORDER BY tag_id ASC",
+      [userId],
+    );
+    const tagsByHash = new Map<string, TagRecord[]>();
+    for (const link of links.rows) {
+      const tag = tagsById.get(link.tag_id);
+      if (!tag) continue;
+      const list = tagsByHash.get(link.jid_hash) ?? [];
+      list.push(tag);
+      tagsByHash.set(link.jid_hash, list);
+    }
+    for (const list of tagsByHash.values()) {
+      list.sort((a, b) =>
+        a.name_normalized < b.name_normalized
+          ? -1
+          : a.name_normalized > b.name_normalized
+            ? 1
+            : a.id < b.id
+              ? -1
+              : a.id > b.id
+                ? 1
+                : 0,
+      );
+    }
+    return { tags, tagsById, tagsByHash };
+  }
+
+  private resolveTagFilterNames(
+    allTags: TagRecord[],
+    tags: string[],
+  ): { tagIds: string[]; unknownTags: string[] } {
+    const byName = new Map(allTags.map((tag) => [tag.name_normalized, tag]));
+    const seen = new Set<string>();
+    const tagIds: string[] = [];
+    const unknownTags: string[] = [];
+    for (const raw of tags) {
+      if (typeof raw !== "string") continue;
+      const value = raw.trim();
+      if (!value) continue;
+      const key = tagNameNormalized(value);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let normalized: string;
+      try {
+        normalized = tagNameNormalized(normalizeTagName(value));
+      } catch {
+        normalized = tagNameNormalized(value);
+      }
+      const found = byName.get(normalized);
+      if (!found) {
+        unknownTags.push(value);
+        continue;
+      }
+      if (!tagIds.includes(found.id)) tagIds.push(found.id);
+    }
+    return { tagIds, unknownTags };
+  }
+
+  /**
+   * Agrupa as conversas da conta por aliases LID <-> telefone (persistentes e em
+   * memória). Broadcasts ficam de fora. Um grupo só é legível se todas as linhas
+   * conhecidas da conversa forem legíveis; o representante é a linha legível mais
+   * recente.
+   */
+  private async loadConversationGroups(userId: string): Promise<{
+    user: UserRow | null;
+    groups: McpConversationGroup[];
+  }> {
+    await this.flushPendingTagAliases(userId);
+    const user = await this.getUser(userId);
+    if (!user) return { user: null, groups: [] };
+    const result = await this.db.query<ChatDbRow>(
+      `SELECT ${CHAT_COLUMNS} FROM chats WHERE user_id = $1`,
+      [userId],
+    );
+    const rows: McpChatRowRef[] = [];
+    for (const raw of result.rows) {
+      const chat = this.toChat(raw);
+      if (!chat || isBroadcastJid(chat.jid)) continue;
+      rows.push({ hash: raw.jid_hash, chat });
+    }
+    const parent = new Map<string, string>();
+    const nodes = new Set<string>();
+    const addNode = (hash: string): void => {
+      if (!hash) return;
+      nodes.add(hash);
+      if (!parent.has(hash)) parent.set(hash, hash);
+    };
+    const find = (hash: string): string => {
+      let root = hash;
+      while (parent.get(root) !== root) root = parent.get(root)!;
+      let current = hash;
+      while (parent.get(current) !== current) {
+        const next = parent.get(current)!;
+        parent.set(current, root);
+        current = next;
+      }
+      return root;
+    };
+    const union = (a: string, b: string): void => {
+      if (!a || !b) return;
+      addNode(a);
+      addNode(b);
+      const rootA = find(a);
+      const rootB = find(b);
+      if (rootA !== rootB) parent.set(rootB, rootA);
+    };
+    for (const row of rows) addNode(row.hash);
+    const aliasRows = await this.db.query<{ jid_hash: string; alias_jid_hash: string }>(
+      "SELECT jid_hash, alias_jid_hash FROM chat_tag_aliases WHERE user_id = $1",
+      [userId],
+    );
+    for (const alias of aliasRows.rows) union(alias.jid_hash, alias.alias_jid_hash);
+    for (const row of rows) {
+      const alias = this.identity.aliasOf(userId, row.chat.jid);
+      if (!alias) continue;
+      const normalized = normalizeChatJid(alias);
+      if (normalized) union(row.hash, this.jidHash(normalized));
+    }
+    const hashesByRoot = new Map<string, string[]>();
+    for (const node of nodes) {
+      const root = find(node);
+      const list = hashesByRoot.get(root) ?? [];
+      list.push(node);
+      hashesByRoot.set(root, list);
+    }
+    const rowsByRoot = new Map<string, McpChatRowRef[]>();
+    for (const row of rows) {
+      const root = find(row.hash);
+      const list = rowsByRoot.get(root) ?? [];
+      list.push(row);
+      rowsByRoot.set(root, list);
+    }
+    const timeOf = (value: Date | string | null | undefined): number | null => {
+      if (value === null || value === undefined) return null;
+      const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+      return Number.isFinite(ms) ? ms : null;
+    };
+    const compareRows = (a: McpChatRowRef, b: McpChatRowRef): number => {
+      const at = timeOf(a.chat.last_message_at);
+      const bt = timeOf(b.chat.last_message_at);
+      if (at === null && bt === null) return a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0;
+      if (at === null) return 1;
+      if (bt === null) return -1;
+      if (at !== bt) return bt - at;
+      return a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0;
+    };
+    const groups: McpConversationGroup[] = [];
+    for (const [root, rootRows] of rowsByRoot) {
+      if (rootRows.length === 0) continue;
+      const readable = rootRows.every((row) =>
+        canRead(user.permission_mode, {
+          jid: row.chat.jid,
+          isGroup: row.chat.is_group,
+          permission: row.chat.permission,
+        }),
+      );
+      const representative = readable ? [...rootRows].sort(compareRows)[0] ?? null : null;
+      groups.push({
+        hashes: [...(hashesByRoot.get(root) ?? [root])].sort(),
+        rows: rootRows,
+        readable,
+        representative,
+      });
+    }
+    return { user, groups };
+  }
+
+  private matchedGroupsForTagFilter(
+    groups: McpConversationGroup[],
+    tagsByHash: Map<string, TagRecord[]>,
+    tagIds: string[],
+    unknownTags: string[],
+    match: TagsMatchMode,
+  ): Array<{ group: McpConversationGroup; representative: McpChatRowRef; tags: TagRecord[] }> {
+    if (tagIds.length === 0) return [];
+    const matched: Array<{ group: McpConversationGroup; representative: McpChatRowRef; tags: TagRecord[] }> = [];
+    for (const group of groups) {
+      if (!group.readable || !group.representative) continue;
+      const byId = new Map<string, TagRecord>();
+      for (const hash of group.hashes) {
+        for (const tag of tagsByHash.get(hash) ?? []) byId.set(tag.id, tag);
+      }
+      const present = new Set(byId.keys());
+      const ok =
+        match === "all"
+          ? unknownTags.length === 0 && tagIds.every((id) => present.has(id))
+          : tagIds.some((id) => present.has(id));
+      if (!ok) continue;
+      const tags = [...byId.values()].sort((a, b) =>
+        a.name_normalized < b.name_normalized
+          ? -1
+          : a.name_normalized > b.name_normalized
+            ? 1
+            : a.id < b.id
+              ? -1
+              : a.id > b.id
+                ? 1
+                : 0,
+      );
+      matched.push({ group, representative: group.representative, tags });
+    }
+    return matched;
+  }
+
+  async listReadableTagsForMcp(userId: string): Promise<McpReadableTag[]> {
+    const { user, groups } = await this.loadConversationGroups(userId);
+    if (!user) return [];
+    const { tags } = await this.loadAllUserChatTags(userId);
+    const links = await this.db.query<{ jid_hash: string; tag_id: string }>(
+      "SELECT jid_hash, tag_id FROM chat_tags WHERE user_id = $1",
+      [userId],
+    );
+    const tagIdsByHash = new Map<string, Set<string>>();
+    for (const link of links.rows) {
+      let set = tagIdsByHash.get(link.jid_hash);
+      if (!set) {
+        set = new Set();
+        tagIdsByHash.set(link.jid_hash, set);
+      }
+      set.add(link.tag_id);
+    }
+    const webhookRows = await this.db.query<{ tag_id: string }>(
+      "SELECT tag_id FROM outbound_webhook_tags WHERE user_id = $1",
+      [userId],
+    );
+    const webhookTagIds = new Set(webhookRows.rows.map((row) => row.tag_id));
+    const counts = new Map<string, number>();
+    for (const group of groups) {
+      if (!group.readable) continue;
+      const groupTagIds = new Set<string>();
+      for (const hash of group.hashes) {
+        for (const tagId of tagIdsByHash.get(hash) ?? []) groupTagIds.add(tagId);
+      }
+      for (const tagId of groupTagIds) counts.set(tagId, (counts.get(tagId) ?? 0) + 1);
+    }
+    return tags.map((tag) => ({
+      tag_id: tag.id,
+      name: tag.name,
+      color: tag.color_key === "custom" ? (tag.color_hex ?? "") : tag.color_key,
+      chat_count: counts.get(tag.id) ?? 0,
+      used_in_webhook: webhookTagIds.has(tag.id),
+    }));
+  }
+
+  async listReadableChatsForMcp(
+    userId: string,
+    options: McpChatListOptions = {},
+  ): Promise<McpChatListResult> {
+    const requestedLimit = Number(options.limit ?? 20);
+    const limit = Number.isFinite(requestedLimit)
+      ? Math.min(20, Math.max(1, Math.trunc(requestedLimit)))
+      : 20;
+    let filter: { tags: string[]; match: TagsMatchMode } | null = null;
+    if (options.tags !== undefined || options.tagsMatch !== undefined) {
+      filter = validateTagFilter(options.tags, options.tagsMatch);
+    }
+    if (!filter) {
+      const chats = (await this.readableChats(userId)).slice(0, limit);
+      const hashes = chats.map((chat) => this.jidHash(chat.jid));
+      const tagsByHash = await this.listChatTagsByHashes(userId, hashes);
+      return {
+        chats: chats.map((chat) => {
+          const hash = this.jidHash(chat.jid);
+          return {
+            ...chat,
+            tags: (tagsByHash.get(hash) ?? []).map((tag) => tag.name),
+          };
+        }),
+        unknownTags: [],
+      };
+    }
+    const { user, groups } = await this.loadConversationGroups(userId);
+    if (!user) return { chats: [], unknownTags: [] };
+    const { tags: allTags, tagsByHash } = await this.loadAllUserChatTags(userId);
+    const { tagIds, unknownTags } = this.resolveTagFilterNames(allTags, filter.tags);
+    const matched = this.matchedGroupsForTagFilter(groups, tagsByHash, tagIds, unknownTags, filter.match);
+    const timeOf = (value: Date | string | null | undefined): number | null => {
+      if (value === null || value === undefined) return null;
+      const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+      return Number.isFinite(ms) ? ms : null;
+    };
+    matched.sort((a, b) => {
+      const at = timeOf(a.representative.chat.last_message_at);
+      const bt = timeOf(b.representative.chat.last_message_at);
+      if (at === null && bt === null) {
+        return a.representative.hash < b.representative.hash ? -1 : a.representative.hash > b.representative.hash ? 1 : 0;
+      }
+      if (at === null) return 1;
+      if (bt === null) return -1;
+      if (at !== bt) return bt - at;
+      return a.representative.hash < b.representative.hash ? -1 : a.representative.hash > b.representative.hash ? 1 : 0;
+    });
+    return {
+      chats: matched.slice(0, limit).map(({ representative, tags }) => ({
+        ...representative.chat,
+        tags: tags.map((tag) => tag.name),
+      })),
+      unknownTags,
+    };
+  }
+
+  private async assertConversationMatchesTagFilter(
+    userId: string,
+    chatJid: string,
+    filter: { tags: string[]; match: TagsMatchMode },
+  ): Promise<void> {
+    const { user, groups } = await this.loadConversationGroups(userId);
+    if (!user) throw new Error(TAG_ERROR_CHAT_TAGS_MISMATCH);
+    const seedHash = this.jidHash(chatJid);
+    const group = groups.find((candidate) => candidate.hashes.includes(seedHash));
+    if (group && !group.readable) throw new Error(TAG_ERROR_CHAT_TAGS_MISMATCH);
+    const { tags: allTags, tagsByHash } = await this.loadAllUserChatTags(userId);
+    const { tagIds, unknownTags } = this.resolveTagFilterNames(allTags, filter.tags);
+    if (tagIds.length === 0) throw new Error(TAG_ERROR_CHAT_TAGS_MISMATCH);
+    const groupHashes = group?.hashes ?? [seedHash];
+    const present = new Set<string>();
+    for (const hash of groupHashes) {
+      for (const tag of tagsByHash.get(hash) ?? []) present.add(tag.id);
+    }
+    const matches =
+      filter.match === "all"
+        ? unknownTags.length === 0 && tagIds.every((id) => present.has(id))
+        : tagIds.some((id) => present.has(id));
+    if (!matches) throw new Error(TAG_ERROR_CHAT_TAGS_MISMATCH);
   }
 
   async listRecentChats(userId: string, limit = 100): Promise<ChatRow[]> {
@@ -5459,12 +5855,23 @@ export class Store {
     return !deferred;
   }
 
-  async listMessages(userId: string, chatJid: string, limit: number, transcribeAudio: boolean): Promise<Array<Record<string, unknown>>> {
+  async listMessages(
+    userId: string,
+    chatJid: string,
+    limit: number,
+    transcribeAudio: boolean,
+    options?: McpSearchMessagesOptions,
+  ): Promise<Array<Record<string, unknown>>> {
     const user = await this.getUser(userId);
     const chat = await this.getChat(userId, chatJid);
     if (!user || !chat || !canRead(user.permission_mode, { jid: chat.jid, isGroup: chat.is_group, permission: chat.permission })) {
       throw new Error("Chat bloqueado ou inexistente.");
     }
+    let filter: { tags: string[]; match: TagsMatchMode } | null = null;
+    if (options?.tags !== undefined || options?.tagsMatch !== undefined) {
+      filter = validateTagFilter(options.tags, options.tagsMatch);
+    }
+    if (filter) await this.assertConversationMatchesTagFilter(userId, chatJid, filter);
     const account = await this.getAccount(userId);
     const token = this.connectedTokenFor(account);
     if (token) await this.ensureIdentity(userId, token, chat.is_group ? chat.jid : null, account);
@@ -5487,6 +5894,18 @@ export class Store {
       out.push(this.presentMessage(userId, chat, message, ctx, audioOutcome));
     }
     return out;
+  }
+
+  async listMessagesForMcp(
+    userId: string,
+    chatJid: string,
+    limit: number,
+    transcribeAudio: boolean,
+    options?: McpSearchMessagesOptions,
+  ): Promise<McpMessagesResult> {
+    const messages = await this.listMessages(userId, chatJid, limit, transcribeAudio, options);
+    const tags = await this.getChatTags(userId, chatJid);
+    return { messages, tags: tags.map((tag) => tag.name) };
   }
 
   private async transcribeMessage(
@@ -5620,12 +6039,53 @@ export class Store {
     }
   }
 
-  async searchMessages(userId: string, query: string, limit: number): Promise<Array<Record<string, unknown>>> {
+  async searchMessages(userId: string, query: string, limit: number): Promise<Array<Record<string, unknown>>>;
+  async searchMessages(
+    userId: string,
+    query: string,
+    limit: number,
+    options: McpSearchMessagesOptions,
+  ): Promise<McpSearchMessagesResult>;
+  async searchMessages(
+    userId: string,
+    query: string,
+    limit: number,
+    options?: McpSearchMessagesOptions,
+  ): Promise<Array<Record<string, unknown>> | McpSearchMessagesResult> {
+    const wantsResult = options !== undefined;
+    let filter: { tags: string[]; match: TagsMatchMode } | null = null;
+    if (options && (options.tags !== undefined || options.tagsMatch !== undefined)) {
+      filter = validateTagFilter(options.tags, options.tagsMatch);
+    }
+    let allowed: Map<string, ChatRow>;
+    let unknownTags: string[] = [];
+    if (filter) {
+      const { user, groups } = await this.loadConversationGroups(userId);
+      if (!user) return wantsResult ? { hits: [], unknownTags: [] } : [];
+      const { tags: allTags, tagsByHash } = await this.loadAllUserChatTags(userId);
+      const resolved = this.resolveTagFilterNames(allTags, filter.tags);
+      unknownTags = resolved.unknownTags;
+      const matched = this.matchedGroupsForTagFilter(
+        groups,
+        tagsByHash,
+        resolved.tagIds,
+        unknownTags,
+        filter.match,
+      );
+      allowed = new Map<string, ChatRow>();
+      for (const item of matched) {
+        for (const row of item.group.rows) allowed.set(row.hash, row.chat);
+        for (const hash of item.group.hashes) {
+          if (!allowed.has(hash)) allowed.set(hash, item.representative.chat);
+        }
+      }
+    } else {
+      const chats = await this.readableChats(userId);
+      allowed = new Map(chats.map((chat) => [this.jidHash(chat.jid), chat]));
+    }
     const account = await this.getAccount(userId);
     const token = this.connectedTokenFor(account);
     if (token) await this.ensureIdentity(userId, token, null, account);
-    const chats = await this.readableChats(userId);
-    const allowed = new Map(chats.map((chat) => [this.jidHash(chat.jid), chat]));
     const ctx = await this.presentationContext(userId, account);
     // Varre todo o cache vivo da conta: após o HistorySync, vários dias de várias conversas passam de 500 mensagens.
     const entries = await this.messages.listUser(userId);
@@ -5649,7 +6109,7 @@ export class Store {
       hits.push({ ...presented, chat_id: chat.jid });
       if (hits.length >= limit) break;
     }
-    return hits;
+    return wantsResult ? { hits, unknownTags } : hits;
   }
 
   private async cacheStartedAtMs(): Promise<number | null> {
@@ -5799,7 +6259,10 @@ export class Store {
    * Explica por que search_messages veio vazio. Só considera mensagens em memória de
    * conversas liberadas: mensagens que sobraram de conversas bloqueadas não contam.
    */
-  async explainEmptySearch(userId: string): Promise<EmptyReadExplanation> {
+  async explainEmptySearch(
+    userId: string,
+    options?: McpSearchMessagesOptions,
+  ): Promise<EmptyReadExplanation> {
     const user = await this.getUser(userId);
     const noReadable = () => this.buildEmptyExplanation(
       "no_cached_messages",
@@ -5808,6 +6271,54 @@ export class Store {
       "search",
     );
     if (!user) return noReadable();
+    let filter: { tags: string[]; match: TagsMatchMode } | null = null;
+    if (options && (options.tags !== undefined || options.tagsMatch !== undefined)) {
+      filter = validateTagFilter(options.tags, options.tagsMatch);
+    }
+    if (filter) {
+      const { groups } = await this.loadConversationGroups(userId);
+      const { tags: allTags, tagsByHash } = await this.loadAllUserChatTags(userId);
+      const resolved = this.resolveTagFilterNames(allTags, filter.tags);
+      const matched = this.matchedGroupsForTagFilter(
+        groups,
+        tagsByHash,
+        resolved.tagIds,
+        resolved.unknownTags,
+        filter.match,
+      );
+      if (matched.length === 0) return noReadable();
+      const allowedHashes = new Set<string>();
+      for (const item of matched) {
+        for (const hash of item.group.hashes) allowedHashes.add(hash);
+      }
+      const entries = await this.messages.listUser(userId);
+      if (entries.some((entry) => allowedHashes.has(entry.chatHash))) {
+        return this.buildEmptyExplanation(
+          "no_match",
+          "Nenhuma mensagem na memória temporária contém esse termo.",
+          false,
+          "search",
+        );
+      }
+      let latestChat: ChatRow | null = null;
+      let latestActivityMs: number | null = null;
+      for (const item of matched) {
+        let groupActivityMs: number | null = null;
+        for (const row of item.group.rows) {
+          const raw = row.chat.last_message_at;
+          if (raw === null || raw === undefined) continue;
+          const ms = raw instanceof Date ? raw.getTime() : new Date(raw).getTime();
+          if (!Number.isFinite(ms)) continue;
+          if (groupActivityMs === null || ms > groupActivityMs) groupActivityMs = ms;
+        }
+        if (groupActivityMs !== null && (latestActivityMs === null || groupActivityMs > latestActivityMs)) {
+          latestActivityMs = groupActivityMs;
+          latestChat = item.representative.chat;
+        }
+      }
+      if (!latestChat) latestChat = matched[0]!.representative.chat;
+      return this.explainEmptyChatCore(userId, user, latestChat, "search");
+    }
     const chats = await this.readableChats(userId);
     if (chats.length === 0) return noReadable();
     const readableHashes = new Set(chats.map((chat) => this.jidHash(chat.jid)));
