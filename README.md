@@ -24,9 +24,10 @@ Prefer not to run your own server? Use the hosted version at **[zapiro.app](http
 
 | Tool | Description | Access |
 | --- | --- | --- |
-| `list_chats` | Lists the chats and groups available to the assistant. | Read |
-| `get_messages` | Reads recent messages from an allowed chat. | Read |
-| `search_messages` | Searches recent messages across allowed chats. | Read |
+| `list_tags` | Lists the user's tags with id, name, color, readable chat count, and whether the tag is used by the outbound webhook filter. | Read |
+| `list_chats` | Lists the chats and groups available to the assistant, including their tags. Supports optional tag filtering. | Read |
+| `get_messages` | Reads recent messages from an allowed chat. Supports optional tag filtering and returns the chat's tags. | Read |
+| `search_messages` | Searches recent messages across allowed chats. Supports optional tag filtering. | Read |
 | `sync_chat_history` | Requests earlier messages for a specific allowed chat from your phone and stores them temporarily in memory. If the latest known message has no content in the temporary cache, it also requests that specific message by ID from your phone (it may take a few seconds to arrive). Uses an encrypted technical reference (message ID, direction, timestamp, and sender identifier — no content) kept in the database for allowed chats so it still works after the cache expires; blocked chats keep none. | Read |
 | `get_media` | Downloads and analyzes media (image, video, audio, document, sticker) from an allowed chat, on demand. Audio can be transcribed locally. | Read |
 | `send_message` | Sends a message or a reply to a chat where sending is enabled. | Send |
