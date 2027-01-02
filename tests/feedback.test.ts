@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { createTestAuth, testAuthCookie } from "../src/auth.js";
 import { loadConfig } from "../src/config.js";
+import { encryptText, sha256Hex } from "../src/crypto.js";
 import { migrate, type Db } from "../src/db.js";
 import { MemoryMessageCache } from "../src/message-cache.js";
 import { Store } from "../src/store.js";
@@ -284,6 +285,64 @@ describe("feedback pelo painel", () => {
     expect(await page.text()).toContain("Feedback enviado. Obrigado");
   });
 
+  async function seedConnected(email: string): Promise<{ id: string }> {
+    const user = await ctx.store.ensureUser(email);
+    const key = ctx.store.config.messageEncryptionKey;
+    await ctx.db.query(
+      "INSERT INTO wa_accounts (user_id, phone_hash, phone_enc, wuzapi_user_id, wuzapi_token_enc, webhook_secret_hash, status) VALUES ($1,$2,$3,$4,$5,$6,'connected')",
+      [
+        user.id,
+        ctx.store.phoneHash("5511999999999"),
+        encryptText(key, "5511999999999"),
+        "w1",
+        encryptText(key, "tok-1"),
+        sha256Hex("sec-1"),
+      ],
+    );
+    return user;
+  }
+
+  it("feedback enviado a partir de Privacidade preserva a aba e mostra o aviso inline e no topo", async () => {
+    await seedConnected("privacidade-feedback@example.com");
+    const res = await panelPost(
+      "privacidade-feedback@example.com",
+      { text: "A aba de privacidade está clara", from: "panel", tab: "privacidade" },
+      new URL(ctx.base).origin,
+    );
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/?tab=privacidade&notice=feedback_sent");
+    expect(res.headers.get("location")).not.toContain("#privacy-feedback");
+    const cookie = await testAuthCookie("privacidade-feedback@example.com");
+    const page = await fetch(ctx.base + "/?tab=privacidade&notice=feedback_sent", { headers: { cookie } });
+    const html = await page.text();
+    expect(html).toContain("Privacidade e Dados");
+    expect(html).toContain('id="privacy-feedback"');
+    expect(html).toContain('name="tab" value="privacidade"');
+    expect(html).toMatch(/notice-banner" role="status">[\s\S]*?Feedback enviado\. Obrigado/);
+    const feedbackStart = html.indexOf('id="privacy-feedback"');
+    const feedbackSection = html.slice(feedbackStart, html.indexOf("</section>", feedbackStart));
+    expect(feedbackSection).toContain("Feedback enviado. Obrigado");
+    expect(feedbackSection).toMatch(/role="status"[^>]*>[\s\S]*?Feedback enviado\. Obrigado/);
+  });
+
+  it("feedback enviado de outra aba preserva a aba informada no campo oculto", async () => {
+    await seedConnected("grupos-feedback@example.com");
+    const res = await panelPost(
+      "grupos-feedback@example.com",
+      { text: "A aba de grupos funciona", from: "panel", tab: "grupos" },
+      new URL(ctx.base).origin,
+    );
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/?tab=grupos&notice=feedback_sent");
+    const page = await fetch(ctx.base + "/?tab=grupos&notice=feedback_sent", {
+      headers: { cookie: await testAuthCookie("grupos-feedback@example.com") },
+    });
+    const html = await page.text();
+    expect(html).toContain("Grupos: só leitura por padrão");
+    expect(html).toContain("Feedback enviado. Obrigado");
+    expect(html).not.toContain('id="privacy-feedback"');
+  });
+
   it("recusa POST de outra origem (CSRF) e não grava", async () => {
     await ctx.store.ensureUser("nina@example.com");
     const res = await panelPost("nina@example.com", { text: "csrf", from: "panel" }, "https://evil.example");
@@ -305,7 +364,14 @@ describe("feedback pelo painel", () => {
     const res = await panelPost("otavio@example.com", { text: "  ", from: "pairing" }, new URL(ctx.base).origin);
     expect(res.headers.get("location")).toContain("notice=feedback_empty");
     const page = await fetch(ctx.base + "/?notice=feedback_empty", { headers: { cookie: await testAuthCookie("otavio@example.com") } });
-    expect(await page.text()).toContain("Escreva seu feedback antes de enviar.");
+    const html = await page.text();
+    expect(html).toContain("Escreva seu feedback antes de enviar.");
+    expect(html).toMatch(/callout callout-warn notice-banner" role="alert">/);
+    expect(html).toContain("m21.73 18");
+    const noticeIndex = html.indexOf("Escreva seu feedback antes de enviar.");
+    const cardIndex = html.indexOf('class="pair-card');
+    expect(cardIndex).toBeGreaterThan(-1);
+    expect(noticeIndex).toBeGreaterThan(cardIndex);
   });
 });
 

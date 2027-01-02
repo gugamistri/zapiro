@@ -258,14 +258,21 @@ describe("botão Sincronizar histórico agora (Privacidade)", () => {
       redirect: "manual",
     });
     expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toBe("/?tab=privacidade&notice=sync_history_requested_1");
+    expect(res.headers.get("location")).toBe("/?tab=privacidade&notice=sync_history_requested_1#sync-history");
     expect(ctx.wuz.historyRequests).toHaveLength(1);
     const req = ctx.wuz.historyRequests[0]!;
     expect(req).toMatchObject({ chatJid: LIA, count: 50, oldestMsgId: "lia-live", oldestMsgFromMe: false });
     expect(req.oldestMsgTimestampMs).toBeGreaterThan(Date.now() - HOUR);
 
     const page = await fetch(ctx.base + "/?tab=privacidade&notice=sync_history_requested_1", { headers: { cookie: await testAuthCookie("btn@example.com") } });
-    expect(await page.text()).toContain("Sincronização pedida ao celular para 1 conversa");
+    const pageHtml = await page.text();
+    expect(pageHtml).toContain("Sincronização pedida ao celular para 1 conversa");
+    const syncStart = pageHtml.indexOf('id="sync-history"');
+    const syncEnd = pageHtml.indexOf("</section>", syncStart);
+    const syncSection = pageHtml.slice(syncStart, syncEnd);
+    expect(syncSection).toContain("Sincronização pedida ao celular para 1 conversa");
+    expect(syncSection).toMatch(/role="status"[^>]*>[\s\S]*?Sincronização pedida/);
+    expect(pageHtml).not.toContain("notice-banner");
   });
 
   it("exige login e avisa quando não há âncora ou o WhatsApp está desconectado", async () => {
@@ -277,11 +284,22 @@ describe("botão Sincronizar histórico agora (Privacidade)", () => {
     const user = await seedConnected("btn-none@example.com");
     const cookie = await testAuthCookie("btn-none@example.com");
     let res = await fetch(ctx.base + "/settings/sync-history", { method: "POST", headers: { cookie, origin }, redirect: "manual" });
-    expect(res.headers.get("location")).toBe("/?tab=privacidade&notice=sync_history_no_anchor");
+    expect(res.headers.get("location")).toBe("/?tab=privacidade&notice=sync_history_no_anchor#sync-history");
     await ctx.db.query("UPDATE wa_accounts SET status = 'disconnected' WHERE user_id = $1", [user.id]);
     res = await fetch(ctx.base + "/settings/sync-history", { method: "POST", headers: { cookie, origin }, redirect: "manual" });
-    expect(res.headers.get("location")).toBe("/?tab=privacidade&notice=sync_history_disconnected");
+    expect(res.headers.get("location")).toBe("/?tab=privacidade&notice=sync_history_disconnected#sync-history");
     expect(ctx.wuz.historyRequests).toHaveLength(0);
+    const pairing = await fetch(ctx.base + "/?notice=sync_history_disconnected", { headers: { cookie } });
+    expect(pairing.status).toBe(200);
+    const pairingHtml = await pairing.text();
+    expect(pairingHtml).toContain("O WhatsApp não está conectado. Conecte o WhatsApp para sincronizar o histórico.");
+    expect(pairingHtml).toMatch(/callout callout-warn notice-banner" role="alert">[\s\S]*?O WhatsApp não está conectado/);
+    expect(pairingHtml).toContain("m21.73 18");
+    const noticeIndex = pairingHtml.indexOf("O WhatsApp não está conectado");
+    const cardIndex = pairingHtml.indexOf('class="pair-card');
+    expect(cardIndex).toBeGreaterThan(-1);
+    expect(noticeIndex).toBeGreaterThan(-1);
+    expect(noticeIndex).toBeLessThan(cardIndex);
   });
 
   it("resposta do botão respeita a retenção: mensagens além da janela não entram", async () => {
