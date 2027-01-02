@@ -55,6 +55,128 @@
     }
   });
 
+  /* ---------------- Copiar segredo do webhook ---------------- */
+
+  (() => {
+    const secretButtons = Array.from(document.querySelectorAll("[data-outbound-copy]"));
+    if (secretButtons.length === 0) return;
+    const CHECK_ICON = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+    const COPIED_MS = 2000;
+    const timers = new WeakMap();
+    const originalIcons = new WeakMap();
+    const announceTimers = new WeakMap();
+
+    const announce = (statusEl, message) => {
+      if (!statusEl) return;
+      const previous = announceTimers.get(statusEl);
+      if (previous) window.clearTimeout(previous);
+      statusEl.textContent = "";
+      const timer = window.setTimeout(() => {
+        statusEl.textContent = message;
+        announceTimers.delete(statusEl);
+      }, 20);
+      announceTimers.set(statusEl, timer);
+    };
+
+    const copyWithFallback = async (text, button) => {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch {
+          // Contexto inseguro ou permissão recusada: tenta o fallback abaixo.
+        }
+      }
+      const previousFocus = document.activeElement instanceof window.HTMLElement ? document.activeElement : null;
+      let textarea = null;
+      try {
+        textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.setAttribute("tabindex", "-1");
+        textarea.style.position = "fixed";
+        textarea.style.top = "0";
+        textarea.style.left = "-9999px";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        if (typeof textarea.setSelectionRange === "function") {
+          textarea.setSelectionRange(0, textarea.value.length);
+        }
+        return document.execCommand("copy") === true;
+      } catch {
+        return false;
+      } finally {
+        if (textarea) {
+          textarea.value = "";
+          textarea.remove();
+        }
+        const focusTarget = button && button.isConnected
+          ? button
+          : previousFocus && previousFocus.isConnected ? previousFocus : null;
+        if (focusTarget && typeof focusTarget.focus === "function") {
+          focusTarget.focus({ preventScroll: true });
+        }
+      }
+    };
+
+    const showCopied = (btn) => {
+      const previous = timers.get(btn);
+      if (previous) window.clearTimeout(previous);
+      const icon = btn.querySelector("[data-outbound-copy-icon]");
+      const label = btn.querySelector("[data-outbound-copy-label]");
+      if (icon && !originalIcons.has(icon)) originalIcons.set(icon, icon.innerHTML);
+      if (icon) icon.innerHTML = CHECK_ICON;
+      if (label) {
+        label.textContent = "Copiado";
+        label.hidden = false;
+      }
+      btn.classList.add("is-copied");
+      const timer = window.setTimeout(() => {
+        if (icon) icon.innerHTML = originalIcons.get(icon) || "";
+        if (label) {
+          label.hidden = true;
+          label.textContent = "";
+        }
+        btn.classList.remove("is-copied");
+        timers.delete(btn);
+      }, COPIED_MS);
+      timers.set(btn, timer);
+    };
+
+    document.addEventListener("click", async (event) => {
+      const btn = event.target instanceof Element ? event.target.closest("[data-outbound-copy]") : null;
+      if (!btn) return;
+      event.preventDefault();
+      const secretEl = document.querySelector("[data-outbound-secret]");
+      const secret = secretEl ? String(secretEl.textContent || "").trim() : "";
+      const callout = btn.closest(".outbound-webhook-secret-callout");
+      const statusEl = callout ? callout.querySelector("[data-outbound-copy-status]") : null;
+      const errorEl = callout ? callout.querySelector("[data-outbound-copy-error]") : null;
+      const showError = (message) => {
+        if (!errorEl) return;
+        errorEl.textContent = message;
+        errorEl.hidden = !message;
+      };
+      const COPY_ERROR = "Não foi possível copiar o segredo. Selecione o texto e copie manualmente.";
+      if (!secret) {
+        showError(COPY_ERROR);
+        announce(statusEl, COPY_ERROR);
+        return;
+      }
+      const copied = await copyWithFallback(secret, btn);
+      if (copied) {
+        showError("");
+        showCopied(btn);
+        announce(statusEl, "Segredo copiado.");
+      } else {
+        showError(COPY_ERROR);
+        announce(statusEl, COPY_ERROR);
+      }
+    });
+  })();
+
   /* ---------------- Abas de pareamento (acessíveis por teclado) ---------------- */
 
   const pairTabs = Array.from(document.querySelectorAll("[data-pair-tab]"));
@@ -1530,6 +1652,80 @@
   };
   window.addEventListener("resize", reposition);
   window.addEventListener("scroll", reposition, true);
+})();
+
+/* ---------------- Rolagem até aviso, segredo ou erro da ação ---------------- */
+(() => {
+  const FEEDBACK_SELECTOR = ".inline-notice, .outbound-webhook-secret-callout, .outbound-webhook-error";
+  const hasFeedbackTarget = () => Boolean(
+    document.querySelector(`${FEEDBACK_SELECTOR}, .notice-banner, [data-outbound-secret]`),
+  );
+  if (!hasFeedbackTarget()) return;
+
+  const isVisible = (el) => Boolean(
+    el
+    && el.isConnected
+    && !el.closest("[hidden]")
+    && (typeof el.getClientRects !== "function" || el.getClientRects().length > 0),
+  );
+  const visibleFeedback = (root) => Array.from(root.querySelectorAll(FEEDBACK_SELECTOR)).filter(isVisible);
+  const scrollOffset = () => {
+    const topbar = document.querySelector(".app-topbar");
+    return (topbar ? topbar.getBoundingClientRect().height : 0) + 12;
+  };
+  const chooseTarget = (section, feedback) => {
+    if (!section || feedback.length === 0) return section || feedback[0] || null;
+    const offset = scrollOffset();
+    const available = window.innerHeight - offset;
+    const sectionRect = section.getBoundingClientRect();
+    const feedbackBottom = Math.max(...feedback.map((el) => el.getBoundingClientRect().bottom - sectionRect.top));
+    // Se o aviso (e o segredo, quando existe) cabe abaixo do cabeçalho fixo junto
+    // com o início da seção, preserva o título em vez de escondê-lo atrás da topbar.
+    if (feedbackBottom > 0 && feedbackBottom <= available) return section;
+    return feedback[0];
+  };
+  const findTarget = () => {
+    const rawHash = window.location.hash ? window.location.hash.slice(1) : "";
+    let anchor = null;
+    if (rawHash) {
+      let id = rawHash;
+      try { id = decodeURIComponent(rawHash); } catch { /* hash inválido: usa o valor literal */ }
+      anchor = document.getElementById(id);
+    }
+    if (isVisible(anchor) && anchor instanceof Element) {
+      const feedback = visibleFeedback(anchor);
+      if (feedback.length === 0) return anchor;
+      return chooseTarget(anchor, feedback);
+    }
+    const candidates = Array.from(document.querySelectorAll(`${FEEDBACK_SELECTOR}, .notice-banner`)).filter(isVisible);
+    const first = candidates[0];
+    if (!first) return null;
+    if (first.matches(".notice-banner")) return first;
+    const section = first.closest("section[id], section.panel-card") || first.closest("section");
+    if (!section) return first;
+    const feedback = visibleFeedback(section);
+    return chooseTarget(section, feedback.length > 0 ? feedback : [first]);
+  };
+  const scrollToTarget = () => {
+    const target = findTarget();
+    if (!target) return;
+    const offset = scrollOffset();
+    const top = Math.max(0, target.getBoundingClientRect().top + window.scrollY - offset);
+    let reduce = false;
+    try {
+      reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    } catch { /* sem matchMedia: usa rolagem suave padrão */ }
+    window.scrollTo({ top, behavior: reduce ? "auto" : "smooth" });
+  };
+
+  try {
+    if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
+  } catch { /* histórico indisponível */ }
+
+  window.requestAnimationFrame(() => scrollToTarget());
+  window.addEventListener("pageshow", () => {
+    window.requestAnimationFrame(() => scrollToTarget());
+  });
 })();
 
 /* ---------------- Página de envio por link (send_media/prepare_media_upload) ---------------- */

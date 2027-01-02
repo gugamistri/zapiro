@@ -392,13 +392,21 @@ export function clerkLogoutPage(input: { publishableKey: string; frontendApi: st
  * Formulário curto de feedback (painel e tela de conexão). POST /feedback com a
  * proteção CSRF padrão (mesma origem). `from` diz para onde voltar depois do envio.
  */
-function feedbackForm(from: "panel" | "pairing", variant: "settings" | "card"): string {
+function feedbackForm(
+  from: "panel" | "pairing",
+  variant: "settings" | "card",
+  options: { tab?: PanelTab; noticeCode?: string } = {},
+): string {
   const id = `feedback-text-${from}`;
-  return `<section class="feedback-box feedback-box-${variant}" aria-labelledby="feedback-title-${from}">
+  const sectionId = from === "panel" && options.tab === "privacidade" ? ' id="privacy-feedback"' : "";
+  const feedbackNotice = options.noticeCode?.startsWith("feedback_") ? noticeMessage(options.noticeCode) : null;
+  return `<section class="feedback-box feedback-box-${variant}"${sectionId} aria-labelledby="feedback-title-${from}">
       <h3 id="feedback-title-${from}">Enviar feedback</h3>
       <p class="feedback-desc">Conte se algo no Zapiro está funcionando bem ou não. Guardamos seu e-mail e o texto para melhorar o produto.</p>
+      ${feedbackNotice ? inlineNoticeHtml(feedbackNotice) : ""}
       <form method="post" action="/feedback" class="feedback-form">
         <input type="hidden" name="from" value="${from}">
+        ${from === "panel" ? `<input type="hidden" name="tab" value="${esc(options.tab ?? "conversas")}">` : ""}
         <label class="sr-only" for="${id}">Seu feedback sobre o Zapiro</label>
         <textarea id="${id}" name="text" rows="3" maxlength="${FEEDBACK_MAX_CHARS}" required placeholder="Ex.: a busca funcionou bem, mas a transcrição de áudio falhou..."></textarea>
         <div class="feedback-actions">
@@ -471,6 +479,8 @@ function noticeMessage(code?: string): { kind: "ok" | "warn" | "info"; text: str
       return { kind: "ok", text: "Webhook de saída reativado. A contagem de falhas foi zerada." };
     case "outbound_deleted":
       return { kind: "ok", text: "Webhook de saída removido." };
+    case "outbound_rotated":
+      return { kind: "ok", text: "Segredo do webhook rotacionado." };
     case "outbound_test_sent":
       return { kind: "ok", text: "Evento de teste enviado." };
     case "outbound_test_failed":
@@ -494,10 +504,31 @@ function noticeMessage(code?: string): { kind: "ok" | "warn" | "info"; text: str
   }
 }
 
-function pairingNoticeHtml(code?: string): string {
-  const notice = code?.startsWith("feedback_") ? noticeMessage(code) : null;
+function inlineNoticeHtml(notice: { kind: "ok" | "warn" | "info"; text: string }, extraClass = ""): string {
+  const tone = notice.kind === "ok" ? "ok" : notice.kind === "warn" ? "warn" : "info";
+  const role = notice.kind === "ok" || notice.kind === "info" ? "status" : "alert";
+  return `<div class="callout callout-${tone} inline-notice${extraClass ? ` ${extraClass}` : ""}" role="${role}" data-inline-notice>${notice.kind === "ok" ? ICONS.check : notice.kind === "warn" ? ICONS.alert : ICONS.info}<div>${esc(notice.text)}</div></div>`;
+}
+
+function isPrivacySectionNotice(code?: string): boolean {
+  if (!code) return false;
+  return code.startsWith("outbound_")
+    || code.startsWith("sync_history_")
+    || code === "cache_cleared"
+    || code === "mode_updated"
+    || code === "retention_updated";
+}
+
+function pairingNoticeHtml(code?: string, placement: "top" | "bottom" = "bottom"): string {
+  const isTopNotice = code === "wiped" || Boolean(code?.startsWith("sync_history_"));
+  const isBottomNotice = Boolean(code?.startsWith("feedback_"));
+  const allowed = placement === "top" ? isTopNotice : isBottomNotice;
+  const notice = allowed ? noticeMessage(code) : null;
   if (!notice) return "";
-  return `<div class="callout callout-${notice.kind === "ok" ? "ok" : notice.kind === "warn" ? "warn" : "info"} notice-banner" role="status">${notice.kind === "ok" ? ICONS.check : ICONS.info}<div>${esc(notice.text)}</div></div>`;
+  const tone = notice.kind === "ok" ? "ok" : notice.kind === "warn" ? "warn" : "info";
+  const role = notice.kind === "warn" ? "alert" : "status";
+  const icon = notice.kind === "ok" ? ICONS.check : notice.kind === "warn" ? ICONS.alert : ICONS.info;
+  return `<div class="callout callout-${tone} notice-banner" role="${role}">${icon}<div>${esc(notice.text)}</div></div>`;
 }
 
 const GENERIC_PAIRING_ERROR = "Não foi possível iniciar a conexão agora. Tente novamente em instantes.";
@@ -602,6 +633,7 @@ export function pairingPage(input: {
   const body = `
     ${appHeader({ email: input.email, phone: input.phone, connected: false, pairingStep })}
     <main class="pair-wrap">
+      ${pairingNoticeHtml(input.noticeCode, "top")}
       <div class="pair-card pair-card-compact">
         <div class="pair-head">
           <h1>Conectar seu WhatsApp</h1>
@@ -673,7 +705,7 @@ export function pairingPage(input: {
       </div>
 
       <p class="pair-footnote">Conversas e grupos novos abrem em só leitura; você pode bloquear ou liberar o envio quando quiser.</p>
-      ${pairingNoticeHtml(input.noticeCode)}
+      ${pairingNoticeHtml(input.noticeCode, "bottom")}
       ${feedbackForm("pairing", "card")}
     </main>
     ${appFooterMini(input.config)}
@@ -745,7 +777,7 @@ function renderChatListItem(chat: ChatRow & { opaqueId: string }, mode: Permissi
   </li>`;
 }
 
-function renderGeneralSettings(input: { mode: PermissionMode; summary: PrivacySummary }): string {
+function renderGeneralSettings(input: { mode: PermissionMode; summary: PrivacySummary; tab?: PanelTab; noticeCode?: string }): string {
   const readableNow = input.summary.readOnlyChats + input.summary.replyChats;
   const action = (
     scope: "all" | "groups" | "individuals",
@@ -787,7 +819,7 @@ function renderGeneralSettings(input: { mode: PermissionMode; summary: PrivacySu
       <li><strong id="stat-blocked">${input.summary.blockedChats}</strong><span>bloqueadas</span></li>
       <li><strong>${input.summary.groupChats}</strong><span>grupos</span></li>
     </ul>
-    ${feedbackForm("panel", "settings")}
+    ${feedbackForm("panel", "settings", { tab: input.tab, noticeCode: input.noticeCode })}
     <section class="settings-account-danger" aria-labelledby="settings-account-title">
       <p class="settings-account-kicker">Zona de risco</p>
       <h3 id="settings-account-title">Conta e conexão</h3>
@@ -1077,7 +1109,10 @@ function renderMediaPrivacySummary(config: AppConfig): string {
   return "Sem guardar mídias. Transcrição desativada.";
 }
 
-function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
+function renderOutboundWebhookSection(
+  data: OutboundWebhookPanelData,
+  notice: { kind: "ok" | "warn" | "info"; text: string } | null = null,
+): string {
   const configured = data.configured;
   const draftUrl = data.draftUrl ?? data.url;
   const scope = data.draftChatScope ?? data.chatScope;
@@ -1092,12 +1127,25 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
     ? `<p class="small"><strong>Última entrega:</strong> ${esc(formatDateTime(data.lastDeliveryAt))} · ${data.lastDeliveryOk ? "Sucesso" : "Falha"} · HTTP ${data.lastHttpStatus ?? "—"}</p>
        ${data.lastError ? `<p class="small muted"><strong>Resumo do erro:</strong> ${esc(data.lastError)}</p>` : ""}`
     : `<p class="small muted">Nenhuma entrega registrada ainda.</p>`;
+  const copySecretButton = `<div class="outbound-webhook-action-tooltip outbound-webhook-copy-tooltip" data-sync-history-tooltip>
+          <button class="btn btn-secondary btn-sm outbound-webhook-copy-btn" type="button" data-outbound-copy data-sync-history-tooltip-action-trigger aria-label="Copiar segredo" aria-describedby="outbound-webhook-copy-tooltip">
+            <span class="outbound-webhook-copy-icon" data-outbound-copy-icon>${ICONS.copy}</span>
+            <span class="outbound-webhook-copy-label" data-outbound-copy-label hidden></span>
+          </button>
+          <div class="conn-popover sync-history-tooltip" id="outbound-webhook-copy-tooltip" role="tooltip" data-sync-history-tooltip-panel hidden>Copiar segredo</div>
+        </div>`;
   const revealed = data.revealedSecret
-    ? `<div class="callout callout-ok outbound-webhook-secret-callout" role="status">
-        <div>
+    ? `<div class="callout callout-ok outbound-webhook-secret-callout" role="group" aria-label="Segredo do webhook">
+        <div class="outbound-webhook-secret-body">
           <strong>Segredo do webhook</strong>
           <p>Copie agora: este segredo aparece só uma vez e não será mostrado novamente.</p>
-          <p><code data-outbound-secret>${esc(data.revealedSecret)}</code></p>
+          <div class="outbound-webhook-secret-row">
+            <code data-outbound-secret>${esc(data.revealedSecret)}</code>
+            ${copySecretButton}
+          </div>
+          <noscript><p class="small muted">Selecione o segredo e copie.</p></noscript>
+          <p class="small outbound-webhook-copy-error" data-outbound-copy-error hidden></p>
+          <span class="sr-only" role="status" aria-live="polite" data-outbound-copy-status></span>
         </div>
       </div>`
     : "";
@@ -1171,6 +1219,7 @@ function renderOutboundWebhookSection(data: OutboundWebhookPanelData): string {
       </div>
       ${statusBadge}
     </div>
+    ${notice ? inlineNoticeHtml(notice) : ""}
     ${error}
     ${revealed}
     ${autoDisabledNotice}
@@ -1265,7 +1314,14 @@ function renderPrivacyTab(input: {
   retention: number;
   summary: PrivacySummary;
   outboundWebhook?: OutboundWebhookPanelData;
+  noticeCode?: string;
 }): string {
+  const notice = noticeMessage(input.noticeCode);
+  const outboundNotice = notice && input.noticeCode?.startsWith("outbound_") ? notice : null;
+  const syncNotice = notice && input.noticeCode?.startsWith("sync_history_") ? notice : null;
+  const cacheNotice = notice && input.noticeCode === "cache_cleared" ? notice : null;
+  const modeNotice = notice && input.noticeCode === "mode_updated" ? notice : null;
+  const retentionNotice = notice && input.noticeCode === "retention_updated" ? notice : null;
   const modeCard = (value: PermissionMode, title: string, desc: string) => `
     <form method="post" action="/settings/mode" style="display:contents;">
       <input type="hidden" name="mode" value="${value}">
@@ -1304,12 +1360,13 @@ function renderPrivacyTab(input: {
       </div>
     </section>
 
-    <section class="panel-card">
+    <section class="panel-card" id="sync-history">
       <div class="panel-card-head">
         <div>
           <h2>Sincronizar histórico</h2>
         </div>
       </div>
+      ${syncNotice ? inlineNoticeHtml(syncNotice) : ""}
       <div class="danger-actions">
         <form method="post" action="/settings/sync-history">
           <button class="btn btn-secondary" type="submit">Sincronizar histórico agora</button>
@@ -1337,15 +1394,16 @@ function renderPrivacyTab(input: {
       lastDeliveryOk: null,
       lastHttpStatus: null,
       lastError: null,
-    })}
+    }, outboundNotice)}
 
-    <section class="panel-card">
+    <section class="panel-card" id="privacy-control">
       <div class="panel-card-head">
         <div>
           <h2>Controle e exclusão</h2>
           <p>Apague o cache ou encerre a conexão agora.</p>
         </div>
       </div>
+      ${cacheNotice ? inlineNoticeHtml(cacheNotice) : ""}
       <div class="danger-actions">
         <form method="post" action="/settings/cache/clear" data-confirm-title="Limpar apenas o cache de mensagens?" data-confirm-body="Apaga o conteúdo das mensagens em cache. A referência técnica criptografada das conversas liberadas (identificador, direção e horário, sem conteúdo) permanece no banco para permitir buscar o histórico; a conexão e as permissões continuam." data-confirm-label="Limpar cache agora">
           <button class="btn btn-secondary" type="submit">${ICONS.trash} Limpar cache de mensagens</button>
@@ -1411,26 +1469,28 @@ function renderPrivacyTab(input: {
       </div>
     </section>
 
-    <section class="panel-card">
+    <section class="panel-card" id="privacy-mode">
       <div class="panel-card-head">
         <div>
           <h2>Modo padrão de leitura</h2>
           <p>Conversas e grupos novos começam em só leitura; o envio fica bloqueado até você liberar por conversa.</p>
         </div>
       </div>
+      ${modeNotice ? inlineNoticeHtml(modeNotice) : ""}
       <div class="option-grid">
         ${modeCard("except_blocked", "Tudo, exceto bloqueados", "Conversas e grupos novos em só leitura; você pode bloquear ou liberar o envio quando quiser.")}
         ${modeCard("allowlist", "Só o que eu liberar", "O agente lê apenas o que você liberar.")}
       </div>
     </section>
 
-    <section class="panel-card">
+    <section class="panel-card" id="privacy-retention">
       <div class="panel-card-head">
         <div>
           <h2>Retenção do cache</h2>
           <p>Só em memória, criptografado e com expiração automática.</p>
         </div>
       </div>
+      ${retentionNotice ? inlineNoticeHtml(retentionNotice) : ""}
       <div class="option-grid">
         ${retentionCard(1, "1 hora", "Só o contexto da última hora.")}
         ${retentionCard(6, "6 horas", "Um turno de trabalho.")}
@@ -1465,7 +1525,8 @@ export function panelPage(input: {
 }): string {
   const activeTab: PanelTab = input.activeTab ?? "conversas";
   const notice = noticeMessage(input.noticeCode);
-  const noticeHtml = notice
+  const noticeIsInlineOnPrivacyTab = activeTab === "privacidade" && isPrivacySectionNotice(input.noticeCode);
+  const noticeHtml = notice && !noticeIsInlineOnPrivacyTab
     ? `<div class="callout callout-${notice.kind === "ok" ? "ok" : notice.kind === "warn" ? "warn" : "info"} notice-banner" role="status">${notice.kind === "ok" ? ICONS.check : ICONS.info}<div>${esc(notice.text)}</div></div>`
     : "";
 
@@ -1486,7 +1547,7 @@ export function panelPage(input: {
   const content = activeTab === "agentes"
     ? renderAgentsTab({ config: input.config, agents: input.agents, summary: input.summary })
     : activeTab === "privacidade"
-      ? renderPrivacyTab({ config: input.config, mode: input.mode, retention: input.retention, summary: input.summary, outboundWebhook: input.outboundWebhook })
+      ? renderPrivacyTab({ config: input.config, mode: input.mode, retention: input.retention, summary: input.summary, outboundWebhook: input.outboundWebhook, noticeCode: input.noticeCode })
       : renderChatsTab({
           scope: activeTab === "grupos" ? "grupos" : "conversas",
           mode: input.mode,
@@ -1523,7 +1584,7 @@ export function panelPage(input: {
     <div class="toast-root" id="toast-root" aria-live="polite"></div>
     <div class="modal-backdrop settings-backdrop" id="settings-modal" hidden>
       <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="general-settings-title">
-        ${renderGeneralSettings({ mode: input.mode, summary: input.summary })}
+        ${renderGeneralSettings({ mode: input.mode, summary: input.summary, tab: activeTabKey, noticeCode: input.noticeCode })}
       </div>
     </div>
     <div class="modal-backdrop" id="confirm-modal" hidden>

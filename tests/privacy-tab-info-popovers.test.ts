@@ -151,7 +151,23 @@ describe("aba Privacidade com popovers reutilizados", () => {
       lastDeliveryOk: false,
       lastHttpStatus: 500,
       lastError: "O receptor respondeu HTTP 500.",
+      revealedSecret: "whsec_segredoExibidoUmaVez123456",
     });
+    const COPY_TOOLTIP_ID = "outbound-webhook-copy-tooltip";
+    expect(html.match(new RegExp(`id="${COPY_TOOLTIP_ID}"`, "g")) ?? []).toHaveLength(1);
+    const copyPanel = extractPanel(html, COPY_TOOLTIP_ID);
+    expect(copyPanel).toContain('role="tooltip"');
+    expect(copyPanel).toContain("data-sync-history-tooltip-panel");
+    expect(copyPanel).toMatch(/\bhidden\b/);
+    expect(copyPanel).toContain("Copiar segredo");
+    const copyButtonMatch = /<button[^>]*aria-label="Copiar segredo"[^>]*>([\s\S]*?)<\/button>/.exec(html);
+    expect(copyButtonMatch).not.toBeNull();
+    expect(copyButtonMatch![0]).toContain('type="button"');
+    expect(copyButtonMatch![0]).toContain(`aria-describedby="${COPY_TOOLTIP_ID}"`);
+    expect(copyButtonMatch![0]).toContain("data-outbound-copy");
+    expect(copyButtonMatch![0]).not.toContain("data-sync-history-tooltip-trigger");
+    expect(copyButtonMatch![1]).toContain("<svg");
+    expect(copyButtonMatch![1]).toContain('aria-hidden="true"');
     for (const id of ACTION_TOOLTIP_IDS) {
       expect(html.match(new RegExp(`id="${id}"`, "g")) ?? [], `id duplicado: ${id}`).toHaveLength(1);
       const panel = extractPanel(html, id);
@@ -175,7 +191,7 @@ describe("aba Privacidade com popovers reutilizados", () => {
       expect(inner.replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<[^>]+>/g, "").trim()).toBe("");
     }
     expect(html.match(/data-sync-history-tooltip-trigger/g) ?? []).toHaveLength(EXPECTED_IDS.length);
-    expect(html.match(/data-sync-history-tooltip-action-trigger/g) ?? []).toHaveLength(ACTION_TOOLTIP_IDS.length);
+    expect(html.match(/data-sync-history-tooltip-action-trigger/g) ?? []).toHaveLength(ACTION_TOOLTIP_IDS.length + 1);
     expect(html).toContain('aria-label="Reativar webhook"');
     expect(html).toContain('aria-label="Ativar webhook"');
     const deleteButton = /<button[^>]*aria-describedby="outbound-webhook-delete-tooltip"[^>]*>/.exec(html)?.[0] ?? "";

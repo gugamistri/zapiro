@@ -396,6 +396,11 @@ function parseTab(raw: unknown): PanelTab {
   return "conversas";
 }
 
+/** Aceita apenas um único parâmetro de aviso em texto; arrays/objetos são ignorados. */
+function readNoticeCode(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw.length > 0 ? raw : undefined;
+}
+
 /** Detecta aparelho móvel pelo User-Agent ou pelo hint Sec-CH-UA-Mobile. */
 function isMobileRequest(req: Request): boolean {
   const userAgent = String(req.header("user-agent") ?? "");
@@ -833,6 +838,7 @@ export function createApp(deps: AppDeps): Express {
     options: {
       status?: number;
       outbound?: Partial<OutboundWebhookPanelData>;
+      noticeCode?: string;
     } = {},
   ): Promise<void> {
     res.setHeader("Cache-Control", "no-store");
@@ -853,6 +859,7 @@ export function createApp(deps: AppDeps): Express {
       agents: [],
       activeTab: "privacidade",
       selectedJid: null,
+      noticeCode: options.noticeCode,
       mcpUsage,
       outboundWebhook: outboundWebhookData,
     }));
@@ -899,7 +906,7 @@ export function createApp(deps: AppDeps): Express {
             : "qr";
       res.type("html").send(pairingPage({
         email: user.email,
-        noticeCode: req.query.notice ? String(req.query.notice) : undefined,
+        noticeCode: readNoticeCode(req.query.notice),
         qr,
         code: account?.pairing_code ?? null,
         phone: accountPhone,
@@ -970,7 +977,7 @@ export function createApp(deps: AppDeps): Express {
       agents,
       activeTab,
       selectedJid,
-      noticeCode: req.query.notice ? String(req.query.notice) : undefined,
+      noticeCode: readNoticeCode(req.query.notice),
       justConnected: req.query.just_connected === "1",
       mcpUsage,
       outboundWebhook: outboundWebhookData,
@@ -1489,7 +1496,7 @@ export function createApp(deps: AppDeps): Express {
     if (!user) return;
     const mode = req.body.mode === "except_blocked" ? "except_blocked" : "allowlist";
     await store.setPermissionMode(user.id, mode);
-    res.redirect("/?tab=privacidade&notice=mode_updated");
+    res.redirect("/?tab=privacidade&notice=mode_updated#privacy-mode");
   });
 
   app.post("/settings/retention", async (req, res) => {
@@ -1497,7 +1504,7 @@ export function createApp(deps: AppDeps): Express {
     if (!user) return;
     const raw = String(req.body.hours ?? req.body.days ?? "");
     await store.setRetention(user.id, normalizeRetentionHours(raw));
-    res.redirect("/?tab=privacidade&notice=retention_updated");
+    res.redirect("/?tab=privacidade&notice=retention_updated#privacy-retention");
   });
 
   app.post("/settings/sync-history", async (req, res) => {
@@ -1512,7 +1519,7 @@ export function createApp(deps: AppDeps): Express {
     } catch {
       notice = "sync_history_failed";
     }
-    res.redirect(`/?tab=privacidade&notice=${notice}`);
+    res.redirect(`/?tab=privacidade&notice=${notice}#sync-history`);
   });
 
   app.post("/settings/outbound-webhook", async (req, res) => {
@@ -1557,6 +1564,7 @@ export function createApp(deps: AppDeps): Express {
       });
       if (result.created && result.secret) {
         await sendPrivacidadePanel(res, user, {
+          noticeCode: "outbound_saved",
           outbound: {
             revealedSecret: result.secret,
             draftUrl: rawUrl.trim(),
@@ -1566,7 +1574,7 @@ export function createApp(deps: AppDeps): Express {
           },
         });
       } else {
-        res.redirect("/?tab=privacidade&notice=outbound_saved");
+        res.redirect("/?tab=privacidade&notice=outbound_saved#outbound-webhook");
       }
     } catch (error) {
       const message = error instanceof OutboundWebhookUrlError || error instanceof OutboundWebhookPanelError
@@ -1590,8 +1598,15 @@ export function createApp(deps: AppDeps): Express {
     if (!user) return;
     const raw = String(req.body?.enabled ?? "");
     const enabled = raw === "1" || raw === "on" || raw === "true";
-    await outboundWebhook.setEnabled(user.id, enabled);
-    res.redirect(`/?tab=privacidade&notice=${enabled ? "outbound_enabled" : "outbound_disabled"}`);
+    const updated = await outboundWebhook.setEnabled(user.id, enabled);
+    if (!updated) {
+      await sendPrivacidadePanel(res, user, {
+        status: 400,
+        outbound: { error: OUTBOUND_WEBHOOK_MESSAGES.noWebhookToToggle },
+      });
+      return;
+    }
+    res.redirect(`/?tab=privacidade&notice=${enabled ? "outbound_enabled" : "outbound_disabled"}#outbound-webhook`);
   });
 
   app.post("/settings/outbound-webhook/rotate", async (req, res) => {
@@ -1600,6 +1615,7 @@ export function createApp(deps: AppDeps): Express {
     try {
       const secret = await outboundWebhook.rotateSecret(user.id);
       await sendPrivacidadePanel(res, user, {
+        noticeCode: "outbound_rotated",
         outbound: { revealedSecret: secret },
       });
     } catch (error) {
@@ -1625,17 +1641,32 @@ export function createApp(deps: AppDeps): Express {
         });
         return;
       }
-      res.redirect(`/?tab=privacidade&notice=${result.ok ? "outbound_test_sent" : "outbound_test_failed"}`);
+      if (!result.ok) {
+        await sendPrivacidadePanel(res, user, {
+          outbound: { error: result.errorSummary ?? OUTBOUND_WEBHOOK_MESSAGES.connect },
+        });
+        return;
+      }
+      res.redirect("/?tab=privacidade&notice=outbound_test_sent#outbound-webhook");
     } catch {
-      res.redirect("/?tab=privacidade&notice=outbound_test_failed");
+      await sendPrivacidadePanel(res, user, {
+        outbound: { error: OUTBOUND_WEBHOOK_MESSAGES.connect },
+      });
     }
   });
 
   app.post("/settings/outbound-webhook/reactivate", async (req, res) => {
     const user = await requireUser(req, res);
     if (!user) return;
-    await outboundWebhook.reactivate(user.id);
-    res.redirect("/?tab=privacidade&notice=outbound_reactivated");
+    const reactivated = await outboundWebhook.reactivate(user.id);
+    if (!reactivated) {
+      await sendPrivacidadePanel(res, user, {
+        status: 400,
+        outbound: { error: OUTBOUND_WEBHOOK_MESSAGES.noWebhookToReactivate },
+      });
+      return;
+    }
+    res.redirect("/?tab=privacidade&notice=outbound_reactivated#outbound-webhook");
   });
 
   app.post("/settings/outbound-webhook/delete", async (req, res) => {
@@ -1649,14 +1680,14 @@ export function createApp(deps: AppDeps): Express {
       });
       return;
     }
-    res.redirect("/?tab=privacidade&notice=outbound_deleted");
+    res.redirect("/?tab=privacidade&notice=outbound_deleted#outbound-webhook");
   });
 
   app.post("/settings/cache/clear", async (req, res) => {
     const user = await requireUser(req, res);
     if (!user) return;
     await store.clearMessageCache(user.id);
-    res.redirect("/?tab=privacidade&notice=cache_cleared");
+    res.redirect("/?tab=privacidade&notice=cache_cleared#privacy-control");
   });
 
   // Configurações gerais de permissão (bloquear todos, todos em leitura, ...).
@@ -1683,7 +1714,13 @@ export function createApp(deps: AppDeps): Express {
     const user = await requireUser(req, res);
     if (!user) return;
     const from = req.body?.from === "pairing" ? "pairing" : "panel";
-    const back = (notice: string) => (from === "pairing" ? `/?notice=${notice}#feedback-text-pairing` : `/?notice=${notice}`);
+    const rawTab = typeof req.body?.tab === "string" ? req.body.tab : "";
+    const panelTab = rawTab ? parseTab(rawTab) : null;
+    const back = (notice: string) => {
+      if (from === "pairing") return `/?notice=${notice}#feedback-text-pairing`;
+      if (!panelTab) return `/?notice=${notice}`;
+      return `/?tab=${panelTab}&notice=${notice}`;
+    };
     let notice: string;
     try {
       const result = await store.submitFeedback({ userId: user.id, text: req.body?.text, source: "panel" });

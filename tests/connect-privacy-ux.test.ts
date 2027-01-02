@@ -369,19 +369,67 @@ describe("Conexão simplificada e privacidade compacta", () => {
     expect(before).not.toMatch(/\bRAM\b/);
 
     for (const [hours, label] of [[72, "3 dias"], [120, "5 dias"], [168, "7 dias"]] as const) {
-      const res = await postForm("/settings/retention", cookie, { hours: String(hours) });
-      expect(res.status).toBe(200);
+      const redirect = await fetch(`${base}/settings/retention`, {
+        method: "POST",
+        headers: { cookie, origin: new URL(base).origin, "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ hours: String(hours) }),
+        redirect: "manual",
+      });
+      expect(redirect.status).toBe(302);
+      expect(redirect.headers.get("location")).toBe("/?tab=privacidade&notice=retention_updated#privacy-retention");
       expect((await store.getUser(user.id))?.retention_hours).toBe(hours);
+      const res = await fetch(`${base}/?tab=privacidade&notice=retention_updated`, { headers: { cookie } });
+      expect(res.status).toBe(200);
       const after = await res.text();
       expect(after).toContain("Prazo de retenção atualizado");
       expect(after).toContain(`Cache em memória: ${label}`);
       expect(after).not.toMatch(/\bRAM\b/);
+      const retentionStart = after.indexOf('id="privacy-retention"');
+      const retentionEnd = after.indexOf("</section>", retentionStart);
+      const retentionSection = after.slice(retentionStart, retentionEnd);
+      expect(retentionSection).toContain("Prazo de retenção atualizado");
+      expect(retentionSection).toMatch(/role="status"[^>]*>[\s\S]*?Prazo de retenção atualizado/);
+      expect(after).not.toContain("notice-banner");
     }
 
     const bad = await postForm("/settings/retention", cookie, { hours: "48" });
     expect(bad.status).toBe(200);
     expect((await store.getUser(user.id))?.retention_hours).toBe(24);
     expect(await bad.text()).toContain("Cache em memória: 24 horas");
+  });
+
+  it("mostra avisos inline com âncora em modo de leitura e limpeza de cache", async () => {
+    await seedConnected("ancoras@example.com", "5511988887777");
+    const cookie = login("ancoras@example.com");
+    const modeRes = await fetch(`${base}/settings/mode`, {
+      method: "POST",
+      headers: { cookie, origin: new URL(base).origin, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ mode: "allowlist" }),
+      redirect: "manual",
+    });
+    expect(modeRes.status).toBe(302);
+    expect(modeRes.headers.get("location")).toBe("/?tab=privacidade&notice=mode_updated#privacy-mode");
+    const modeHtml = await (await fetch(`${base}/?tab=privacidade&notice=mode_updated`, { headers: { cookie } })).text();
+    const modeStart = modeHtml.indexOf('id="privacy-mode"');
+    const modeSection = modeHtml.slice(modeStart, modeHtml.indexOf("</section>", modeStart));
+    expect(modeSection).toContain("Modo de acesso da conta atualizado.");
+    expect(modeSection).toMatch(/role="status"[^>]*>[\s\S]*?Modo de acesso da conta atualizado\./);
+    expect(modeHtml).not.toContain("notice-banner");
+
+    const cacheRes = await fetch(`${base}/settings/cache/clear`, {
+      method: "POST",
+      headers: { cookie, origin: new URL(base).origin, "content-type": "application/x-www-form-urlencoded" },
+      body: "",
+      redirect: "manual",
+    });
+    expect(cacheRes.status).toBe(302);
+    expect(cacheRes.headers.get("location")).toBe("/?tab=privacidade&notice=cache_cleared#privacy-control");
+    const cacheHtml = await (await fetch(`${base}/?tab=privacidade&notice=cache_cleared`, { headers: { cookie } })).text();
+    const cacheStart = cacheHtml.indexOf('id="privacy-control"');
+    const cacheSection = cacheHtml.slice(cacheStart, cacheHtml.indexOf("</section>", cacheStart));
+    expect(cacheSection).toContain("Conteúdo das mensagens em cache apagado agora.");
+    expect(cacheSection).toMatch(/role="status"[^>]*>[\s\S]*?Conteúdo das mensagens em cache apagado agora\./);
+    expect(cacheHtml).not.toContain("notice-banner");
   });
 
   it("troca erros internos do pareamento por mensagem genérica", async () => {

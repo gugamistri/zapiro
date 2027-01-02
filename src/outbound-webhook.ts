@@ -24,6 +24,8 @@ export const OUTBOUND_WEBHOOK_MESSAGES = {
   disabled: "O webhook está desativado. Reative-o antes de enviar o teste.",
   noWebhookToDelete: "Não há webhook de saída para remover.",
   noWebhookToRotate: "Não há webhook de saída para rotacionar.",
+  noWebhookToToggle: "Não há webhook de saída para ativar ou desativar.",
+  noWebhookToReactivate: "Não há webhook de saída para reativar.",
   timeout: "Tempo esgotado ao chamar o receptor.",
   connect: "Não foi possível conectar ao receptor.",
   redirect: "O receptor respondeu com redirecionamento, que não é seguido por segurança.",

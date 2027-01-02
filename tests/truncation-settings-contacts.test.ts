@@ -144,7 +144,13 @@ describe("Truncamento, zona de risco e aba Contatos", () => {
     });
 
     expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toContain("notice=wiped");
+    const location = res.headers.get("location") ?? "";
+    expect(location).toContain("notice=wiped");
+    const afterWipe = await fetch(base + (location.startsWith("/") ? location : `/${location}`), { headers: { cookie } });
+    expect(afterWipe.status).toBe(200);
+    const afterWipeHtml = await afterWipe.text();
+    expect(afterWipeHtml).toContain("WhatsApp desconectado e todos os dados locais foram apagados.");
+    expect(afterWipeHtml).toMatch(/role="status"[^>]*>[\s\S]*?WhatsApp desconectado e todos os dados locais foram apagados\./);
     expect(await store.getAccount(user.id)).toBeNull();
     expect(await store.listRecentChats(user.id)).toEqual([]);
     expect(wuz.loggedOut).toBe(true);

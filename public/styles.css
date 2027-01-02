@@ -2095,6 +2095,87 @@ body:not(.login-body) textarea {
   word-break: break-all;
 }
 
+.outbound-webhook-secret-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.outbound-webhook-secret-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.outbound-webhook-secret-row code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.outbound-webhook-secret-row .outbound-webhook-copy-tooltip {
+  flex: 0 0 auto;
+}
+
+.btn.outbound-webhook-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-width: 40px;
+  min-height: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 10px;
+  white-space: nowrap;
+}
+
+.btn.outbound-webhook-copy-btn .outbound-webhook-copy-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn.outbound-webhook-copy-btn svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+
+.btn.outbound-webhook-copy-btn.is-copied {
+  width: auto;
+  padding: 0 0.65rem;
+}
+
+.outbound-webhook-copy-label {
+  font-size: 0.8rem;
+  line-height: 1;
+}
+
+.outbound-webhook-copy-label[hidden] {
+  display: none;
+}
+
+.outbound-webhook-copy-error {
+  margin: 0.4rem 0 0;
+  color: #7f1d1d;
+}
+
+.outbound-webhook-copy-error[hidden] {
+  display: none;
+}
+
+.btn.outbound-webhook-copy-btn:focus-visible {
+  outline: 2px solid #13345d;
+  outline-offset: 2px;
+}
+
+.inline-notice {
+  margin-bottom: 0.85rem;
+}
+
 .outbound-webhook-status {
   display: grid;
   gap: 0.2rem;
@@ -6659,6 +6740,18 @@ body:not(.login-body) .usage-jump {
   scroll-margin-top: 4.75rem;
 }
 
+#outbound-webhook,
+#sync-history,
+#privacy-control,
+#privacy-mode,
+#privacy-retention,
+.inline-notice,
+.outbound-webhook-secret-callout,
+.outbound-webhook-error,
+#privacy-feedback {
+  scroll-margin-top: 4.75rem;
+}
+
 .usage-jump a {
   color: var(--navy-700);
   font-weight: 600;
@@ -6809,6 +6902,18 @@ body:not(.login-body) .usage-perm p {
 @media (max-width: 640px) {
   .usage-guide,
   #como-usar {
+    scroll-margin-top: 7rem;
+  }
+
+  #outbound-webhook,
+  #sync-history,
+  #privacy-control,
+  #privacy-mode,
+  #privacy-retention,
+  .inline-notice,
+  .outbound-webhook-secret-callout,
+  .outbound-webhook-error,
+  #privacy-feedback {
     scroll-margin-top: 7rem;
   }
 
