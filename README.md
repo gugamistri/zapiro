@@ -177,13 +177,13 @@ During development and review, run only the tests affected by the change:
 ```bash
 # Tests whose import graph depends on files changed since origin/main (committed or not).
 npm run test:changed
-# Compare against another ref:
-npm run test:changed -- --changed origin/some-branch
+# Compare against another ref (do not pass --changed to test:changed, which already sets it):
+npm test -- --changed origin/some-branch
 # One or more specific files:
 npm run test:file -- tests/history-sync.test.ts
 ```
 
-`test:changed` follows imports, so changes to files read from disk instead of imported (for example `src/schema.sql`, loaded with `fs`) may not select the tests that use them. In that case, run the related files with `test:file` or the full suite.
+`test:changed` follows imports, so changes to files read from disk instead of imported may not select the tests that use them. This includes `src/schema.sql` (loaded with `fs`), `docker-compose.yml` (checked by security tests such as the port binding) and files under `public/`. When those change, run the related files with `test:file` or the full suite. A change to `package.json` or the Vitest config selects every test file. If no test is affected, `test:changed` exits successfully without running anything.
 
 The tests use in-memory PostgreSQL (PGlite, reused within each test file and reset between tests), a fake WuzAPI server, and mocked Clerk sessions. They do not need real credentials.
 

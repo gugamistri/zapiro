@@ -181,8 +181,9 @@ describe("get_media com áudio longo", () => {
   });
 
   afterEach(async () => {
-    // db só existe se o beforeEach chegou a criar o banco.
-    await db?.close().catch(() => undefined);
+    const current = db as Db | undefined;
+    db = undefined as unknown as Db;
+    await current?.close();
   });
 
   afterAll(() => undefined);

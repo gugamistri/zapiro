@@ -16,12 +16,13 @@ const openDbs: Db[] = [];
 afterEach(async () => {
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   server = null;
-  while (openDbs.length) await openDbs.pop()!.close();
+  const pending = openDbs.splice(0);
+  await Promise.allSettled(pending.map((db) => db.close()));
 });
 
 async function start(legacy: string | undefined) {
   const db: Db = await createPgliteDb();
-    openDbs.push(db);
+  openDbs.push(db);
   await migrate(db);
   const config = loadConfig({
     NODE_ENV: "test",

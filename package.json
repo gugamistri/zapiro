@@ -14,7 +14,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
-    "test:changed": "vitest run --changed origin/main",
+    "test:changed": "vitest run --changed origin/main --passWithNoTests",
     "test:file": "vitest run",
     "db:migrate": "tsx src/migrate.ts"
   },
